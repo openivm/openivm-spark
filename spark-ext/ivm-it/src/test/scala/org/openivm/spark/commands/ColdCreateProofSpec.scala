@@ -1,9 +1,7 @@
 package org.openivm.spark.commands
 
-import java.lang.management.ManagementFactory
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, Paths}
-import java.util.concurrent.TimeUnit
 
 import org.apache.hadoop.fs.{Path => HadoopPath}
 import org.apache.spark.sql.{DataFrame, SparkSession}
@@ -16,8 +14,6 @@ import org.openivm.spark.common.{
   OpenIvmCreateNotAdoptedException
 }
 import org.openivm.spark.common.rocksdb.{OpenIvmStateSync, StateSyncWriterLeaseSpec}
-import org.scalatest.funspec.AnyFunSpec
-import org.scalatest.matchers.should.Matchers
 
 import scala.jdk.CollectionConverters._
 
@@ -88,49 +84,74 @@ private[commands] object ColdCreateProof {
   }
 }
 
-class ColdCreateProofSpec extends AnyFunSpec with Matchers {
-  import ColdCreateProof._
+abstract class ColdCreateProofFixture extends StoppedDriverFixture {
+  protected def startSession(directory: Path, epoch: Int): SparkSession
 
-  private def sameBag(actual: DataFrame, expected: DataFrame): Unit = {
-    actual.exceptAll(expected).count() shouldBe 0L
-    expected.exceptAll(actual).count() shouldBe 0L
-  }
-
-  private def cold(hash: Boolean, backed: Boolean)(run: (SparkSession, Path, String, String) => Unit): Unit = {
-    val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "ccp717-")
-    val modules = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
-      .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
-    val options = sys.props.toSeq.collect { case (key, value) if key.startsWith("spark.") => s"-D$key=$value" }
-    val process = new ProcessBuilder(
-      (Seq(
-        Paths.get(sys.props("java.home"), "bin", "java").toString,
-        "-Xmx2g"
-      ) ++ modules ++ options ++ Seq(
-        "-cp",
-        sys.props("java.class.path"),
-        "org.openivm.spark.commands.ColdCreateProof",
-        root.toString,
-        hash.toString,
-        backed.toString
-      )): _*
-    )
-      .redirectErrorStream(true)
-      .redirectOutput(root.resolve("writer.log").toFile)
-      .start()
-    try {
-      process.waitFor(300, TimeUnit.SECONDS) shouldBe true
-      withClue(s"see ${root.resolve("writer.log")}: ") { process.exitValue() shouldBe 73 }
-    } finally if (process.isAlive) process.destroyForcibly()
-    val barrier = Files.readAllLines(root.resolve("barrier"), UTF_8).asScala
-    barrier(2) shouldBe "0"
-    Files.exists(root.resolve("state-1")) shouldBe false
-    StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
-    val spark = start(root, 1)
-    try run(spark, root, barrier(0), barrier(1))
+  protected def session[A](directory: Path, epoch: Int = 0)(body: SparkSession => A): A = {
+    val spark = startSession(directory, epoch)
+    try body(spark)
     finally {
       spark.stop()
       SparkSession.clearActiveSession()
       SparkSession.clearDefaultSession()
+    }
+  }
+
+  protected def sameBag(actual: DataFrame, expected: DataFrame): Unit = {
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
+  }
+
+  protected def preservingFailure[A](body: => A)(restore: => Unit): A = {
+    var failure: Throwable = null
+    try body
+    catch {
+      case error: Throwable =>
+        failure = error
+        throw error
+    } finally {
+      try restore
+      catch {
+        case restoreError: Throwable =>
+          if (failure == null) throw restoreError
+          else failure.addSuppressed(restoreError)
+      }
+    }
+  }
+
+  protected def withoutSourceFiles[A](spark: SparkSession, directory: Path)(body: => A): A = {
+    val snapshot = DeltaTableVersion.requireSnapshot(spark, directory.resolve("source").toString)
+    val fs       = snapshot.deltaLog.dataPath.getFileSystem(spark.sessionState.newHadoopConf())
+    val parked = snapshot.allFiles.collect().toSeq.map { add =>
+      val file = new HadoopPath(snapshot.deltaLog.dataPath, add.path)
+      file -> new HadoopPath(file.getParent, file.getName + ".withheld")
+    }
+    parked should not be empty
+    parked.foreach { case (file, hidden) => fs.rename(file, hidden) shouldBe true }
+    preservingFailure(body) {
+      parked.foreach { case (file, hidden) => fs.rename(hidden, file) shouldBe true }
+    }
+  }
+
+  protected def recovered[A](root: Path, driver: String, args: String*)(body: (SparkSession, Seq[String]) => A): A = {
+    stopDriver(root, driver, args: _*)
+    val barrier = Files.readAllLines(root.resolve("barrier"), UTF_8).asScala.toVector
+    barrier(2) shouldBe "0"
+    Files.exists(root.resolve("state-1")) shouldBe false
+    StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
+    session(root, 1)(spark => body(spark, barrier))
+  }
+}
+
+class ColdCreateProofSpec extends ColdCreateProofFixture {
+  import ColdCreateProof._
+
+  override protected def startSession(directory: Path, epoch: Int): SparkSession = start(directory, epoch)
+
+  private def cold(hash: Boolean, backed: Boolean)(run: (SparkSession, Path, String, String) => Unit): Unit = {
+    val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "ccp717-")
+    recovered(root, "org.openivm.spark.commands.ColdCreateProof", hash.toString, backed.toString) { (spark, barrier) =>
+      run(spark, root, barrier(0), barrier(1))
     }
   }
 
@@ -169,15 +190,7 @@ class ColdCreateProofSpec extends AnyFunSpec with Matchers {
         val visible  = if (backed) Seq("v", "s", "n") else Seq("v")
         sameBag(original.selectExpr(visible: _*), spark.sql(query(root, backed)))
         spark.sql(s"INSERT INTO ${source(root)} VALUES (9,true)").collect()
-        val sourceSnapshot = DeltaTableVersion.requireSnapshot(spark, root.resolve("source").toString)
-        val dataFs         = sourceSnapshot.deltaLog.dataPath.getFileSystem(spark.sessionState.newHadoopConf())
-        val files = sourceSnapshot.allFiles.collect().toSeq.map { add =>
-          val file = new HadoopPath(sourceSnapshot.deltaLog.dataPath, add.path)
-          file -> new HadoopPath(file.getParent, file.getName + ".withheld")
-        }
-        files.foreach { case (file, parkedFile) => dataFs.rename(file, parkedFile) shouldBe true }
-        try spark.sql(declaration(root, hash, backed)).collect()
-        finally files.foreach { case (file, parkedFile) => dataFs.rename(parkedFile, file) shouldBe true }
+        withoutSourceFiles(spark, root)(spark.sql(declaration(root, hash, backed)).collect())
         val after = DeltaTableVersion.requireSnapshot(spark, location)
         (after.metadata.id, after.version, after.metadata.configuration) shouldBe ((id, 0L, properties))
         val name = spark.sessionState.sqlParser.parseTableIdentifier(view)
