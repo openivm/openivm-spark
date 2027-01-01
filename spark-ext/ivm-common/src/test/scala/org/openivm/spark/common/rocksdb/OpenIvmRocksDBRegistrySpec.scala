@@ -1321,6 +1321,23 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }
     }
 
+    it("fails no operation because more of them share a store than its lock timeout can hold") {
+      val spark = newSpark("registry-long-queue", Seq(OpenIvmRocksDBConf.LockTimeoutKey -> "2s"))
+      val path  = newDir("long-queue-db").getCanonicalPath
+      withPool(16) { pool =>
+        val started = System.nanoTime()
+        val queued = (0 until 16).map { i =>
+          Future(OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"), bounded = true) { db =>
+            Thread.sleep(300)
+            db.withBatch(OpenIvmRocksDBBatchOps.put(db, _, "meta", RocksDBCodec.utf8(s"key$i"), Array[Byte](1)))
+          })(pool)
+        }
+        Await.result(Future.sequence(queued), 60.seconds)
+        (System.nanoTime() - started) should be > 4.seconds.toNanos
+      }
+      (0 until 16).foreach(i => hasRow(spark, path, s"key$i") shouldBe true)
+    }
+
     it("serializes 48 shared CREATEs, bounds contention and preserves every edge across concurrent reads") {
       val spark  = newSpark("dependency-contention")
       val source = SourceSharingSource

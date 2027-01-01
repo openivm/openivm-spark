@@ -672,6 +672,9 @@ final class OpenIvmRocksDB(
   // has made it durable, because a power loss could still drop it while later commits survive.
   @volatile private var unconfirmedManifest: Option[Path] = None
   private var manifestsParentSynced                       = false
+  // The undo of a batch that could not be rolled back. Until it has been applied, a read could see part of the batch,
+  // and a later recovery would apply it over newer commits.
+  @volatile private var unappliedUndo = false
 
   private def cf(name: String): ColumnFamilyHandle =
     columnFamilyHandles.getOrElse(
@@ -788,6 +791,12 @@ final class OpenIvmRocksDB(
       persistManifest(manifest)
       recoverLogicalTransactions()
       unconfirmedManifest = None
+    }
+
+  private def resolveUnappliedUndo(): Unit =
+    if (unappliedUndo) {
+      recoverLogicalTransactions()
+      unappliedUndo = false
     }
 
   /** An unreadable manifest is not proof that its transaction was never committed, so a read failure propagates and
@@ -1393,6 +1402,7 @@ final class OpenIvmRocksDB(
       afterRawOpenHookForTesting()
       recoverLogicalTransactions()
       unconfirmedManifest = None
+      unappliedUndo = false
       versionValue = readCurrentVersion()
     } catch {
       case t: Throwable =>
@@ -1478,7 +1488,11 @@ final class OpenIvmRocksDB(
       case _ => OpenIvmStateBarrier.withDbOperation(normalizedDbPath) { withNativeHandleUnderBarrier(operation)(body) }
     }
 
-  private def withNativeHandleUnderBarrier[A](operation: String)(body: => A): A = {
+  private def withNativeHandleUnderBarrier[A](operation: String)(run: => A): A = {
+    def body: A = {
+      resolveUnappliedUndo()
+      run
+    }
     if (!OpenIvmRocksDBTelemetry.isActive && !OpenIvmMetrics.enabled) {
       return withWriteLock {
         if (closed) {
@@ -1597,9 +1611,12 @@ final class OpenIvmRocksDB(
       else versionValue
     } catch {
       case t: Throwable =>
-        if (stats.logicalKeys > 0L && !stats.manifestWritten) {
-          try rollbackTxn(stats.txnId)
-          catch {
+        if ((stats.logicalKeys > 0L || stats.undoSeq > 0L) && !stats.manifestWritten) {
+          unappliedUndo = true
+          try {
+            rollbackTxn(stats.txnId)
+            unappliedUndo = false
+          } catch {
             case rollbackError: Throwable => t.addSuppressed(rollbackError)
           }
         }
@@ -1825,7 +1842,7 @@ final class OpenIvmRocksDB(
 
   private[rocksdb] def withCheckpointIdentity[A](body: OpenIvmCheckpointReuse.Identity => A): Option[A] =
     withWriteLock {
-      if (closed || conf.multiProcess || dbHandle == null) None
+      if (closed || conf.multiProcess || dbHandle == null || unappliedUndo) None
       else
         OpenIvmCheckpointReuse
           .readIdentity {
@@ -1889,7 +1906,7 @@ final class OpenIvmRocksDB(
     try {
       if (closed || dbHandle == null) Left("not_open")
       else if (conf.multiProcess) Left("multi_process")
-      else if (activeBatchStats.get() != null) Left("write_in_progress")
+      else if (activeBatchStats.get() != null || unappliedUndo) Left("write_in_progress")
       else {
         try {
           Right(withSession {

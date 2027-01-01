@@ -573,6 +573,30 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     )
   }
 
+  it("reclaims a retired publication of an ARRAY column, or refuses it before registering the view") {
+    sql("CREATE TABLE pubarr_src USING DELTA AS SELECT 1 AS k, array(1, 2) AS items")
+    val query = "SELECT k, items FROM pubarr_src"
+    def ddl(view: String): String =
+      publish(view, s"${view}_out", query, ",'openivm.publish.replace'='true'").replace("INCREMENTAL STRICT", "FULL")
+    val views = Seq("pubarr_plain", "pubarr_feed")
+    views.foreach { view =>
+      sql(ddl(view))
+      sql(s"DROP MATERIALIZED VIEW $view")
+    }
+    sql("ALTER TABLE pubarr_feed_out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("INSERT INTO pubarr_src VALUES (2, array(3))")
+
+    sql(ddl("pubarr_plain"))
+    assertMvCorrect("pubarr_plain_out", query)
+    val before = head("pubarr_feed_out")
+    intercept[IllegalArgumentException](sql(ddl("pubarr_feed"))).getMessage should include("exact publication changes")
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("pubarr_feed")) shouldBe None
+    head("pubarr_feed_out").version shouldBe before.version
+    sql("ALTER TABLE pubarr_feed_out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
+    sql(ddl("pubarr_feed"))
+    assertMvCorrect("pubarr_feed_out", query)
+  }
+
   it("#791 reclaims two publications while another CREATE is opening its first metadata shard") {
     val root    = "pub791_parallel_root"
     val first   = "pub791_parallel_first"

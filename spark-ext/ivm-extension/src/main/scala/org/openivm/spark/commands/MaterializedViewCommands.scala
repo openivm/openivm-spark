@@ -6843,8 +6843,11 @@ case class CreateMaterializedViewCommand(
             unclaimedCreateData(spark, name, dataIdent, dataLocation, own = registered, includeNested = true),
             s"Declared CREATE location is claimed: $dataLocation"
           )
-          if (target.version == 1L) reservationProof.finishDeclaredLoad(target, None)
-          else reservationProof.verifyStaged(target)
+          if (target.version == 1L) {
+            CdfCreateSnapshots
+              .verifyRecovered(spark, target.metadata.configuration, qualNames, CreateLoadInputs.RetryRemedy)
+            reservationProof.finishDeclaredLoad(target, None)
+          } else reservationProof.verifyStaged(target)
         } else reservationProof.verifyStaged(target)
       }
     val rebuildReserved = reservedTarget && !reservationProof.recorded && stagedRecovery.isEmpty
@@ -24887,7 +24890,7 @@ case class DropMaterializedViewCommand(
         val byIdentity = previous.descendants.map(t => t.identity -> t.copy(causedBy = None)).toMap
         if (
           next.root != previous.root ||
-          next.descendants.exists(t => byIdentity.get(t.identity).exists(_ != t.copy(causedBy = None)))
+          next.descendants.exists(t => !byIdentity.get(t.identity).contains(t.copy(causedBy = None)))
         ) changedDependencies()
       }
 

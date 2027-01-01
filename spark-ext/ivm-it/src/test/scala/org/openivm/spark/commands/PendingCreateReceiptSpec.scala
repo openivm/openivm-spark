@@ -2,7 +2,9 @@ package org.openivm.spark.commands
 
 import java.nio.file.{Files, Path, Paths}
 
+import org.apache.hadoop.fs.{Path => HadoopPath}
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.DeltaTableVersion
 import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
@@ -71,7 +73,7 @@ class PendingCreateReceiptSpec extends ColdCreateProofFixture {
     }
   }
 
-  it("finishes the original registered constrained append without removing its rows or accepting another claim") {
+  it("finishes the original registered constrained append without accepting another claim or source history") {
     import PendingCreateReceiptStop._
     val directory = root("pending-seal")
     stopDriver(directory, "org.openivm.spark.commands.PendingCreateReceiptStop", "append")
@@ -91,6 +93,24 @@ class PendingCreateReceiptSpec extends ColdCreateProofFixture {
       )
       DeltaTableVersion.requireSnapshot(spark, path).version shouldBe 1L
       spark.sql("DROP TABLE default.pcr_required")
+
+      val source = directory.resolve("source")
+      val saved  = directory.resolve("source-original")
+      val first  = "_delta_log/00000000000000000000.json"
+      Files.move(source, saved)
+      Files.createDirectories(source.resolve("_delta_log"))
+      Files.copy(saved.resolve(first), source.resolve(first))
+      DeltaLog.invalidateCache(spark, new HadoopPath(source.toUri))
+      spark.sql(s"INSERT INTO ${ColdCreateProof.source(directory)} VALUES (9)")
+      intercept[IllegalStateException](spark.sql(ddl(directory)).collect()).getMessage should include(
+        CreateLoadInputs.Reason
+      )
+      val refused = DeltaTableVersion.requireSnapshot(spark, path)
+      (refused.version, refused.metadata) shouldBe ((before.version, before.metadata))
+      Files.move(source, directory.resolve("source-fork"))
+      Files.move(saved, source)
+      DeltaLog.invalidateCache(spark, new HadoopPath(source.toUri))
+
       spark.sql(ddl(directory)).collect()
       val after = DeltaTableVersion.requireSnapshot(spark, path)
       after.version shouldBe 2L

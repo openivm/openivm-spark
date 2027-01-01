@@ -100,7 +100,7 @@ class StaticViewSessionCdfSpec extends IvmParitySpecBase("static-view-session") 
     try create(view, "INCREMENTAL STRICT", body)
     finally spark.conf.unset(flag)
     assertKept(session(), view, body)
-    recordedIn(session(), view) shouldBe false
+    recordedIn(session(), view) shouldBe true
   }
 
   it("keeps a STRICT source-free view whose settings an earlier version recorded with every catalog option") {
