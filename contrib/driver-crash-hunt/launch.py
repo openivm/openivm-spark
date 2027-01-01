@@ -55,7 +55,7 @@ def compile_driver(line):
 
 
 def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill, fault="none",
-           operation_fault="none", ending="clean", publication_admission="parity"):
+           operation_fault="none", ending="clean", publication_admission="parity", recovery_route="always-create"):
     root.mkdir(parents=True, exist_ok=True)
     event_path = root / f"events-{epoch}.jsonl"
     log_path = root / f"driver-{epoch}.log"
@@ -64,7 +64,7 @@ def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill, faul
     opts = [p[2:] for p in (REPO / "spark-ext/.sbtopts").read_text().splitlines() if p.startswith("-J--")]
     cmd = [java(line), "-Xmx12g", "-XX:ActiveProcessorCount=12", f"-Dhunt.fault={fault}", *opts, "-cp", cp,
            "org.openivm.spark.commands.DriverHunt", str(root), str(epoch), mode, str(seed), fmt, str(views), str(threads),
-           operation_fault, ending, publication_admission]
+           operation_fault, ending, publication_admission, recovery_route]
     rng = random.Random(seed)
     chosen = rng.randint(1, max(12, 2 * views + 4))
     deadline = None
@@ -73,7 +73,8 @@ def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill, faul
                                 env={**os.environ, "SPARK_LOCAL_IP": "127.0.0.1",
                                      "OPENIVM_CLI_PATH": str(root / "absent-cli"),
                                      "OPENIVM_EXTENSION_PATH": str(root / "absent-extension")})
-        receipt = {"pid": proc.pid, "epoch": epoch, "mode": mode, "seed": seed, "build": build, "line": line}
+        receipt = {"pid": proc.pid, "epoch": epoch, "mode": mode, "seed": seed, "build": build, "line": line,
+                   "recovery_route": recovery_route}
         (root / "active.json").write_text(json.dumps(receipt))
         started = time.monotonic()
         while proc.poll() is None:
@@ -136,6 +137,7 @@ def main():
     p.add_argument("--resume", action="store_true")
     p.add_argument("--operation-fault", default="random")
     p.add_argument("--policy", choices=["STRICT", "AUTO"], default="STRICT")
+    p.add_argument("--recovery-route", choices=["probe", "always-create"], default="probe")
     a = p.parse_args()
     if a.action == "compile":
         compile_driver(a.line)
@@ -144,7 +146,8 @@ def main():
     if (root / "active.json").exists() and not a.resume:
         raise SystemExit(f"Existing campaign receipt requires reconciliation: {root}")
     def run(epoch, mode, kill, seed, fault="none"):
-        return driver(root, epoch, mode, a.build, a.line, seed, a.format, a.views, a.threads, kill, fault)
+        return driver(root, epoch, mode, a.build, a.line, seed, a.format, a.views, a.threads, kill, fault,
+                      recovery_route=a.recovery_route)
     if a.action == "publisher":
         for n in range(a.rounds):
             ending = "kill" if n % 2 else "clean"
@@ -183,18 +186,22 @@ def main():
             case = root / f"{seed}-{point}-{ending}"
             if case.exists():
                 raise RuntimeError(f"Existing case requires reconciliation: {case}")
-            baseline = driver(case, 0, "stream-seed", a.build, a.line, seed, a.format, 3, a.threads, "none")
+            baseline = driver(case, 0, "stream-seed", a.build, a.line, seed, a.format, 3, a.threads, "none",
+                              recovery_route=a.recovery_route)
             if baseline["exit"]:
                 raise RuntimeError(f"Streaming baseline failed: {case.name}")
             interrupted = driver(case, 1, "stream-partial", a.build, a.line, seed, a.format, 3, a.threads,
-                                 "barrier" if ending == "kill" else "none", operation_fault=point, ending=ending)
+                                 "barrier" if ending == "kill" else "none", operation_fault=point, ending=ending,
+                                 recovery_route=a.recovery_route)
             events = [json.loads(row) for row in (case / "events-1.jsonl").read_text().splitlines()]
             assert any(e["kind"] == "ordinary_fault" for e in events), case.name
             assert any(e["kind"] == "sibling_published_after_failure" for e in events), case.name
             assert interrupted.get("killed", False) if ending == "kill" else interrupted["exit"] == 0
             time.sleep(4)
-            recovered = driver(case, 2, "stream-recover", a.build, a.line, seed, a.format, 3, a.threads, "none")
-            result = {"seed": seed, "fault": point, "ending": ending, "exact": recovered["exit"] == 0}
+            recovered = driver(case, 2, "stream-recover", a.build, a.line, seed, a.format, 3, a.threads, "none",
+                               recovery_route=a.recovery_route)
+            result = {"seed": seed, "fault": point, "ending": ending, "exact": recovered["exit"] == 0,
+                      "recovery_route": a.recovery_route}
             (case / "summary.json").write_text(json.dumps(result, indent=2))
             print(json.dumps(result), flush=True)
             if not result["exact"]:
@@ -218,21 +225,22 @@ def main():
                 raise RuntimeError(f"Existing case requires reconciliation: {case}")
             baseline = driver(case, 0, "seed" if point == "create-after-write" else "recover",
                               a.build, a.line, seed, a.format, a.views, a.threads, "none",
-                              publication_admission=admission)
+                              publication_admission=admission, recovery_route=a.recovery_route)
             if baseline["exit"]:
                 raise RuntimeError(f"Baseline failed: {case.name}")
             interrupted = driver(case, 1, "partial", a.build, a.line, seed, a.format, a.views, a.threads,
                                  "barrier" if ending == "kill" else "none",
-                                 operation_fault=point, ending=ending, publication_admission=admission)
+                                 operation_fault=point, ending=ending, publication_admission=admission,
+                                 recovery_route=a.recovery_route)
             events = [json.loads(row) for row in (case / "events-1.jsonl").read_text().splitlines()]
             assert any(e["kind"] == "ordinary_fault" for e in events), case.name
             assert any(e["kind"] == "sibling_published_after_failure" for e in events), case.name
             assert interrupted.get("killed", False) if ending == "kill" else interrupted["exit"] == 0
             time.sleep(4)
             recovered = driver(case, 2, "recover", a.build, a.line, seed, a.format, a.views, a.threads, "none",
-                               publication_admission=admission)
+                               publication_admission=admission, recovery_route=a.recovery_route)
             result = {"seed": seed, "fault": point, "ending": ending, "publication_admission": admission,
-                      "exact": recovered["exit"] == 0}
+                      "exact": recovered["exit"] == 0, "recovery_route": a.recovery_route}
             (case / "summary.json").write_text(json.dumps(result, indent=2))
             print(json.dumps(result), flush=True)
             if not result["exact"]:

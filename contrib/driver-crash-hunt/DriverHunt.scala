@@ -3,6 +3,7 @@ package org.openivm.spark.commands
 import java.io.IOException
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, Paths, StandardOpenOption}
+import java.security.MessageDigest
 import java.util.concurrent.{Callable, Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import org.apache.spark.sql.{DataFrame, SparkSession}
@@ -16,6 +17,8 @@ object DriverHunt {
   private var faultPoint = "none"
   private var faultOrdinal = 1
   private var replacePublication = false
+  private[commands] var productionProbe = false
+  private[commands] val hashProperty = "dbt.fabricspark.materialized_view.query_hash"
   private val faultVisits = new AtomicInteger()
   private val faultInjected = new AtomicBoolean()
   private def failAt(point: String): Unit = {
@@ -43,6 +46,46 @@ object DriverHunt {
     event("sql_begin", q)
     s.sql(q).collect()
     event("sql_end", q)
+  }
+  private[commands] def queryHash(query: String): String =
+    MessageDigest.getInstance("MD5").digest(query.getBytes(UTF_8)).map(b => f"${b & 0xff}%02x").mkString
+  private[commands] def probe(s: SparkSession, name: String, query: String, phase: String): String = {
+    val q = s"SHOW OPENIVM REFRESH ELIGIBILITY $name EXPECT QUERY HASH '${queryHash(query)}'"
+    event("sql_begin", q)
+    val frame = s.sql(q)
+    val rows = frame.collect()
+    event("sql_end", q)
+    require(rows.length == 1, s"Unexpected probe row count for $name: ${rows.length}")
+    val row = rows.head
+    val fields = frame.schema.fieldNames.zip(row.toSeq).map { case (key, value) =>
+      s"${quote(key)}:${if (value == null) "null" else quote(value.toString)}"
+    }.mkString("{", ",", "}")
+    event("probe", s"""{"phase":${quote(phase)},"view":${quote(name)},"result":$fields}""")
+    val id = s.sessionState.sqlParser.parseTableIdentifier(name)
+    val registered = MvCatalog.lookupReadOnly(s, id).nonEmpty
+    val publicPresent = s.sessionState.catalog.tableExists(id)
+    event("probe_observed_state",
+      s"$phase $name registered=$registered public_present=$publicPresent")
+    Option(row.getAs[String]("reason")).getOrElse("eligible")
+  }
+  private[commands] def ensureDeclaration(
+      s: SparkSession, name: String, query: String, ddl: String, phase: String): Unit = {
+    if (!productionProbe) sql(s, ddl)
+    else {
+      val reason = probe(s, name, query, phase)
+      if (Set("registration_missing", "public_relation_missing").contains(reason)) sql(s, ddl)
+      else if (reason == "state_lost") {
+        event("production_refusal", s"$name reason=state_lost")
+        throw new IllegalStateException(s"PRODUCTION_STATE_LOST $name")
+      }
+      val q = s"SHOW TBLPROPERTIES $name ('$hashProperty')"
+      event("sql_begin", q)
+      val rows = s.sql(q).collect()
+      event("sql_end", q)
+      val actual = if (rows.length == 1) Option(rows.head.getString(1)) else None
+      event("query_hash_check", s"$name expected=${queryHash(query)} actual=$actual")
+      require(actual.contains(queryHash(query)), s"PRODUCTION_QUERY_HASH_MISMATCH $name")
+    }
   }
   private def pause(point: String): Unit = {
     event("barrier", point)
@@ -74,12 +117,14 @@ object DriverHunt {
     faultOrdinal = 1 + Math.floorMod(seed, math.min(3, math.max(1, count / 9)).toLong).toInt
     val endWithKill = args.length > 8 && args(8) == "kill"
     replacePublication = args.length > 9 && args(9) == "replace"
+    productionProbe = args.length > 10 && args(10) == "probe"
     Files.createDirectories(root)
     events = root.resolve(s"events-$epoch.jsonl")
     System.setProperty("hunt.sync", root.resolve("sync").toString)
     System.setProperty("hunt.faultReceipt", root.resolve(s"fault-$epoch.txt").toString)
     System.setProperty("hunt.armed", (System.getProperty("hunt.fault", "") == "restore-kill").toString)
     event("starting", s"$mode seed=$seed format=$format views=$count")
+    event("recovery_route", if (productionProbe) "production-probe" else "always-create-control")
     val s = SparkSession.builder().master(s"local[$threads]").appName("driver-crash-hunt")
       .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension,org.openivm.spark.OpenIvmSparkExtensions")
       .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
@@ -112,7 +157,7 @@ object DriverHunt {
     try {
       event("restore_begin", epoch)
       OpenIvmStateSync.maybeRestore(s)
-      MvCatalog.ensureTables(s)
+      if (!productionProbe) MvCatalog.ensureTables(s)
       event("restore_end", epoch)
       if (mode.startsWith("publisher")) {
         PublisherRecoveryHunt.run(s, root, mode, faultPoint)
@@ -172,6 +217,7 @@ object DriverHunt {
       val output = s"default.hunt_out_$i"
       val file = root.resolve(s"ddl-$i.sql")
       def ddl: String = new String(Files.readAllBytes(file), UTF_8)
+      def hash: String = queryHash(query)
     }
     val top = (0 until parents).map { i =>
       val q = if (i % 2 == 0) s"SELECT id,k,v,s FROM $src WHERE k >= ${i % 3}"
@@ -191,13 +237,14 @@ object DriverHunt {
       }
       views.foreach { v =>
         if (!Files.exists(v.file)) {
-          val props = if (v.published) {
+          val publicationProps = if (v.published) {
             sql(s, s"CREATE TABLE IF NOT EXISTS ${v.output} USING DELTA AS ${v.query}")
             val snap = DeltaTableVersion.registeredDeltaLogOption(s, v.output).get.update()
             val guard = if (replacePublication) "'openivm.publish.replace'='true'"
               else s"'openivm.publish.takeover'='${snap.metadata.id}@${snap.version}'"
-            s"TBLPROPERTIES ('openivm.publish.table'='hunt_out_${v.i}',$guard)"
+            s",'openivm.publish.table'='hunt_out_${v.i}',$guard"
           } else ""
+          val props = s"TBLPROPERTIES ('$hashProperty'='${v.hash}'$publicationProps)"
           val ddl = s"CREATE MATERIALIZED VIEW IF NOT EXISTS ${v.name} $props REFRESH POLICY INCREMENTAL STRICT AS ${v.query}"
           Files.write(v.file, ddl.getBytes(UTF_8))
         }
@@ -209,6 +256,8 @@ object DriverHunt {
       event("success", "source_and_outputs_seeded")
       return
     }
+    if (mode == "recover" && productionProbe)
+      views.foreach(v => probe(s, v.name, v.query, "cold_initial_before_model_commands"))
     val recoveryFloor = DeltaTableVersion.registeredDeltaLogOption(s, src).get.update().version
     event("input_floor", s"$src@$recoveryFloor")
     if (mode == "partial" && faultPoint != "create-after-write") {
@@ -228,7 +277,7 @@ object DriverHunt {
             CommandConcurrencyInjection.withPublicationPoint { committed =>
               failAt(if (committed) "publication-after-commit" else "publication-before-commit")
             } {
-              sql(session, v.ddl)
+              ensureDeclaration(session, v.name, v.query, v.ddl, "materialization")
               if (v.i < parents) {
                 val meta = MvCatalog.lookup(session, session.sessionState.sqlParser.parseTableIdentifier(v.name)).get
                 val inputs = meta.properties.getOrElse("_ivm_delta_inputs_v1", "")
@@ -247,7 +296,7 @@ object DriverHunt {
       tasks.foreach(_.get(25, TimeUnit.MINUTES))
     }
     // Existing tables must be admitted while their takeover snapshot still matches.
-    batch(top.filter(_.published), refresh = false)
+    if (!productionProbe) batch(top.filter(_.published), refresh = false)
     val writing = new AtomicBoolean(mode == "build" || mode == "partial")
     val sourceError = new AtomicReference[Throwable]()
     val mutation = new Thread(new Runnable {

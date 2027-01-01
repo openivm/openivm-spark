@@ -8,7 +8,7 @@ import org.openivm.spark.common.DeltaTableVersion
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 
 object StreamingErrorHunt {
-  import DriverHunt.{compare, event, sql}
+  import DriverHunt.{compare, ensureDeclaration, event, hashProperty, probe, productionProbe, queryHash, sql}
 
   private def stream(s: SparkSession, ddl: String, expectedFailure: Boolean): Unit = {
     val completed = new ConcurrentHashMap[String, Option[String]]()
@@ -51,11 +51,15 @@ object StreamingErrorHunt {
     val child = "default.stream_child"
     val sibling = "default.stream_sibling"
     val parentQuery = s"SELECT k,COUNT(*) AS n,SUM(v) AS total FROM $target GROUP BY k"
+    val definitions = Seq(
+      (parent, parentQuery), (child, s"SELECT * FROM $parent"), (sibling, s"SELECT * FROM $source"))
     def build(refresh: Boolean): Unit = {
-      sql(s, s"CREATE MATERIALIZED VIEW IF NOT EXISTS $parent REFRESH POLICY INCREMENTAL STRICT AS $parentQuery")
-      sql(s, s"CREATE MATERIALIZED VIEW IF NOT EXISTS $child REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM $parent")
-      sql(s, s"CREATE MATERIALIZED VIEW IF NOT EXISTS $sibling REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM $source")
-      if (refresh) Seq(parent, child, sibling).foreach(v => sql(s, s"REFRESH MATERIALIZED VIEW $v"))
+      definitions.foreach { case (name, query) =>
+        val declaration = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $name " +
+          s"TBLPROPERTIES ('$hashProperty'='${queryHash(query)}') REFRESH POLICY INCREMENTAL STRICT AS $query"
+        ensureDeclaration(s, name, query, declaration, "stream_materialization")
+        if (refresh) sql(s, s"REFRESH MATERIALIZED VIEW $name")
+      }
     }
     if (mode == "stream-seed") {
       sql(s, s"CREATE DATABASE hunt_inputs LOCATION '${root.resolve("inputs")}'")
@@ -77,6 +81,8 @@ object StreamingErrorHunt {
       return
     } else {
       require(mode == "stream-recover", mode)
+      if (productionProbe)
+        definitions.foreach { case (name, query) => probe(s, name, query, "cold_initial_before_stream_resume") }
       val floor = DeltaTableVersion.registeredDeltaLogOption(s, source).get.update().version
       event("input_floor", s"$source@$floor")
       stream(s, ddl, expectedFailure = false)
