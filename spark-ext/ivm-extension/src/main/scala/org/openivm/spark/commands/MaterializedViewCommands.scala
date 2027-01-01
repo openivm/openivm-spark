@@ -24571,7 +24571,7 @@ case class DropMaterializedViewCommand(
   )
 
   override def run(spark: SparkSession): Seq[Row] =
-    CascadeDropTiming.collect(name.unquotedString)(LakehouseRoots.command(spark)(dropView(spark)))
+    CascadeDropTiming.collect(spark, name.unquotedString)(LakehouseRoots.command(spark)(dropView(spark)))
 
   private def dropView(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
