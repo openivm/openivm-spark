@@ -4574,6 +4574,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     /** The view's rows at the end of the cut, not restricted to any owner. */
     def wholeView: DataFrame = rows(root)
 
+    def uniqueOwners(keys: DataFrame): Boolean = {
+      val names = keys.columns.toSet
+      WindowRankOne.uniqueOn(root, root.output.filter(a => names(a.name)), allowNested = true)
+    }
+
     def scoped(
         target: StructType,
         leading: Option[String],
@@ -5291,10 +5296,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         return
       }
       val most = !byInput && keyCount(keys.queryExecution.analyzed)
-        .exists(_ >= WholeViewMinRows * WholeViewProbeFraction) && whole && {
-        val affected = profile.timeStep(s"${kind}_affected_count")(UnionRepairKeys.restrict(stored, keys).count())
-        affected > total * LeftJoinKeyedRepairGuard.MaxAffectedFraction
-      }
+        .filter(_ >= WholeViewMinRows * WholeViewProbeFraction)
+        .exists { owners =>
+          whole && {
+            val limit = total * LeftJoinKeyedRepairGuard.MaxAffectedFraction
+            if (owners <= limit && planner.uniqueOwners(keys)) {
+              profile.appendStep(s"${kind}_affected_count_bound", s"rows_at_most=$owners", 0L)
+              false
+            } else profile.timeStep(s"${kind}_affected_count")(UnionRepairKeys.restrict(stored, keys).count()) > limit
+          }
+        }
       if (most && writeWhole("owners")) return
       val optimized = ranged(scoped)
       // A ranked view writes these rows too when no suffix restages them, so they are measured either way.
