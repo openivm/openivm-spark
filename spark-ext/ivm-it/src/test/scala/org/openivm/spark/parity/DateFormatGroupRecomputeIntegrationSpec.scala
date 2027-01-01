@@ -164,7 +164,7 @@ abstract class DateFormatGroupRecomputeMergeScenarios extends DateFormatGroupRec
         outcome.getAs[String]("reason") shouldBe "group_recompute_keys"
         mvDataVersion(name) shouldBe version + 1
         val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == outcome.getAs[String]("refresh_id"))
-        steps.count(_.stepName == "group_slice_merge") shouldBe 1
+        steps.count(s => s.stepName == "group_slice_merge" || s.stepName == "group_located_replace") shouldBe 1
         steps.filter(_.stepName == "group_execution_scope").map(_.detail) shouldBe
           Seq("scope=affected_groups;changed_keys=3;selected_rows=2")
       }

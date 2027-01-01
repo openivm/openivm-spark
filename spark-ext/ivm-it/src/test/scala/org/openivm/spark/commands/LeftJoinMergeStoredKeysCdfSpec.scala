@@ -24,8 +24,9 @@ class LeftJoinMergeStoredKeysCdfSpec extends IvmParitySpecBase("left-join-merge-
     )
 
   private val hash = "0123456789abcdef0123456789abcdef"
+  // Located replacement needs an unpartitioned target; keep deletion vectors on for Delta's MERGE.
   private val strict =
-    s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT"
+    s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') PARTITIONED BY (hkey) REFRESH POLICY INCREMENTAL STRICT"
 
   private val view = "ljm_status"
   private val body = """WITH base AS (
