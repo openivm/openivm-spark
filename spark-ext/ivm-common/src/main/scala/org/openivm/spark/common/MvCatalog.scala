@@ -1126,7 +1126,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
         if (OpenIvmRocksDBRegistry.isInitializingNewDb(path)) None
         else
           OpenIvmRocksDBRegistry
-            .read(spark, path, MetadataFamilies, None) { reader =>
+            .read(spark, path, MetadataFamilies, None, waitForFirstOpen = true) { reader =>
               val stored = readMetadataFrom(reader)
               require(stored.nonEmpty || registration(reader.get).isEmpty, s"Incomplete MV registration at $path")
               stored
