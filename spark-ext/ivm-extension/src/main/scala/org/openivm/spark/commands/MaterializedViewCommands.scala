@@ -6566,7 +6566,7 @@ case class CreateMaterializedViewCommand(
       val path = new Path(dataLocation)
       require(
         ReservedCreate.emptyTarget(spark, path) || DeltaTable.isDeltaTable(spark, dataLocation),
-        "Unmarked skipped-input CREATE location"
+        s"Unmarked skipped-input CREATE location: $path; keeping its files"
       )
     }
     if (!replacingTarget && archived.isEmpty && recovery.isEmpty && !skipCreate)
