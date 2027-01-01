@@ -12,7 +12,7 @@ private[commands] object PublishedTableStop {
   val out            = "default.pub_stop_output"
   val query          = s"SELECT k, SUM(v) AS total FROM $input GROUP BY k"
   val additiveQuery  = query.replace("SUM(v) AS total", "COALESCE(MAX(v), 0) AS extra, SUM(v)+1 AS total")
-  val rewrittenQuery = query.replace("SUM(v) AS total", "COALESCE(SUM(v), 0L) AS extra")
+  val rewrittenQuery = query.replace("SUM(v) AS total", "COALESCE(SUM(v), CAST(0 AS BIGINT)) AS extra")
   def snapshot(spark: SparkSession) = DeltaTableVersion.registeredDeltaLogOption(spark, out).get.update()
   def viewName(root: Path): String  = s"default.pub_stop_${root.getFileName.toString.replace('-', '_')}"
   def main(args: Array[String]): Unit = {
