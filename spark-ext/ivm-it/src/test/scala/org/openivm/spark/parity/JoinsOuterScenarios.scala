@@ -1,8 +1,15 @@
 package org.openivm.spark.parity
 
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
+import org.apache.spark.sql.catalyst.plans.logical.Join
+import org.apache.spark.sql.execution.QueryExecution
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.openivm.spark.parity.base.IvmParitySpecBase
 
 import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
+
+import scala.collection.mutable
 
 /** LEFT / RIGHT / FULL OUTER join slice of the [[JoinsSpec]] coverage.
   * See JoinsInnerSpec / JoinsDmlSpec for the remaining cases.
@@ -189,6 +196,55 @@ abstract class JoinsOuterScenarios extends IvmParitySpecBase("joins-outer") {
         "SELECT e.ename, p.title " +
           "FROM j_fo_proj_e e FULL OUTER JOIN j_fo_proj_p p ON e.id = p.emp_id"
       )
+    }
+  }
+
+  describe("(7b) 2-way FULL OUTER JOIN projection: changed keys") {
+    it("finds the rows of changed keys by equi-joins and keeps duplicates, NULL keys and match changes exact") {
+      sql("CREATE TABLE IF NOT EXISTS j_fo_keys_l(k INT, a STRING) USING DELTA")
+      sql("CREATE TABLE IF NOT EXISTS j_fo_keys_r(k INT, b STRING) USING DELTA")
+      sql("INSERT INTO j_fo_keys_l VALUES (1, 'x'), (1, 'x'), (2, 'y'), (3, 'z'), (NULL, 'n'), (NULL, 'n')")
+      sql("INSERT INTO j_fo_keys_r VALUES (1, 'p'), (2, 'q'), (2, 'q'), (4, 'r'), (NULL, 'm')")
+      val body =
+        "SELECT COALESCE(l.k, r.k) AS k, l.a, r.b FROM j_fo_keys_l l FULL OUTER JOIN j_fo_keys_r r ON l.k = r.k"
+      sql(s"CREATE MATERIALIZED VIEW mv_j_fo_keys REFRESH POLICY INCREMENTAL STRICT AS $body")
+      assertMvCorrect("mv_j_fo_keys", body)
+      // The program names each changed key `_k`. Finding a key's rows without an equality is a nested loop over
+      // every row compared.
+      val nestedLoops = mutable.ArrayBuffer.empty[String]
+      val listener = new QueryExecutionListener {
+        override def onSuccess(name: String, qe: QueryExecution, durationNs: Long): Unit = {
+          val loops = qe.optimizedPlan.collect {
+            case join: Join
+                if join.condition.exists(_.references.exists(_.name == "_k")) &&
+                  ExtractEquiJoinKeys.unapply(join).isEmpty =>
+              join.condition.get.sql
+          }
+          nestedLoops.synchronized(nestedLoops ++= loops)
+        }
+        override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
+      }
+      def refreshed(): Unit = {
+        OpenIvmCostCountBus.drain(spark.sparkContext)
+        spark.listenerManager.register(listener)
+        try {
+          refreshMv("mv_j_fo_keys")
+          OpenIvmCostCountBus.drain(spark.sparkContext)
+        } finally spark.listenerManager.unregister(listener)
+        assertMvCorrect("mv_j_fo_keys", body)
+      }
+      // 2 loses its right rows, 3 and 4 gain a match, both copies of 1 change and NULL keys grow on both sides.
+      sql("DELETE FROM j_fo_keys_r WHERE k = 2")
+      sql("INSERT INTO j_fo_keys_l VALUES (4, 'w'), (NULL, 'n')")
+      sql("INSERT INTO j_fo_keys_r VALUES (3, 's'), (3, 's'), (NULL, 'm')")
+      sql("UPDATE j_fo_keys_l SET a = 'x2' WHERE k = 1")
+      refreshed()
+      // And back: 2 is matched again, 3 and 4 are unmatched again.
+      sql("INSERT INTO j_fo_keys_r VALUES (2, 'q')")
+      sql("DELETE FROM j_fo_keys_l WHERE k = 4")
+      sql("DELETE FROM j_fo_keys_r WHERE k = 3")
+      refreshed()
+      nestedLoops.synchronized(nestedLoops.toList) shouldBe empty
     }
   }
 
