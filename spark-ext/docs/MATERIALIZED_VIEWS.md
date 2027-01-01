@@ -150,6 +150,9 @@ takeover still has its original unowned destination at the authorized UUID and
 version, `SHOW OPENIVM REFRESH ELIGIBILITY` returns `lifecycle_required` with
 `public_relation_missing`. The probe does not publish or renew a stale guard.
 Repeat the identical CREATE IF NOT EXISTS to finish publication before REFRESH.
+For a new destination reserved while empty, this retry can commit version zero
+without reading or deleting Parquet files left by the interrupted attempt.
+An occupied destination is still refused at the original CREATE.
 Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
 (subject to retention) and `openivm.publication.reason=replace_takeover`.
 A concurrent destination change refuses the commit. Location checks

@@ -26,6 +26,24 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
   private def adopt(name: String, table: String, query: String): String =
     publish(name, table, query, s",'openivm.publish.takeover'='${guard(table)}'")
 
+  it("#777 refuses to reserve a new destination containing a foreign Parquet file") {
+    sql("CREATE TABLE pub777_src(k INT) USING DELTA")
+    sql("INSERT INTO pub777_src VALUES (1)")
+    val out      = "pub777_copy"
+    val id       = spark.sessionState.sqlParser.parseTableIdentifier(out)
+    val root     = Paths.get(spark.sessionState.catalog.defaultTablePath(id))
+    val foreign  = Files.createDirectories(root).resolve("foreign.parquet")
+    val contents = Array[Byte](1, 2, 3)
+    Files.write(foreign, contents)
+    val ddl = publish("pub777_mv", out, "SELECT k FROM pub777_src", ",'openivm.publish.replace'='true'")
+    intercept[IllegalArgumentException](sql(ddl)).getMessage should include(
+      "Refusing existing publication destination"
+    )
+    MvCatalog.relationExists(spark, out) shouldBe false
+    Files.exists(root.resolve("_delta_log")) shouldBe false
+    Files.readAllBytes(foreign).toSeq shouldBe contents.toSeq
+  }
+
   it("#564 projects public rows, advances an idle receipt without files, and only appends the new rows") {
     sql("CREATE TABLE pub564_src(k INT,v STRING) USING DELTA")
     sql("INSERT INTO pub564_src VALUES (1,'a'),(2,NULL)")

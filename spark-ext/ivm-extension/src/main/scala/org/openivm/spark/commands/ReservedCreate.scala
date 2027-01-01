@@ -79,18 +79,29 @@ private[commands] object ReservedCreate {
     RewriteLineage.sha256Utf8(hashes.sorted.mkString).getBytes(UTF_8)
   }
 
-  /** A failed Delta write can create its log directories before producing even one file. Reuse only those
-    * empty directories; the next transaction creates version zero without removing anything there.
-    */
-  def emptyTarget(spark: SparkSession, root: Path): Boolean = {
+  def emptyTarget(spark: SparkSession, root: Path): Boolean =
+    uncommittedTarget(spark, root, allowData = false)
+
+  // Only a reserved retry can leave unreferenced Parquet beside the empty Delta log scaffold.
+  def uncommittedTarget(spark: SparkSession, root: Path, allowData: Boolean): Boolean = {
     val fs                       = root.getFileSystem(spark.sessionState.newHadoopConf())
     def dir(path: Path): Boolean = fs.getFileLinkStatus(path).isDirectory && !fs.getFileLinkStatus(path).isSymlink
+    def data(path: Path): Boolean = {
+      val status = fs.getFileLinkStatus(path)
+      if (status.isSymlink) false
+      else if (!status.isDirectory) status.isFile && path.getName.endsWith(".parquet")
+      else
+        !path.getName.startsWith(".") && (!path.getName.startsWith("_") || path.getName.contains("=")) &&
+        fs.listStatus(path).forall(entry => data(entry.getPath))
+    }
     !fs.exists(root) || (dir(root) && fs.listStatus(root).forall { entry =>
       val log = entry.getPath
-      log.getName == "_delta_log" && dir(log) && fs.listStatus(log).forall { child =>
-        val path = child.getPath
-        Set("_commits", "_staged_commits")(path.getName) && dir(path) && fs.listStatus(path).isEmpty
-      }
+      if (log.getName != "_delta_log") allowData && data(log)
+      else
+        dir(log) && fs.listStatus(log).forall { child =>
+          val path = child.getPath
+          Set("_commits", "_staged_commits")(path.getName) && dir(path) && fs.listStatus(path).isEmpty
+        }
     })
   }
 
