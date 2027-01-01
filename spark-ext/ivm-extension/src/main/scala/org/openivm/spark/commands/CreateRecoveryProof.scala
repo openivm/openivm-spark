@@ -300,26 +300,30 @@ private[commands] final class CreateRecoveryProof(
   }
 
   // An input view without replayable SQL cannot authorize a future recovery.
-  def record(target: Snapshot): Unit =
+  def record(target: Snapshot, receipt: CreateCommitReceipt): Unit =
     RefreshEvidence.viewDefinitions(plan).foreach { views =>
-      write(spark, path, digest(target, views))
+      if (receipt.tableId != target.metadata.id || receipt.commits.size - 1L != target.version)
+        throw new CreateCommitReceipt.Unverified(location, new IllegalStateException("CREATE changed before proof"))
+      write(spark, path, bindHistory(digest(target, views), receipt))
     }
 
-  def verify(target: Snapshot, registered: Boolean): Unit = {
+  private def bindHistory(definition: Array[Byte], receipt: CreateCommitReceipt): Array[Byte] =
+    RewriteLineage
+      .sha256Utf8(s"create-history-v2:${new String(definition, US_ASCII)}:${receipt.commits.mkString(",")}")
+      .getBytes(US_ASCII)
+
+  def verify(target: Snapshot, registered: Boolean): Option[CreateCommitReceipt] = {
     requireQueryHash(command, location, target.metadata.configuration)
 
     if (!recorded) {
-      if (target.metadata.configuration.contains(PrecommitProperty)) {
-        verifyStaged(target)
-        return
-      }
+      if (target.metadata.configuration.contains(PrecommitProperty)) return Some(verifyStaged(target))
       // An unmarked legacy load can identify its declaration only through a matching client hash.
       if (
         command.properties.exists { case (key, value) =>
           key.equalsIgnoreCase(MaterializedViewLifecycle.QueryHashKey) && value.trim.nonEmpty
         } && !fs.exists(path) && !target.metadata.configuration.contains(RequiredProperty) && !registered &&
         !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(command.name))
-      ) return
+      ) return None
       refuse(
         "proof",
         s"Missing the original CREATE proof for the Delta data at $location. If no other relation uses that " +
@@ -331,10 +335,23 @@ private[commands] final class CreateRecoveryProof(
       .getOrElse(
         refuse("view_definition", s"Unverifiable CREATE view definition. ${OpenIvmCreateNotAdoptedException.Remedy}")
       )
-    if (!settingsCandidates.exists(sqlSettings => matches(spark, path, digest(target, views, sqlSettings))))
+    val definitions = settingsCandidates.map(sqlSettings => digest(target, views, sqlSettings))
+    val token = target.metadata.configuration.getOrElse(
+      CreateCommitReceipt.TokenKey,
+      refuse("commit_history", s"Missing original CREATE write token. ${OpenIvmCreateNotAdoptedException.Remedy}")
+    )
+    val receipt = CreateCommitReceipt.read(spark, location, token)
+    if (
+      receipt.tableId == target.metadata.id && receipt.commits.size - 1L == target.version &&
+      definitions.exists(d => matches(spark, path, bindHistory(d, receipt)))
+    ) Some(receipt)
+    // An older final marker covered the definition but not the commits. Its staged evidence must still prove the load.
+    else if (target.metadata.configuration.contains(PrecommitProperty) && definitions.exists(matches(spark, path, _)))
+      Some(verifyStaged(target))
+    else
       refuse(
         "definition",
-        s"CREATE definition or target differs from the original load at $location. " +
+        s"CREATE definition, target or committed history differs from the original load at $location. " +
           OpenIvmCreateNotAdoptedException.Remedy
       )
   }
