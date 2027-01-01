@@ -22,29 +22,40 @@ private[commands] object SharedSubplans {
   // after those rewrites, so every shared definition still reads the accepted input snapshot and retained state.
   def rows(frame: DataFrame): DataFrame = {
     val plan = frame.queryExecution.analyzed
-    if (plan.exists {
-          case _: WithCTE => true
-          case p =>
+    val safe = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+    def independent(p: LogicalPlan): Boolean = {
+      val known = safe.get(p)
+      if (known != null) known.booleanValue
+      else {
+        val boundary = p match {
+          case _: WithCTE | _: CTERelationRef => true
+          case _ =>
             p.expressions.exists(_.exists {
               case _: OuterReference | _: SubqueryExpression => true
-              case _                                        => false
+              case _                                         => false
             })
-        }) return frame
+        }
+        val result = !boundary && p.children.forall(independent)
+        safe.put(p, java.lang.Boolean.valueOf(result))
+        result
+      }
+    }
 
     def costly(p: LogicalPlan): Boolean = p match {
       case _: Aggregate | _: Join | _: Window | _: Distinct | _: Deduplicate => true
-      case _                                                               => false
+      case _                                                                 => false
     }
     val count = mutable.Map.empty[LogicalPlan, Int].withDefaultValue(0)
     plan.foreach { p =>
-      if (costly(p) && p.deterministic) count(p.canonicalized) += 1
+      if (costly(p) && independent(p) && p.deterministic) count(p.canonicalized) += 1
     }
     val repeated = count.collect { case (p, n) if n > 1 => p }.toSet
     if (repeated.isEmpty) return frame
 
     val definitions = mutable.LinkedHashMap.empty[LogicalPlan, CTERelationDef]
     def visit(p: LogicalPlan): LogicalPlan = {
-      val key = if (costly(p) && p.deterministic) Some(p.canonicalized).filter(repeated) else None
+      val key =
+        if (costly(p) && independent(p) && p.deterministic) Some(p.canonicalized).filter(repeated) else None
       key match {
         case Some(k) =>
           val definition = definitions.getOrElseUpdate(k, CTERelationDef(p.mapChildren(visit)))

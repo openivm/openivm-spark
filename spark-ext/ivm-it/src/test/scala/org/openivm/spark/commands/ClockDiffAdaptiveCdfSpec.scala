@@ -48,8 +48,9 @@ class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") 
     expected.exceptAll(actual).count() shouldBe 0L
   }
 
-  private def check(regional: Boolean): Unit = {
-    val prefix = if (regional) "cdac_region" else "cdac_whole"
+  private def check(regional: Boolean, repeated: Boolean = false): Unit = {
+    val path   = if (regional) "region" else "whole"
+    val prefix = s"cdac_${path}_${if (repeated) "shared" else "opaque"}"
     val source = s"${prefix}_source"
     val view   = s"${prefix}_mv"
     sql(s"CREATE TABLE $source(k BIGINT, v STRING) USING DELTA")
@@ -66,6 +67,17 @@ class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") 
       .withColumn("v", when(col("k") === 9L, lit("changed")).otherwise(col("v")))
       .unionByName(prior.where(col("k") === 11L))
 
+    def repeatedJoin(frame: DataFrame): DataFrame = {
+      val incoming = frame.as("incoming")
+      val keys     = spark.range(2).select(col("id").as("bucket"))
+      val joined = incoming
+        .join(keys, col("incoming.k") % 2L === col("bucket"), "left")
+        .select("incoming.*")
+      joined
+        .where(col("k").isNull || col("k") < 12L)
+        .unionByName(joined.where(col("k").isNull || col("k") >= 12L))
+    }
+    val expected            = if (repeated) repeatedJoin(fresh) else fresh
     val expectedEvaluations = fresh.count()
     val evaluations         = spark.sparkContext.longAccumulator(s"$prefix-evaluations")
     val observed = fresh.queryExecution.toRdd.mapPartitions { rows =>
@@ -74,7 +86,8 @@ class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") 
         row
       }
     }
-    val measured = StreamingDatasetAccess.fromInternalRows(spark, observed, fresh.schema)
+    val observedRows = StreamingDatasetAccess.fromInternalRows(spark, observed, fresh.schema)
+    val measured     = if (repeated) repeatedJoin(observedRows) else observedRows
     def write(stored: MvMetadata): Long = {
       val profile   = RefreshProfile.start(spark, s"default.$view", RefreshProfile.Mode.Refresh)
       var completed = false
@@ -104,7 +117,7 @@ class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") 
     tasks should be < ShufflePartitions.toLong
     val after = DeltaTableVersion.requireLatest(spark, meta.location)
     after shouldBe before + 1L
-    same(spark.read.format("delta").load(meta.location), fresh)
+    same(spark.read.format("delta").load(meta.location), expected)
     val cdf = spark.read
       .format("delta")
       .option("readChangeFeed", "true")
@@ -113,13 +126,13 @@ class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") 
       .load(meta.location)
     def images(kind: String): DataFrame =
       cdf.where(col("_change_type") === kind).select(prior.columns.toIndexedSeq.map(col): _*)
-    same(images("insert"), fresh.exceptAll(prior))
-    same(images("delete"), prior.exceptAll(fresh))
+    same(images("insert"), expected.exceptAll(prior))
+    same(images("delete"), prior.exceptAll(expected))
 
     write(meta.copy(lastVersion = after)) should be < ShufflePartitions.toLong
     evaluations.value shouldBe expectedEvaluations * 2L
     DeltaTableVersion.requireLatest(spark, meta.location) shouldBe after
-    same(spark.read.format("delta").load(meta.location), fresh)
+    same(spark.read.format("delta").load(meta.location), expected)
   }
 
   it("coalesces the whole-window diff before caching and preserves exact bags and change rows") {
@@ -128,5 +141,13 @@ class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") 
 
   it("coalesces the regional diff before caching without changing rows outside its region") {
     check(regional = true)
+  }
+
+  it("evaluates a repeated whole-window join once while preserving nulls, duplicate bags and CDF") {
+    check(regional = false, repeated = true)
+  }
+
+  it("shares a repeated regional join without widening the write or duplicating its input evaluation") {
+    check(regional = true, repeated = true)
   }
 }
