@@ -4,6 +4,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot, SnapshotDescriptor}
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -23,8 +24,8 @@ import scala.util.Try
   * that made it. It never answers on its own: every read first takes the catalog entries the kept analysis was built
   * from out of the catalog again, in one call for all names of a database, and compares them. So a relation that was
   * dropped, replaced or altered since, by this statement or by anyone else, is analyzed again, exactly as
-  * `spark.table` would. Only Delta tables of the session catalog, and views over nothing else, are kept. A name the
-  * catalog reports under another database, as a managed lakehouse does, is not.
+  * `spark.table` would. Only Delta tables of the session catalog, and views over nothing else, are kept. A managed
+  * lakehouse reports a name under its internal database; its entry is compared there.
   */
 private[spark] object StatementRelations {
 
@@ -44,10 +45,19 @@ private[spark] object StatementRelations {
           val rows = spark.table(name)
           val plan = rows.queryExecution.analyzed
           for (kept <- StatementSnapshots.relations(spark); id <- identifier(spark, name))
-            if (entries(plan).exists(_.headOption.exists(isEntry(_, id)))) kept(id) = plan else kept -= id
+            if (entries(plan).exists(_.headOption.exists(isEntry(spark, _, id)))) kept(id) = plan else kept -= id
           rows
       }
   }
+
+  /** The analysis of `name` for a reader of its catalog entries and the Delta logs behind them, not of its rows: the
+    * kept one while the catalog still registers it and each of its tables is still the one it read.
+    */
+  def analysis(spark: SparkSession, name: String): LogicalPlan =
+    registered(spark, Seq(name))
+      .get(name)
+      .filter(readsTables(_)(StatementSnapshots.latest, (head, read) => head.metadata.id == read.metadata.id))
+      .getOrElse(table(spark, name).queryExecution.analyzed)
 
   /** The kept analyses of those of `names` that the catalog still registers as they were analyzed. The Delta tables
     * they read are the ones the names resolve to now, but may have newer commits than the analysis read.
@@ -87,9 +97,11 @@ private[spark] object StatementRelations {
       }
   }
 
-  private def isEntry(entry: CatalogTable, id: TableIdentifier): Boolean =
+  private def isEntry(spark: SparkSession, entry: CatalogTable, id: TableIdentifier): Boolean =
     entry.identifier.table.equalsIgnoreCase(id.table) &&
-      entry.identifier.database.exists(database => id.database.exists(_.equalsIgnoreCase(database)))
+      (entry.identifier.database.exists(database => id.database.exists(_.equalsIgnoreCase(database))) ||
+        Try(SessionCatalogLookup.tableMetadata(spark, id)).toOption.flatten
+          .exists(table => local(table.identifier) == local(entry.identifier)))
 
   private def local(id: TableIdentifier): TableIdentifier = TableIdentifier(id.table, id.database)
 
@@ -134,8 +146,15 @@ private[spark] object StatementRelations {
 
   /** Whether every Delta table `plan` reads is still at the version the analysis read, looked at after `asked`. */
   private def atHead(plan: LogicalPlan, asked: Long): Boolean =
+    readsTables(plan)(
+      _.update(checkIfUpdatedSinceTs = Some(asked)),
+      (head, read) => head.version == read.version && head.metadata.id == read.metadata.id
+    )
+
+  private def readsTables(
+      plan: LogicalPlan
+  )(latest: DeltaLog => Snapshot, same: (Snapshot, SnapshotDescriptor) => Boolean) =
     Try(plan.collect { case relation: LogicalRelation => fileIndex(relation) }.flatten.forall { index =>
-      val head = index.deltaLog.update(checkIfUpdatedSinceTs = Some(asked))
-      head.version == index.snapshotAtAnalysis.version && head.metadata.id == index.snapshotAtAnalysis.metadata.id
+      same(latest(index.deltaLog), index.snapshotAtAnalysis)
     }).getOrElse(false)
 }
