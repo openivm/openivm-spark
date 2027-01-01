@@ -140,4 +140,72 @@ class SourceHistoryContinuitySpec extends IvmParitySpecBase("source-history-cont
       reads shouldBe empty
     } finally SourceHistory.observeReadForTesting = _ => ()
   }
+
+  it("refuses a rewritten target even when OPTIMIZE reaches its saved version, but accepts continuous maintenance") {
+    sql("CREATE DATABASE IF NOT EXISTS shc_marked")
+    for {
+      marked <- Seq(false, true)
+      (rewritten, policy, tag) <- Seq(
+        (true, "INCREMENTAL STRICT", "rewritten"),
+        (true, "AUTO", "repair"),
+        (false, "INCREMENTAL STRICT", "continuous")
+      )
+    } withClue(s"marked=$marked target=$tag: ") {
+      val name     = s"shc_target_${if (marked) "m" else "o"}_$tag"
+      val source   = s"${if (marked) "shc_marked" else "default"}.$name"
+      val view     = s"${name}_mv"
+      val query    = s"SELECT id FROM $source"
+      def metadata = MvCatalog.lookup(spark, TableIdentifier(view)).get
+      sql(s"CREATE TABLE $source (id INT) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1), (1)")
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY $policy AS $query")
+      sql(s"INSERT INTO $source VALUES (2)")
+      refreshMv(view)
+      val location = metadata.location
+      val start    = DeltaTableVersion.requireSnapshot(spark, location)
+      val path     = new File(start.deltaLog.dataPath.toUri)
+      val lagged   = new File(path.getParentFile, s"${path.getName}_lagged")
+      if (rewritten) copy(path, lagged)
+      sql(s"INSERT INTO $source VALUES (3), (3)")
+      refreshMv(view)
+      assertMvCorrect(view, query)
+      val recorded = metadata
+      def rejected(): Exception = {
+        val version = DeltaTableVersion.requireLatest(spark, location)
+        val cursors = CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(recorded.name), recorded.sourceTables)
+        val error   = intercept[Exception](refreshMv(view))
+        metadata shouldBe recorded
+        DeltaTableVersion.requireLatest(spark, location) shouldBe version
+        CdfWatermarkCatalog.getAll(
+          spark,
+          MvCommandHelper.metaName(recorded.name),
+          recorded.sourceTables
+        ) shouldBe cursors
+        error
+      }
+      val behind = if (rewritten) {
+        Files.move(path.toPath, path.toPath.resolveSibling(s"${path.getName}_healthy"))
+        Files.move(lagged.toPath, path.toPath)
+        DeltaLog.invalidateCache(spark, new Path(path.toURI))
+        if (policy != "AUTO") Some(rejected()) else None
+      } else None
+      sql(s"OPTIMIZE delta.`$location`")
+      val compacted = DeltaTableVersion.requireSnapshot(spark, location)
+      compacted.metadata.id shouldBe start.metadata.id
+      compacted.version shouldBe (if (rewritten) recorded.lastVersion else recorded.lastVersion + 1)
+      if (rewritten && policy != "AUTO") {
+        (rejected() +: behind.toSeq).foreach {
+          case error: DeltaInputRefresh.UnprovenTarget => error.reason shouldBe MvStateLag.HistoryChanged
+          case error                                   => fail("Expected a typed target-history refusal", error)
+        }
+      } else {
+        refreshMv(view)
+        assertMvCorrect(view, query)
+        if (!rewritten) DeltaTableVersion.requireLatest(spark, location) shouldBe compacted.version
+        sql(s"INSERT INTO $source VALUES (4)")
+        refreshMv(view)
+        assertMvCorrect(view, query)
+      }
+    }
+  }
 }

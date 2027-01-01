@@ -163,8 +163,9 @@ private[commands] object SubscriptionSchemaChange {
     if (projection && (entries.size != 1 || names.toSet != read(name))) refuse(None)
     val captured = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query)
     SourceHistory.requireMarked(spark, meta, captured)
-    val target     = DeltaLog.forTable(spark, new Path(meta.location))
-    val head       = target.update()
+    val target = DeltaLog.forTable(spark, new Path(meta.location))
+    val head   = target.update()
+    if (SourceHistory.targetChanged(meta, head)) throw MvStateLag.rewritten(view)
     val recovering = committed(meta, head)
     val saved      = json.readTree(head.metadata.configuration.getOrElse(Property, refuse(None))).path(Receipt)
     val ends =
