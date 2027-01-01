@@ -97,12 +97,19 @@ class WindowUnionDerivedKeysCdfSpec extends IvmParitySpecBase("window-union-deri
         assertMvCorrect("wudk_account", accountSql)
 
         val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.split("\\.").last == "wudk_account")
-        steps.map(_.stepName) should contain("window_derived_affected_keys")
         val statements = sql("SHOW OPENIVM QUERY LOG")
           .collect()
           .filter(_.getString(1).split("\\.").last == "wudk_account")
           .map(_.getString(9))
           .filterNot(_.contains("openivm_views"))
+        // The compiler can now derive the affected accounts directly. When it does, verify
+        // both feeds are present instead of requiring a second derivation in Spark.
+        if (!steps.exists(_.stepName == "window_derived_affected_keys")) {
+          val affected = statements.find(_.contains("VIEW openivm_affected_wudk_account AS")).get
+          affected should include("openivm_delta_wudk_profile")
+          affected should include("openivm_delta_wudk_registry")
+          affected should include("openivm_changed_partitions")
+        }
         // No whole-result diff, and the replacement filters its snapshot by the literal keys.
         statements.mkString("\n") should not include "openivm_window_current"
         val replace   = statements.find(_.contains("REPLACE WHERE")).getOrElse(fail("missing REPLACE WHERE"))

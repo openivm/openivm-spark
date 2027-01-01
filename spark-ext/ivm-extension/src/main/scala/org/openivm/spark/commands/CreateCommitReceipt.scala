@@ -5,14 +5,36 @@ import org.apache.commons.codec.binary.Hex
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.{Action, Metadata}
+import org.apache.spark.sql.delta.actions.{Action, CommitInfo, Metadata}
+import org.openivm.spark.common.DeltaCommitClassifier
 
 import java.io.{BufferedReader, InputStreamReader}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.DigestInputStream
 import scala.util.control.NonFatal
 
-private[commands] final case class CreateCommitReceipt(tableId: String, commits: Vector[String])
+private[commands] final case class CreateCommitReceipt(tableId: String, commits: Vector[String]) {
+
+  // Delta may synchronously cluster a CTAS before it returns. Only carry the load's proof through a complete
+  // sequence of OPTIMIZE commits that preserve rows, metadata and protocol. A missing proof costs a check at refresh.
+  def ctasRowsIntact(spark: SparkSession, path: String, version: Long): Boolean =
+    if (version != commits.size - 1L) false
+    else if (version == 0L) true
+    else
+      try {
+        DeltaLog
+          .forTable(spark, new Path(path))
+          .getChanges(1L, failOnDataLoss = true)
+          .takeWhile(_._1 <= version)
+          .takeWhile { case (_, changes) =>
+            val actions = changes.toVector
+            actions.collect { case info: CommitInfo => info.operation } == Seq("OPTIMIZE") &&
+            DeltaCommitClassifier.maintains(actions)
+          }
+          .map(_._1)
+          .sameElements((1L to version).iterator)
+      } catch { case NonFatal(_) => false }
+}
 
 private[commands] object CreateCommitReceipt {
   val TokenKey = "openivm.create.writeToken"

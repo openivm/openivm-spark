@@ -156,6 +156,8 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       })
   }
 
+  final case class Repair(keys: String, targetKey: String, current: String)
+
   /** A left-deep chain of lookups independent of one another can change only
     * when the preserved row changes or a signed lookup row joins it.
     */
@@ -166,7 +168,7 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       active: Set[String],
       compiled: SparkRefreshRewriter.LeftJoinRepairSource,
       snapshotViewNames: Map[String, Set[String]] = Map.empty
-  ): Option[String] = try {
+  ): Option[Repair] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
     val ids      = sources.map(source => source -> parser.parseTableIdentifier(source))
@@ -232,11 +234,6 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       .get(base.source)
       .exists(_.exists(alias => resolver(compiledId.table, alias)))
     if (!sameBase && !pinnedBase) return None
-    val key = parser.parseExpression(lineage.column) match {
-      case attr: UnresolvedAttribute if attr.nameParts.size == 1 => attr.nameParts.head
-      case _                                                     => return None
-    }
-    if (!base.columns.values.exists(a => resolver(a.name, key))) return None
     final case class Key(left: Attribute, right: Attribute, nullSafe: Boolean)
     val right = lookups.map { join =>
       if (join.joinType != LeftOuter || join.hint != JoinHint.NONE || !safe(join)) return None
@@ -261,6 +258,27 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
 
     def quote(s: String): String      = "`" + s.replace("`", "``") + "`"
     def delta(source: String): String = quote(StagingDeltaView.deltaViewName(source))
+    val (key, targetKey, current) = lineage.column match {
+      case Some(column) =>
+        val key = parser.parseExpression(column) match {
+          case a: UnresolvedAttribute if a.nameParts.size == 1 => a.nameParts.head
+          case _                                               => return None
+        }
+        if (!base.columns.values.exists(a => resolver(a.name, key))) return None
+        (key, "openivm_left_key", compiled.body)
+      case None =>
+        // Keep the stored identity intact. Group both signs and the complete
+        // replacement by the same, directly exposed fact column instead.
+        val keys = right.flatMap(_._2.map(_.left.exprId)).toSet
+        val out = analyzed.output
+          .find { a =>
+            base.columns.get(a).exists(b => keys(b.exprId) && CdfNetChangeGrouping.lossless(b.dataType)) &&
+            analyzed.output.count(o => resolver(o.name, a.name)) == 1
+          }
+          .getOrElse(return None)
+        val key = base.columns(out).name
+        (key, out.name, compiled.scopedBy(quote(key), quote(out.name)).getOrElse(return None))
+    }
     val direct =
       if (active(base.source))
         Seq(s"SELECT ${quote(key)} AS openivm_left_key FROM ${delta(base.source)}")
@@ -306,7 +324,10 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
     }
     val arms = direct ++ activeLookups.flatMap(lookup => directLookups.get(lookup._1)) ++ dependent
     if (arms.isEmpty) None
-    else Some(s"SELECT DISTINCT openivm_left_key FROM (${arms.mkString("\nUNION ALL\n")}) openivm_affected_rows")
+    else {
+      val keys = s"SELECT DISTINCT openivm_left_key FROM (${arms.mkString("\nUNION ALL\n")}) openivm_affected_rows"
+      Some(Repair(keys, targetKey, current))
+    }
   } catch {
     case NonFatal(error) =>
       logDebug("Retaining native delta calculation for an unsupported outer join", error)

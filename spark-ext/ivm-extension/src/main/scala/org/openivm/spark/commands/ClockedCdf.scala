@@ -9,7 +9,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.files.TahoeFileIndex
-import org.apache.spark.sql.execution.FileSourceScanExec
+import org.apache.spark.sql.execution.{FileSourceScanExec, SQLExecution}
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.functions.{col, expr}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -74,6 +74,8 @@ private[commands] object ClockedCdf {
     // A plan that reads each input only at the version a refresh captures needs no proof that the log rebuilds an
     // earlier one.
     def readsPriorInputs: Boolean = true
+    // A plan that consumes only the net row count can sum the original change signs directly.
+    def readsOnlyCounts: Boolean = false
     def changes(input: Inputs): Option[Result]
   }
 
@@ -230,7 +232,7 @@ private[commands] object ClockedCdf {
   final case class Update(
       step: String,
       write: () => Unit,
-      uniformClock: Option[String] = None,
+      uniformClock: Option[ForwardedClock.Stamp] = None,
       textWindow: Option[ExactTextCdf.ClockedWindow] = None,
       // Once `write` ran, the rows it rewrote outside the region it could not prove, removed and appended (#597).
       repaired: () => Option[(Long, Long)] = () => None,
@@ -509,11 +511,14 @@ private[commands] object ClockedCdf {
       if (keptRows.nonEmpty) profile.appendStep("clocked_rows_kept", s"inputs=${keptRows.size}", 0L)
       // An update of only columns the plan does not read leaves images that cancel, yet each would name a key to
       // repair (#544). Only a range that can take a row out holds such images.
-      val cancelling =
-        if (CdfNetChangeGrouping.valueDetermined(plan.frozen))
-          verified.collect { case (batch, false, true) => batch.baseTable }.toSet
-        else Set.empty[String]
-      if (cancelling.nonEmpty) profile.appendStep("change_images_netted", s"inputs=${cancelling.size}", 0L)
+      lazy val cancelling = {
+        val sources =
+          if (!plan.readsOnlyCounts && CdfNetChangeGrouping.valueDetermined(plan.frozen))
+            verified.collect { case (batch, false, true) => batch.baseTable }.toSet
+          else Set.empty[String]
+        if (sources.nonEmpty) profile.appendStep("change_images_netted", s"inputs=${sources.size}", 0L)
+        sources
+      }
       // Rebind only the before-image files. The signed feed and the published
       // watermark still describe the entire interval collected by the caller.
       val agedNames = aged.keysIterator.map(_.baseTable).toSet
@@ -586,7 +591,19 @@ private[commands] object ClockedCdf {
           batches.filterNot(batch => unread.contains(batch.baseTable)),
           batch => {
             val source = inputs(batch.baseTable)
-            val exact  = plan.byteExactOrder || plan.textWindow(source)
+            // Keep the Catalyst bytes for collected feeds too. They still use the
+            // collected relation's range, identity, schema and scan-time file checks.
+            val conf     = spark.sessionState.conf
+            val captured = collected.contains(source.name)
+            val direct = !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles && !aged.contains(batch) &&
+              (captured || locked.get(source.name).exists(s => !LogInputs.isLogInput(s.log)))
+            val exact = plan.byteExactOrder || plan.textWindow(source)
+            if (direct && !exact)
+              profile.appendStep(
+                if (captured) "clocked_collected_change_feed" else "clocked_locked_change_feed",
+                "",
+                0L
+              )
             def read(byteExact: Boolean): DataFrame =
               readChanges(
                 spark,
@@ -598,12 +615,16 @@ private[commands] object ClockedCdf {
                 collected = collected.get(batch.baseTable),
                 staged = aged.get(batch)
               )
-            val rows = read(exact)
-            // Delta's change feed decodes text that isn't valid UTF-8 into U+FFFD, which would key, bound or hash
-            // other rows, so such a batch is read again byte for byte (#562).
-            val logInput = aged.get(batch).isEmpty && collected.get(batch.baseTable).isEmpty &&
-              LogInputs.logOf(spark, source.dataPath).isDefined
-            val feed = if (exact || !ExactChanges.rereads(spark, logInput, rows)) rows else read(byteExact = true)
+            val feed =
+              if (exact || direct) read(byteExact = true)
+              else {
+                // Delta can decode invalid UTF-8 as U+FFFD. In that case recover the
+                // original bytes before deriving a key, bound, or hash (#562).
+                val rows = read(byteExact = false)
+                val logInput = aged.get(batch).isEmpty && collected.get(batch.baseTable).isEmpty &&
+                  LogInputs.logOf(spark, source.dataPath).isDefined
+                if (ExactChanges.rereads(spark, logInput, rows)) read(byteExact = true) else rows
+              }
             // The same columns as an empty relation let the optimizer drop each join the feed reaches.
             if (keptRows(batch.baseTable))
               StreamingDatasetAccess.ofRows(
@@ -611,15 +632,10 @@ private[commands] object ClockedCdf {
                 LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()))
               )
             else if (cancelling(batch.baseTable)) {
-              val netted = NetProjection.withoutCancelledImages(feed, projected(source).fieldNames.toSeq)
-              // Images that all cancel change no row. Beside other changed inputs, read them as a kept input's empty
-              // relation, so a plan keys its repair on the inputs that changed.
-              if (batches.count(b => !unread.contains(b.baseTable)) > 1 && netted.isEmpty)
-                StreamingDatasetAccess.ofRows(
-                  spark,
-                  LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()))
-                )
-              else netted
+              val columns = projected(source).fieldNames.toSeq
+              // A single changed input has no other branch to prune, so leave it lazy.
+              if (batches.count(b => !unread.contains(b.baseTable)) > 1) probeImages(feed, columns, profile)
+              else NetProjection.withoutCancelledImages(feed, columns)
             } else feed
           },
           appends.nonEmpty || insertOnly,
@@ -659,6 +675,35 @@ private[commands] object ClockedCdf {
         case u: Update if textWindow =>
           u.copy(textWindow = Some(new ExactTextCdf.ClockedWindow(spark, meta, pinned, state(Property))))
         case other => other
+      }
+    }
+  }
+
+  // The multi-input path probes for an empty net to prune unrelated joins.
+  // If that probe already saw every image within the local key budget, keep
+  // those exact rows, including duplicates and the change type, for the repair.
+  private[commands] def probeImages(feed: DataFrame, columns: Seq[String], profile: RefreshProfile): DataFrame = {
+    val spark  = feed.sparkSession
+    var packed = false
+    val netted = NetProjection.withoutCancelledImages(feed, columns, _ => packed = true)
+    def local(rows: Seq[org.apache.spark.sql.catalyst.InternalRow]): DataFrame =
+      StreamingDatasetAccess.ofRows(
+        spark,
+        LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()), rows)
+      )
+    if (!packed) {
+      if (netted.isEmpty) local(Nil) else netted
+    } else {
+      val conf      = spark.sessionState.conf
+      val limit     = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
+      val execution = netted.queryExecution
+      val (count, _, images) = SQLExecution.withNewExecutionId(execution, Some("clocked_net_probe")) {
+        WindowPartitionKeys.stagedKeys(execution.toRdd, limit, keepKeys = true)
+      }
+      if (images.size != count) netted
+      else {
+        profile.appendStep("clocked_probe_reused", s"rows=$count", 0L)
+        local(images)
       }
     }
   }
@@ -705,7 +750,7 @@ private[commands] object ClockedCdf {
       )
     val raw =
       if (staged.nonEmpty) staged.get.physical(source, byteExact)
-      else if (byteExact) {
+      else if (byteExact && collected.isEmpty) {
         // DeltaCDFRelation converts strings to JVM Rows. Use its underlying
         // change DataFrame directly so malformed UTF-8 cannot move a key.
         val conf = spark.sessionState.conf
@@ -752,7 +797,7 @@ private[commands] object ClockedCdf {
               s"${source.dataPath} (id=${source.tableId}, version=${source.version}), collected " +
               s"${end.deltaLog.dataPath} (id=${end.metadata.id}, version=${end.version})"
           )
-          CollectedChangeFeed.read(spark, source.name, batch.startVersionExclusive + 1L, end)
+          CollectedChangeFeed.read(spark, source.name, batch.startVersionExclusive + 1L, end, byteExact = byteExact)
         }
     val rows = MvProjectionSource.project(raw, projected, metadata, names)
     if (projected == source.schema) rows
@@ -871,7 +916,7 @@ private[commands] object ClockedCdf {
             .plan(spark, query, sources)
             .orElse(if (sourceLocal) None else NullableTupleAnti.plan(spark, query, sources))
             .orElse(LatestDistinctSnapshot.plan(spark, query, sources))
-            .orElse(CalendarKeyed.static(spark, query, sources, instant))
+            .orElse(CalendarKeyed.static(spark, query, sources, instant, sourceLocal))
             .orElse(CalendarAggregate.plan(spark, query, sources, now, static = true))
             .orElse {
               if (!sourceLocal) None

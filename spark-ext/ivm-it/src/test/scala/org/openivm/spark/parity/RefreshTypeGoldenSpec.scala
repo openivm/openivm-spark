@@ -21,7 +21,7 @@ class RefreshTypeGoldenSpec extends AnyFunSpec with Matchers with BeforeAndAfter
     "aggregate-group"   -> "65d2b60e7bf0f51514631faaab28dd5449ba1fa11cedf73e122ae5c3979d2c3c",
     "simple-aggregate"  -> "d05f1e98fcd94e427fdf0948ce2665f75df9fa1be54976dde02633ddef34bc9c",
     "simple-projection" -> "abf18cdb7653cd187f25e0e891226de144d9ecfec067c1b132adabf2f9eb7de0",
-    "window-partition"  -> "539369e0a0b12c91ffef64cb773b1248d2de67619ad8714cd52379f59dcc8cd6",
+    "window-partition"  -> "5bbc624489781314b4442ea86552fe2f57781937d92b001b67ff5e39097e430d",
     "group-recompute"   -> "27bdbf0a870c57cf17e65d5aafb7a9a5482d442150b3b3b12b72a050012c7010"
   )
 

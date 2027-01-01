@@ -195,9 +195,25 @@ class StrictLookupHistoryCdfSpec extends IvmParitySpecBase("strict-lookup-histor
          |labels AS (SELECT g, label, ROW_NUMBER() OVER (PARTITION BY g ORDER BY label DESC) AS rn
          |FROM ${lookup.dim})
          |SELECT f.id, f.g, f.v, f.n, l.label FROM facts f LEFT JOIN labels l ON f.g = l.g AND l.rn = 1""".stripMargin
+    sql(s"INSERT INTO ${lookup.src} VALUES (5, 'untouched', 50)")
     restoreOlderLookup(lookup, "slh_window_mv", body)
-    guarded("slh_window_mv") shouldBe ("incremental_executed" -> WindowPartitionKeys.Step)
+    val version = mvDataVersion("slh_window_mv")
+    guarded("slh_window_mv")._1 shouldBe "incremental_executed"
     assertMvCorrect("slh_window_mv", body)
+
+    // The compiler can now scope both inputs by g directly. Check the actual
+    // change feed so either keyed execution path must leave other partitions alone.
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation("slh_window_mv"))
+      .select("g", "label", "_change_type")
+      .collect()
+    changes.toSeq should contain theSameElementsAs Seq(
+      org.apache.spark.sql.Row("b", "B2", "delete"),
+      org.apache.spark.sql.Row("b", "B", "insert")
+    )
   }
 
   it("applies a lookup RESTORE through the keyed route of a STRICT joined GROUP_RECOMPUTE") {
