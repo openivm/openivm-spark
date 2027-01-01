@@ -189,6 +189,19 @@ class SliceOverwriteCdfSpec extends IvmParitySpecBase("slice-overwrite-cdf") wit
     finally spark.conf.unset(ansi)
     sameBag(spark.table("son_t"), spark.sql(query))
   }
+  it("keeps a shared CTE's column that can't be NULL not NULL where its readers only test whether it is") {
+    spark.sql("CREATE TABLE sonn_src USING DELTA AS SELECT CAST(id % 3 AS INT) AS k, id AS v FROM range(30)")
+    spark.sql("CREATE TABLE sonn_t (what STRING, value BIGINT) USING DELTA")
+    val query =
+      """WITH g AS (SELECT k, COUNT(*) AS n, SUM(v) AS s FROM sonn_src GROUP BY k)
+        |SELECT 'groups' AS what, COUNT(n) AS value FROM g
+        |UNION ALL SELECT 'sum', SUM(s) FROM g
+        |UNION ALL SELECT 'kept', COUNT(*) FROM g WHERE n IS NOT NULL
+        |UNION ALL SELECT 'missing', SUM(CASE WHEN n IS NULL THEN 1 ELSE 0 END) FROM g""".stripMargin
+    overwrite("sonn_t", spark.sql(query), "true")
+    sameBag(spark.table("sonn_t"), spark.sql(query))
+    spark.table("sonn_t").where("what = 'groups'").head().getLong(1) shouldBe 3L
+  }
   it("reads each partition a shared CTE's readers select once, not once per reader") {
     spark.sql(
       "CREATE TABLE sok_src USING DELTA PARTITIONED BY (d) AS " +
