@@ -39,7 +39,10 @@ object RemoteCallCounts {
   )
 
   private[commands] def record(kind: String): Unit =
-    if (recording.get()) events.add(Event(Thread.currentThread().getName, System.currentTimeMillis(), kind))
+    if (recording.get()) events.add(Event(
+      Thread.currentThread.getStackTrace.toSeq
+        .filter(f => f.getClassName.startsWith("org.openivm") && !f.getClassName.contains("RemoteCall") && !f.getClassName.contains("CountingLocal") && !f.getClassName.contains("Spec"))
+        .map(f => f.getClassName.split("\\.").last.stripSuffix("$") + "." + f.getMethodName.split("\\$").filter(_.nonEmpty).filterNot(x => x == "anonfun" || x == "adapted" || x.forall(_.isDigit)).headOption.getOrElse("?") + ":" + f.getLineNumber).distinct.take(9).mkString(" < "), System.currentTimeMillis(), kind))
 
   /** The result of `body` and the calls made while it ran. */
   def during[A](body: => A): (A, Seq[Event]) = {
