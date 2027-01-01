@@ -103,6 +103,10 @@ object DeltaCommitClassifier {
     def optimize(operation: String): Boolean = operation == "OPTIMIZE" || operation.startsWith("OPTIMIZE_")
     val metadata                             = actions.collect { case m: Metadata => m }
     if (metadata.size != 1 || version <= 0L) return actions
+    def neutral: Boolean = scala.util
+      .Try(log.getSnapshotAt(version - 1L).metadata)
+      .toOption
+      .exists(DeltaSourceChanges.neutralMetadata(_, metadata.head))
     actions.collect { case info: CommitInfo => info } match {
       case Vector(info) if optimize(info.operation) && actions.forall {
             case _: CommitInfo | _: Metadata => true
@@ -110,12 +114,11 @@ object DeltaCommitClassifier {
             case f: RemoveFile               => !f.dataChange
             case _                           => false
           } =>
-        val neutral = scala.util
-          .Try(log.getSnapshotAt(version - 1L).metadata)
-          .toOption
-          .exists(DeltaSourceChanges.neutralMetadata(_, metadata.head))
         if (neutral) Vector(info) else actions
-      case _ => actions
+      // A commit of the metadata alone that changes only read-neutral properties, as Fabric's separate V-Order setting
+      // does (#726).
+      case Vector(info) if actions.size == 2 => if (neutral) Vector(info) else actions
+      case _                                 => actions
     }
   }
 
