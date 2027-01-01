@@ -936,6 +936,11 @@ The metrics plugin exposes `openivm.state_sync.capture.serial` and
 `openivm.state_sync.capture.worker_pool` counts, worker-pool width, and
 `openivm.state_sync.capture.databases` timing for the database-capture portion.
 
+Read-only catalog lookups reuse committed projections across commands, including
+after restore. The local directory identity and newest committed transaction
+manifest keep the cache key stable when a checkpoint first gains RocksDB's
+`IDENTITY` file. Without a usable cache key the lookup reads the store instead.
+
 ## One writer application per state-sync root
 
 A state-sync root holds one application's whole OpenIVM state, and each

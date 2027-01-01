@@ -4,13 +4,22 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{FeatureGate, MvCatalog, StreamingDependencyCatalog}
+import org.openivm.spark.common.{
+  FeatureGate,
+  MvCatalog,
+  MvMetadata,
+  OpenIvmStatePaths,
+  RocksDbMvCatalogBackend,
+  StreamingDependencyCatalog
+}
 import org.openivm.spark.compiler.SparkTimeTravelSql
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingPathFault, StreamingTableMetadata}
 
 import java.io.{File, IOException}
+import java.nio.file.{Files, Paths}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import scala.collection.mutable
 import scala.concurrent.duration._
 
 abstract class StreamingDependencySpecBase(slug: String) extends IvmParitySpecBase(slug) with InterceptMode {
@@ -82,6 +91,66 @@ abstract class StreamingDependencySpecBase(slug: String) extends IvmParitySpecBa
 }
 
 class StreamingDependencyRecoverySpec extends StreamingDependencySpecBase("streaming-dependency-recovery") {
+  it("opens each cold MV shard once across streaming sources and sees catalog changes on the next CREATE") {
+    val inputs = Seq("sdr_open_a", "sdr_open_b", "sdr_open_c")
+    inputs.zipWithIndex.foreach { case (name, n) => sql(s"CREATE TABLE $name USING DELTA AS SELECT $n AS id") }
+    val changed = "sdr_open_changed"
+    val dropped = "sdr_open_dropped"
+    val created = "sdr_open_created"
+    def create(name: String): Unit = {
+      sql(s"CREATE MATERIALIZED VIEW $name AS SELECT id FROM ${inputs.head}").collect()
+      ()
+    }
+    def meta(name: String): MvMetadata = MvCatalog.lookup(spark, TableIdentifier(name)).get
+    def store(meta: MvMetadata): String =
+      OpenIvmStatePaths.perMvDbPath(spark, RocksDbMvCatalogBackend.serializeName(meta.name))
+    create(changed)
+    create(dropped)
+    val original     = meta(changed)
+    val changedStore = store(original)
+    val droppedStore = store(meta(dropped))
+    restore()
+    OpenIvmStateSync.maybeRestore(spark)
+    Seq(changedStore, droppedStore).foreach { path =>
+      Files.isRegularFile(Paths.get(path, "CURRENT")) shouldBe true
+      Files.notExists(Paths.get(path, "IDENTITY")) shouldBe true
+    }
+
+    def streamOpens(name: String, source: Seq[String] = inputs): Map[String, Int] = {
+      val counts = mutable.Map.empty[String, Int]
+      val root   = OpenIvmStatePaths.mvsRoot(spark).toString + File.separator
+      OpenIvmRocksDB.beforeSnapshotOpenHookForTesting =
+        path => if (path.startsWith(root)) counts.synchronized { counts.update(path, counts.getOrElse(path, 0) + 1) }
+      try {
+        val body = source.map(input => s"SELECT id FROM STREAM $input").mkString(" UNION ALL ")
+        runStream(s"CREATE STREAMING TABLE $name AS $body")
+        counts.synchronized(counts.toMap)
+      } finally OpenIvmRocksDB.beforeSnapshotOpenHookForTesting = _ => ()
+    }
+
+    streamOpens("sdr_open_cold") shouldBe Map(changedStore -> 1, droppedStore -> 1)
+    assertMvCorrect("sdr_open_cold", "SELECT * FROM VALUES (0),(1),(2) AS t(id)")
+    streamOpens("sdr_open_warm") shouldBe empty
+
+    val revised = original.copy(properties = original.properties + ("test.catalogEpoch" -> "next"))
+    MvCatalog.upsert(spark, revised)
+    OpenIvmRocksDBRegistry.close(changedStore)
+    streamOpens("sdr_open_after_change") shouldBe Map(changedStore -> 1)
+    MvCatalog.list(spark).find(_.name.table == changed) shouldBe Some(revised)
+
+    create(created)
+    val createdStore = store(meta(created))
+    OpenIvmRocksDBRegistry.close(createdStore)
+    val withParent = "sdr_open_after_create"
+    streamOpens(withParent, inputs :+ created) shouldBe Map(createdStore -> 1)
+    val child = StreamingDependencyCatalog.lookup(spark, target(withParent).identity).get
+    child.sources.map(_.parentDeltaTableId) shouldBe Seq(meta(created).properties(MvMetadata.TargetDeltaTableIdKey))
+
+    sql(s"DROP MATERIALIZED VIEW $dropped")
+    streamOpens("sdr_open_after_drop") shouldBe empty
+    MvCatalog.list(spark).map(_.name.table) should not contain dropped
+  }
+
   it("publishes before starting a writer, retries failure, and restores on first child access") {
     sql("CREATE TABLE sdr_first_source USING DELTA AS SELECT 1 AS id")
     runStream("CREATE STREAMING TABLE sdr_first_parent AS SELECT id FROM STREAM sdr_first_source")

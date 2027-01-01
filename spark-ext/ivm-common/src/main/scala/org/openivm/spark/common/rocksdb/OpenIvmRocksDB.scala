@@ -529,19 +529,24 @@ object OpenIvmRocksDB {
     }
   }
 
-  /** Changes whenever the store at `path` commits or is replaced by a new store: its RocksDB identity and its newest
-    * transaction manifest. None when that cannot be read.
-    */
+  /** Identifies a store incarnation and its committed head. None when that cannot be read. */
   private[rocksdb] def commitToken(path: String): Option[String] =
     try {
-      val dir      = Paths.get(path)
-      val identity = dir.resolve("IDENTITY")
-      if (!Files.isRegularFile(identity)) None
-      else {
-        val id        = new String(Files.readAllBytes(identity), java.nio.charset.StandardCharsets.UTF_8).trim
-        val manifests = dir.resolve("openivm-manifests")
-        val newest    = if (Files.isDirectory(manifests)) versionsIn(manifests).lastOption.getOrElse(0L) else 0L
-        if (id.isEmpty) None else Some(s"$id/$newest")
+      val dir       = Paths.get(path)
+      val manifests = dir.resolve("openivm-manifests")
+      val newest    = if (Files.isDirectory(manifests)) versionsIn(manifests).lastOption else None
+      // A restored checkpoint gains IDENTITY on first writable open without changing the committed head.
+      val committed = for {
+        version <- newest
+        key     <- Option(Files.readAttributes(dir, classOf[BasicFileAttributes]).fileKey())
+      } yield s"committed:$key/$version/${manifestTxn(manifests, version)}"
+      committed.orElse {
+        val identity = dir.resolve("IDENTITY")
+        if (!Files.isRegularFile(identity)) None
+        else {
+          val id = new String(Files.readAllBytes(identity), java.nio.charset.StandardCharsets.UTF_8).trim
+          if (id.isEmpty) None else Some(s"$id/${newest.getOrElse(0L)}")
+        }
       }
     } catch { case _: IOException | _: java.nio.file.DirectoryIteratorException => None }
 
