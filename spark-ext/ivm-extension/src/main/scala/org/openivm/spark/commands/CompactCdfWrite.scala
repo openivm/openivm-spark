@@ -526,12 +526,10 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     overwrite(rows.coalesce(writers), path, filter)
 
   // A writer can run a replaceWhere's input once to check the predicate and again to write it, as Fabric's does.
-  // Both passes read the rows of a slice evaluated once, and that evaluation computes each repeated CTE once.
+  // Both passes read the rows of a slice evaluated once.
   def overwrite(rows: DataFrame, path: String, filter: String): Unit =
-    SharedCtes.withShared(rows) { shared =>
-      if (filter.trim.equalsIgnoreCase("true")) replaceWhere(shared, path, filter)
-      else WindowRankOne.withStagedChanges(shared)(replaceWhere(_, path, filter))
-    }
+    if (filter.trim.equalsIgnoreCase("true")) replaceWhere(rows, path, filter)
+    else WindowRankOne.withStagedChanges(rows)(replaceWhere(_, path, filter))
 
   private def replaceWhere(rows: DataFrame, path: String, filter: String): Unit =
     rows.write
