@@ -672,6 +672,9 @@ final class OpenIvmRocksDB(
   // has made it durable, because a power loss could still drop it while later commits survive.
   @volatile private var unconfirmedManifest: Option[Path] = None
   private var manifestsParentSynced                       = false
+  // The undo of a batch that could not be rolled back. Recovery would apply it over every later commit, so no commit
+  // may follow until it has been applied.
+  @volatile private var unappliedUndo = false
 
   private def cf(name: String): ColumnFamilyHandle =
     columnFamilyHandles.getOrElse(
@@ -788,6 +791,12 @@ final class OpenIvmRocksDB(
       persistManifest(manifest)
       recoverLogicalTransactions()
       unconfirmedManifest = None
+    }
+
+  private def resolveUnappliedUndo(): Unit =
+    if (unappliedUndo) {
+      recoverLogicalTransactions()
+      unappliedUndo = false
     }
 
   /** An unreadable manifest is not proof that its transaction was never committed, so a read failure propagates and
@@ -1393,6 +1402,7 @@ final class OpenIvmRocksDB(
       afterRawOpenHookForTesting()
       recoverLogicalTransactions()
       unconfirmedManifest = None
+      unappliedUndo = false
       versionValue = readCurrentVersion()
     } catch {
       case t: Throwable =>
@@ -1588,6 +1598,7 @@ final class OpenIvmRocksDB(
 
   def withBatch[A](f: WriteBatch => A): Long = withNativeHandle("with_batch") {
     resolveUnconfirmedManifest()
+    resolveUnappliedUndo()
     val batch = new WriteBatch()
     val stats = new BatchStats
     activeBatchStats.set(stats)
@@ -1597,9 +1608,12 @@ final class OpenIvmRocksDB(
       else versionValue
     } catch {
       case t: Throwable =>
-        if (stats.logicalKeys > 0L && !stats.manifestWritten) {
-          try rollbackTxn(stats.txnId)
-          catch {
+        if ((stats.logicalKeys > 0L || stats.undoSeq > 0L) && !stats.manifestWritten) {
+          unappliedUndo = true
+          try {
+            rollbackTxn(stats.txnId)
+            unappliedUndo = false
+          } catch {
             case rollbackError: Throwable => t.addSuppressed(rollbackError)
           }
         }
