@@ -13163,6 +13163,26 @@ case class RefreshMaterializedViewCommand(
         freshIdentities,
         () => currentDefinition(meta)
       ) match {
+        case SourceFingerprint.Changed(freshFingerprint)
+            if !recomputesSources && stateLag.isEmpty && recordedRead.exists(read =>
+              SourceFingerprint.publicationOrderMatches(
+                spark,
+                meta,
+                freshSchemas,
+                freshIdentities,
+                read,
+                acknowledgedCursors,
+                feedEnds
+              )
+            ) =>
+          val read = recordedRead.get
+          recordFingerprint(
+            meta.name,
+            meta.sourceSchemaFingerprint,
+            freshFingerprint,
+            SourceReadColumns.properties(read, freshSchemas)
+          )
+          read
         case SourceFingerprint.Changed(freshFingerprint) if recomputesSources && readColumnsKept =>
           val read = recordedRead.get
           recordFingerprint(
