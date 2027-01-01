@@ -12,7 +12,8 @@ import org.slf4j.LoggerFactory
 
 import java.io.{File, IOException}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, LinkOption, Paths}
+import java.nio.file.{Files, LinkOption, NoSuchFileException, Paths}
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
@@ -597,20 +598,24 @@ object OpenIvmRocksDBRegistry {
       dbPath: String,
       families: Set[String],
       cacheKey: Option[String],
-      patienceMs: Option[Long] = None
+      patienceMs: Option[Long] = None,
+      waitForFirstOpen: Boolean = false
   )(body: OpenIvmRocksDB.StateReader => A): Option[A] = {
     OpenIvmStateSync.maybeRestore(spark)
     val canonicalPath = canonicalLocalPath(dbPath)
     afterSlotSelectionHookForTesting(canonicalPath)
-    val conf      = OpenIvmRocksDBConf.fromSpark(spark)
-    val waitMs    = patienceMs.getOrElse(conf.lockTimeoutMs)
-    val deadline  = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+    val conf     = OpenIvmRocksDBConf.fromSpark(spark)
+    val waitMs   = patienceMs.getOrElse(conf.lockTimeoutMs)
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+    val current  = new File(canonicalPath, "CURRENT")
+    if (waitForFirstOpen && conf.multiProcess && !current.isFile)
+      awaitFirstCurrent(current, deadline, waitMs)
     var result    = Option.empty[Option[A]]
     var failure   = Option.empty[Throwable]
     var pause     = 5L
     var missingAt = Option.empty[(String, Set[String])]
     while (result.isEmpty) {
-      if (!new File(canonicalPath, "CURRENT").isFile) result = Some(None)
+      if (!current.isFile) result = Some(None)
       else
         liveHandle(canonicalPath) match {
           case Some(db) =>
@@ -652,6 +657,26 @@ object OpenIvmRocksDBRegistry {
       }
     }
     result.get
+  }
+
+  private def awaitFirstCurrent(current: File, deadline: Long, waitMs: Long): Unit = {
+    val directory = current.getParentFile.toPath
+    val path      = current.toPath
+    def opening: Boolean =
+      Files.notExists(path, LinkOption.NOFOLLOW_LINKS) && {
+        try {
+          val state = Files.readAttributes(directory, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
+          state.isDirectory && System.currentTimeMillis() - state.lastModifiedTime().toMillis < waitMs
+        } catch { case _: NoSuchFileException => false }
+      }
+    var remaining = deadline - System.nanoTime()
+    if (remaining > 0L && opening) {
+      OpenIvmMetrics.increment("rocksdb.registry.read.await_first_open")
+      do {
+        TimeUnit.NANOSECONDS.sleep(math.min(remaining, TimeUnit.MILLISECONDS.toNanos(50L)))
+        remaining = deadline - System.nanoTime()
+      } while (remaining > 0L && opening)
+    }
   }
 
   private val StoreFile = """(\d+)\.(sst|ldb|log|blob)|MANIFEST-\d+""".r

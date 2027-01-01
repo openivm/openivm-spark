@@ -159,6 +159,9 @@ A concurrent destination change refuses the commit. Location checks
 and a still-registered publisher's ownership still refuse; the default remains parity-only.
 After an OpenIVM DROP, a new CREATE with `openivm.publish.replace=true` may
 reclaim the retained table when its previous generation is no longer registered.
+In multi-process RocksDB mode, an ownership check waits for a recent store's
+first open within `spark.openivm.rocksdb.lockTimeout`. Unreadable stores and
+live publisher registrations still prevent takeover.
 The first replacement of an unowned table and CREATE after a drop can change
 the destination schema without changing its Delta table ID or location. Additions
 are nullable and count as NULL in old rows; reordering alone does not rewrite
