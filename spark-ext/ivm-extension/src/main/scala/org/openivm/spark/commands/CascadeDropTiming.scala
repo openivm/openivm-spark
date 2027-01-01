@@ -35,17 +35,17 @@ private[spark] object CascadeDropTiming {
       active.remove()
       val metrics = times.toSeq.sortBy(_._1).map { case (key, ns) => s"${key}_ms" -> (ns / 1000000L) }
       val fields  = metrics.map { case (key, elapsed) => s"$key=$elapsed" }.mkString(" ")
-      val record  = json.createObjectNode()
-      record.put("target", name)
-      record.put("started_at", started)
-      record.put("finished_at", Instant.now().toString)
-      record.put("succeeded", succeeded)
-      request.foreach(record.put("request_id", _))
-      metrics.foreach { case (key, elapsed) => record.put(key, elapsed) }
+      val receipt = json.createObjectNode()
+      receipt.put("target", name)
+      receipt.put("started_at", started)
+      receipt.put("finished_at", Instant.now().toString)
+      receipt.put("succeeded", succeeded)
+      request.foreach(receipt.put("request_id", _))
+      metrics.foreach { case (key, elapsed) => receipt.put(key, elapsed) }
       logger.warn(
         s"[openivm] CASCADE_PHASE_TIMING target=$name request=${request.getOrElse("none")} succeeded=$succeeded $fields"
       )
-      try persist(spark, json.writeValueAsBytes(record))
+      try persist(spark, json.writeValueAsBytes(receipt))
       catch { case NonFatal(error) => logger.warn(s"[openivm] Could not persist CASCADE timings for $name", error) }
     }
   }
