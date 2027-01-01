@@ -57,7 +57,63 @@ private[commands] object PublishedTableStop {
   }
 }
 
+private[commands] object WindowPublisherStop {
+  val view = "default.pub_cold_window"
+  val out  = "default.pub_cold_out"
+  val base = "default.pub_cold_base"
+  val src  = "default.pub_cold_events"
+  val body = s"SELECT id, CAST(ts AS DATE) AS d, COUNT(*) OVER (PARTITION BY CAST(ts AS DATE)) AS n FROM $src"
+  val ddl =
+    s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES (" +
+      s"'openivm.publish.table'='pub_cold_out', 'openivm.publish.replace'='true', " +
+      s"'${MaterializedViewLifecycle.QueryHashKey}'='${RetypeStopRestart.Hash}', " +
+      """'openivm.contract.notNullColumns'='["id"]') """ +
+      s"REFRESH POLICY INCREMENTAL STRICT AS $body"
+
+  def main(args: Array[String]): Unit = {
+    val spark = RetypeStopRestart.start(Paths.get(args(0)), 0)
+    spark.sql(
+      s"CREATE TABLE $base(id INT, ts TIMESTAMP) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    spark.sql(s"INSERT INTO $base VALUES (1,TIMESTAMP '2026-01-01 10:00:00'),(2,TIMESTAMP '2026-01-01 11:00:00')")
+    spark.sql(s"CREATE MATERIALIZED VIEW $src REFRESH POLICY INCREMENTAL STRICT AS SELECT id, ts FROM $base")
+    spark.sql(s"CREATE TABLE $out USING DELTA AS SELECT 99 AS id, DATE '2000-01-01' AS d, 9L AS n")
+    CreateRecoveryProof.withPublicationHook { (path, promoted) =>
+      if (promoted && path.getName == "_openivm-direct-create-v1") Runtime.getRuntime.halt(73)
+    }(spark.sql(ddl).collect())
+    throw new IllegalStateException("Window CREATE did not reach its stop point")
+  }
+}
+
 class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = true) {
+  it("recovers a cold constrained window publisher and refreshes it under STRICT") {
+    val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "pub-cold-window-")
+    stopDriver(root, "org.openivm.spark.commands.WindowPublisherStop")
+    StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
+    val spark = RetypeStopRestart.start(root, 1)
+    try {
+      import WindowPublisherStop._
+      val id   = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      val path = MvCommandHelper.mvLocation(spark, id)
+      val snap = DeltaTableVersion.requireSnapshot(spark, path)
+      snap.version shouldBe 2L
+      spark.sql(ddl).collect()
+      val adopted = DeltaTableVersion.requireSnapshot(spark, path)
+      (adopted.metadata.id, adopted.version) shouldBe ((snap.metadata.id, snap.version))
+      spark.sql(s"INSERT INTO $base VALUES (3,TIMESTAMP '2026-01-01 12:00:00')")
+      spark.sql(s"REFRESH MATERIALIZED VIEW $src").collect()
+      spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+      val expected = spark.sql(body)
+      val actual   = spark.table(out)
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
+    } finally {
+      spark.stop()
+      SparkSession.clearActiveSession()
+      SparkSession.clearDefaultSession()
+    }
+  }
+
   import PublishedTableStop._
   Seq(
     "create"  -> "before",

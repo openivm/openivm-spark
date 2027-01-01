@@ -2541,6 +2541,14 @@ with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this
 proof. Older interrupted loads without the precommit proof retain their existing
 recovery restrictions.
 
+For an unpublished `INCREMENTAL STRICT` partitioned window over ordinary CDF
+inputs (no clock, per-source policy or time-travel pin), a retry can reuse the
+sealed table without a `FULL` refresh. After verifying the original CREATE proof,
+it compares the stored rows, including duplicates, with the defining query at
+the recorded input versions. Only a match establishes the retry's window SQL
+settings. Missing files or different rows prevent publication; a client query
+hash alone does not establish those settings.
+
 Initial-load proofs are published through a no-replace atomic rename. Publishing
 identical bytes again is idempotent, including concurrent publishers and Delta
 commit retries. Different bytes refuse with `OPENIVM_CREATE_PROOF_CONFLICT`
