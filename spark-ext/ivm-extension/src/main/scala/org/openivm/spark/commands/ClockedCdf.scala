@@ -417,7 +417,7 @@ private[commands] object ClockedCdf {
         case _: ClockWindow.Recompute =>
           val recorded =
             if (FeatureGate.clockWindowRegionProofEnabled(input.spark))
-              ExactTextCdf.clockWindowProven(input.spark, input.meta, head)
+              ExactTextCdf.clockWindowProven(input.spark, input.meta, head, definition)
             else None
           recorded.foreach { version =>
             input.profile.appendStep("stored_rows_proof", s"proof=clock_window;outcome=reused;version=$version", 0L)
