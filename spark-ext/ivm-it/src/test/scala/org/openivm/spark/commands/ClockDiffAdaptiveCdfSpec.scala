@@ -6,7 +6,8 @@ import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.expressions.{IsNull, LessThan, Literal, Or}
+import org.apache.spark.sql.catalyst.expressions.{EqualTo, IsNull, LessThan, Literal, Or, ScalarSubquery}
+import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.functions.{col, lit, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata}
@@ -73,9 +74,11 @@ class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") 
       val joined = incoming
         .join(keys, col("incoming.k") % 2L === col("bucket"), "left")
         .select("incoming.*")
-      joined
+      val copies = joined
         .where(col("k").isNull || col("k") < 12L)
         .unionByName(joined.where(col("k").isNull || col("k") >= 12L))
+      val one = ScalarSubquery(spark.range(1).selectExpr("count(*)").queryExecution.analyzed)
+      StreamingDatasetAccess.ofRows(spark, Filter(EqualTo(one, Literal(1L)), copies.queryExecution.analyzed))
     }
     val expected            = if (repeated) repeatedJoin(fresh) else fresh
     val expectedEvaluations = fresh.count()
@@ -143,7 +146,7 @@ class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") 
     check(regional = true)
   }
 
-  it("evaluates a repeated whole-window join once while preserving nulls, duplicate bags and CDF") {
+  it("shares a whole-window join beside a scalar subquery while preserving nulls, duplicate bags and CDF") {
     check(regional = false, repeated = true)
   }
 
