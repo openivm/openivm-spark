@@ -12214,6 +12214,7 @@ case class RefreshMaterializedViewCommand(
         val replaced =
           replacementCut && batch.hasBaseline && FeatureGate.replacementDiffEnabled(spark) &&
             ordinaryCdf.count(_.baseTable == source) == 1 && !upstreamBySource.contains(source) &&
+            !DeltaInputs.recordedPolicies(meta).get(source).exists(_.skip) &&
             (connected.nonEmpty || Try(DeltaCommitClassifier.classify(end, start)).toOption
               .contains(BatchVerdict.Replace) &&
               DeltaSourceChanges.replacedInPlace(end.deltaLog, end.metadata.id, start, end.version)) &&

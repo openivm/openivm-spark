@@ -496,6 +496,7 @@ private[commands] object ClockedCdf {
             read = read.get(name),
             keepContract = true,
             startUnread = !plan.readsPriorInputs,
+            replacementDiff = aged.get(batch).exists(_.replacementDiff),
             observe = (previous, actions) => {
               keepsRows &&= DeltaSourceChanges.addsNoChangeRows(previous, actions, feed)
               retracts ||= DeltaSourceChanges.mayRetract(actions)

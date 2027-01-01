@@ -526,7 +526,7 @@ object DeltaCommitClassifier {
     }
 
   // The version a RESTORE commit returned the table to.
-  private def restoredVersion(actions: Seq[Action]): Option[Long] =
+  private[common] def restoredVersion(actions: Seq[Action]): Option[Long] =
     actions
       .collectFirst { case info: CommitInfo => info }
       .filter(_.operation.trim.equalsIgnoreCase("RESTORE"))
