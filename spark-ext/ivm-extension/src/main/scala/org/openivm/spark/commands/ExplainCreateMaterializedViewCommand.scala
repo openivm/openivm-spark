@@ -69,12 +69,25 @@ case class ExplainCreateMaterializedViewCommand(
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
-    val completed = StrictWindowOrder.complete(spark, queryText, refreshPolicy)
-    if (completed != queryText) return copy(queryText = completed).preparedStatement(spark)
-    preparedStatement(spark)
+    if (
+      refreshPolicy != RefreshPolicy.IncrementalStrict || !queryText.toUpperCase(java.util.Locale.ROOT).contains("OVER")
+    )
+      return preparedStatement(spark)
+    val planned = CreateMaterializedViewCommand(
+      name,
+      spark.sessionState.sqlParser.parsePlan(queryText),
+      properties,
+      ifNotExists = false,
+      provider = None,
+      originalQueryText = queryText,
+      refreshPolicy = refreshPolicy
+    ).withCompletedWindowOrder(spark)
+    copy(queryText = planned.originalQueryText).preparedStatement(spark, pinned = planned.windowOrder.nonEmpty)
   }
 
-  private def preparedStatement(spark: SparkSession): Seq[Row] = {
+  private def preparedStatement(spark: SparkSession, pinned: Boolean = false): Seq[Row] = {
+    def next(command: ExplainCreateMaterializedViewCommand): Seq[Row] =
+      if (pinned) command.preparedStatement(spark, pinned = true) else command.run(spark)
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
     // So does an output named as a column of a change data feed, and an invalid lookup or probe limit.
     PublicOutputNames.requireNoChangeFeedOutputs(spark, MvCommandHelper.sqlIdent(name), queryText)
@@ -90,11 +103,11 @@ case class ExplainCreateMaterializedViewCommand(
           case error: DeltaInputs.SkipPlanRequired => throw error
           case scala.util.control.NonFatal(_)      => Nil
         }.get
-      if (declared.nonEmpty) return copy(sourceOptions = declared).run(spark)
+      if (declared.nonEmpty) return next(copy(sourceOptions = declared))
     }
     // As CREATE does, keep the usual path for exact pins that relation-local inputs cannot serve.
     if (DeltaInputs.pinsKeepUsualPath(spark, name, queryText, refreshPolicy, sourceOptions, properties))
-      return copy(sourceOptions = Nil, inputDefaults = false).run(spark)
+      return next(copy(sourceOptions = Nil, inputDefaults = false))
     if (validationOnly)
       ExplainCreateMaterializedViewCommand.logger.warn(
         s"[openivm] validated only: no table created view='${MvCommandHelper.metaName(name)}'"

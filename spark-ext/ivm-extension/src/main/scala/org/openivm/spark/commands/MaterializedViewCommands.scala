@@ -5064,6 +5064,19 @@ case class CreateMaterializedViewCommand(
   private[commands] def withCompletedWindowOrder(spark: SparkSession): CreateMaterializedViewCommand =
     StrictWindowBinding.prepare(spark, this)
 
+  private[commands] def withPhysicalOutputNames(spark: SparkSession): CreateMaterializedViewCommand =
+    if (publicOutputs.nonEmpty) this
+    else
+      PublicOutputNames.plan(spark, originalQueryText).fold(this) { mapped =>
+        copy(
+          originalQueryText = mapped.physicalSql,
+          clusterColumns = clusterColumns.map(mapped.names.physical),
+          partitionColumns = partitionColumns.map(mapped.names.physical),
+          publicOutputs = mapped.names,
+          authoredQueryText = authoredQueryText.orElse(windowOrder.map(_.authored))
+        )
+      }
+
   private def statement(spark: SparkSession): Seq[Row] = {
     val began = System.currentTimeMillis()
     LakehouseRoots.bind(spark, name, "Materialized view")
@@ -5343,17 +5356,7 @@ case class CreateMaterializedViewCommand(
                   } else this
                 // Reserved `openivm_` user aliases compile and persist under physical names;
                 // the public view restores the user's names.
-                val named =
-                  if (qualified.publicOutputs.nonEmpty) qualified
-                  else
-                    PublicOutputNames.plan(isolated, qualified.originalQueryText).fold(qualified) { mapped =>
-                      qualified.copy(
-                        originalQueryText = mapped.physicalSql,
-                        clusterColumns = qualified.clusterColumns.map(mapped.names.physical),
-                        partitionColumns = qualified.partitionColumns.map(mapped.names.physical),
-                        publicOutputs = mapped.names
-                      )
-                    }
+                val named = qualified.withPhysicalOutputNames(isolated)
                 // A fully recomputed semi- or anti-join is maintained as a join to its subquery's distinct keys when
                 // that is incremental.
                 val create = MvDryCompile

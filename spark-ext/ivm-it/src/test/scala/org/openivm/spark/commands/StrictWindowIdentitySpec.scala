@@ -62,6 +62,67 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
     assertMvCorrect(name, initial.querySql)
   }
 
+  it("replays the authored window before mapping public output names for an approved CREATE IF NOT EXISTS") {
+    sql("CREATE TABLE swi_alias_input (k INT, t INT, v STRING) USING DELTA")
+    sql("INSERT INTO swi_alias_input VALUES (1, 1, 'b'), (1, 1, 'a'), (2, 2, 'c')")
+    val body = "WITH ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t) AS rn FROM swi_alias_input) " +
+      "SELECT k, v AS `value-label` FROM ranked WHERE rn = 1"
+    val completed = StrictWindowOrder.complete(spark, body, policy)
+    completed should not be body
+    val name   = "swi_public_alias"
+    val prefix = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $name REFRESH POLICY INCREMENTAL STRICT AS "
+    def approved(q: String): String = {
+      val plan   = new com.fasterxml.jackson.databind.ObjectMapper().readTree(DeltaInputPlan.explain(spark, q))
+      val ticket = DeltaInputPlan.approve(spark, q, plan.get("approval_sha256").asText())
+      try sql(q).head().getAs[String]("outcome")
+      finally DeltaInputPlan.release(spark, ticket)
+    }
+    MvCommandHelper.withSessionConf(spark, Map(DeltaInputPlan.RequireScope -> "true")) {
+      approved(prefix + body) shouldBe "create_executed"
+      val meta     = MvCatalog.lookupReadOnly(spark, TableIdentifier(name)).get
+      val physical = org.openivm.spark.common.PublicOutputNames.plan(spark, completed).get.physicalSql
+      meta.properties(MaterializedViewReplacement.AuthoredQueryKey) shouldBe body
+      meta.querySql shouldBe physical
+      meta.querySql should not be completed
+      val target = DeltaTableVersion.requireSnapshot(spark, meta.location)
+      approved(prefix + body.replace("ROW_NUMBER()", "/* restate */ ROW_NUMBER()")) shouldBe "create_already_exists"
+      MvCatalog.lookupReadOnly(spark, TableIdentifier(name)).get.querySql shouldBe physical
+      val after = DeltaTableVersion.requireSnapshot(spark, meta.location)
+      (after.metadata.id, after.version) shouldBe ((target.metadata.id, target.version))
+      assertMvCorrect(name, completed)
+    }
+  }
+
+  it("explains the saved empty mask after an ordinary Spark view stops preserving its input key") {
+    sql("CREATE TABLE swi_explain_input (k INT, t INT, v STRING) USING DELTA")
+    sql("INSERT INTO swi_explain_input VALUES (1, 1, 'a'), (2, 2, 'b')")
+    val key = s"""TBLPROPERTIES ('${MvColumnContract.UniqueKeyProperty}'='["k"]')"""
+    sql(s"CREATE MATERIALIZED VIEW swi_explain_keyed $key AS SELECT k, t, v FROM swi_explain_input")
+    sql("CREATE TABLE swi_explain_weights (w INT) USING DELTA")
+    sql("INSERT INTO swi_explain_weights VALUES (1), (1)")
+    sql("CREATE VIEW swi_explain_one AS SELECT max(w) AS w FROM swi_explain_weights")
+    sql(
+      "CREATE MATERIALIZED VIEW swi_explain_up REFRESH POLICY FULL AS " +
+        "SELECT a.k, a.t, a.v, b.w FROM swi_explain_keyed a CROSS JOIN swi_explain_one b"
+    )
+    val body = "WITH ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t) AS rn FROM swi_explain_up) " +
+      "SELECT k, t, v FROM ranked WHERE rn = 1"
+    val target = "swi_explain_pinned"
+    sql(s"CREATE MATERIALIZED VIEW $target REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+    MvCatalog.lookupReadOnly(spark, TableIdentifier(target)).get.querySql shouldBe body
+    sql("CREATE OR REPLACE VIEW swi_explain_one AS SELECT w FROM swi_explain_weights")
+    sql("REFRESH MATERIALIZED VIEW swi_explain_up").collect()
+    StrictWindowOrder.complete(spark, body, policy) should not be body
+    def verdict(name: String) = {
+      val row = sql(s"EXPLAIN CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $body").head()
+      new com.fasterxml.jackson.databind.ObjectMapper().readTree(row.getAs[String]("explain"))
+    }
+    verdict("swi_explain_fresh").get("eligible").asBoolean() shouldBe true
+    val pinned = verdict(target)
+    pinned.get("eligible").asBoolean() shouldBe false
+    pinned.get("blockers").toString should include(TieOrder.WindowCode)
+  }
+
   it("refuses a client-supplied binding before inspecting or executing the declaration") {
     val cmd = command("swi_forged", "SELECT 1 AS k").copy(properties =
       Map(StrictWindowBinding.Property.toUpperCase(java.util.Locale.ROOT) -> "not authored by CREATE")

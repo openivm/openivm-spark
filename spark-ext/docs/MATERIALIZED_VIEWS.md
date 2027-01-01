@@ -1007,11 +1007,14 @@ The last case covers three shapes:
 - A `LIMIT`, `OFFSET` or `tail`.
 
 For a new `INCREMENTAL STRICT` view, CREATE, EXPLAIN CREATE and VALIDATE ONLY
-complete an ambiguous, order-sensitive `ROWS` window with a final `STRUCT(*)`
+complete an ambiguous, order-sensitive `ROWS` window with a tie-breaker over its input columns
 when they can prove the result deterministic. This selects one order the
 original query already permitted, and rows identical in every observable field
 are interchangeable. The registered query includes the tie-breaker, so refresh
-and verification use the same order. Already-total orders, `RANK` and the
+and verification use the same order. Restating the authored CREATE reuses its original
+choice of calls, even if a change upstream adds or invalidates a uniqueness proof.
+Approval and recovery of an interrupted first load use that same choice.
+Already-total orders, `RANK` and the
 other peer-sensitive functions, and `RANGE` frames stay as written, even when
 two functions share a named window. This does not rewrite existing views or
 change `AUTO` or `FULL`.
