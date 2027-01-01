@@ -140,6 +140,24 @@ abstract class ClockWindowRegionProofCases(prefix: String, sourceOptions: String
     reused(refreshed(view, query, hours(6)))
   }
 
+  if (sourceOptions.isEmpty)
+    it("does not prove CREATE rows truncated by the millisecond writer") {
+      val (src, view) = (s"${prefix}_millis_ev", s"${prefix}_millis")
+      val query       = seed(src).replace(
+        "id, event_time, kind",
+        "id, event_time, named_struct('captured', event_time + INTERVAL 123 MICROSECONDS) AS payload"
+      )
+      MvCommandHelper.withSessionConf(spark, Map("spark.sql.parquet.outputTimestampType" -> "TIMESTAMP_MILLIS")) {
+        EvaluationClock.withFixedClock(T0) {
+          sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+        }
+      }
+      meta(view).refreshTypeName shouldBe RefreshTypeCode.ClockWindowRecomputeName
+      sql(s"SELECT unix_micros(payload.captured) % 1000L FROM $view WHERE id = 'b'").head().getLong(0) shouldBe 0L
+      ExactTextCdf.forgetProofsForTesting()
+      meta(view).properties.keySet should not contain (ExactTextCdf.ClockWindowRowsProperty)
+    }
+
   // A subscription's own scope refuses a redefined catalog view.
   if (sourceOptions.isEmpty)
     Seq("an input", "nothing", "the clock").foreach { change =>

@@ -19,7 +19,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.functions.{col, count, lit}
 import org.apache.spark.sql.delta.Snapshot
-import org.apache.spark.sql.types.StringType
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, StructType, TimestampType}
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{SparkExpressionPrepass, SparkTimeTravelSql}
 
@@ -231,6 +231,20 @@ private[commands] object ExactTextCdf {
       if (!meta.properties.get(proven._1).contains(proven._2))
         MvCatalog.updateProperties(spark, meta.name, meta.properties + proven)
     }
+
+  // Delta normalizes empty string partition keys; millisecond Parquet timestamps lose microseconds.
+  private def containsTimestamp(dataType: DataType): Boolean = dataType match {
+    case TimestampType          => true
+    case ArrayType(element, _)  => containsTimestamp(element)
+    case MapType(key, value, _) => containsTimestamp(key) || containsTimestamp(value)
+    case schema: StructType     => schema.fields.exists(f => containsTimestamp(f.dataType))
+    case _                      => false
+  }
+
+  def preservesCreateRows(spark: SparkSession, target: Snapshot): Boolean =
+    !target.metadata.partitionSchema.fields.exists(_.dataType.isInstanceOf[StringType]) &&
+      (spark.sessionState.conf.parquetOutputTimestampType.toString != "TIMESTAMP_MILLIS" ||
+        !containsTimestamp(target.schema))
 
   /** The property in which CREATE and each refresh of a clock-window view record that a version of its table holds the
     * rows its definition gives at the instant its clocked state records, as `<table id>@<version>:<digest>` (#597). The

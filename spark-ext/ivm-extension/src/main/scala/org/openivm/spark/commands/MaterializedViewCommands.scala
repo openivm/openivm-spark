@@ -8303,6 +8303,7 @@ case class CreateMaterializedViewCommand(
             val clockWindowRows = clocked
               .filter(p => !reusedDeltaPath && recovering.isEmpty && p.plan.isInstanceOf[ClockWindow.Recompute])
               .filter(_ => FeatureGate.clockWindowRegionProofEnabled(spark))
+              .filter(_ => ExactTextCdf.preservesCreateRows(spark, target))
               .flatMap(p => p.state.get(ClockedCdf.Property).map(_ -> p.definition))
               .flatMap { case (clock, definition) =>
                 ExactTextCdf.clockWindowRows(spark, meta, writtenDataTableId.get, version, clock, definition)
