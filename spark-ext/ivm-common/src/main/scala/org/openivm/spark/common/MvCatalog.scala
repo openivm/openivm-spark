@@ -1084,7 +1084,9 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     // can leave a harmless extra entry but cannot hide a real dependency.
     newSources.toSeq.sorted.foreach { sourceTable =>
       ReverseIndexWriteInjection.beforeWrite()
-      withSourceDependencyDb(spark, sourceTable)(db => putDependents(db, Seq(serializedName)))
+      // A committed edge needs no writable open. On a miss putDependents rechecks under the writer lock.
+      if (!oldSources(sourceTable) || dependency(spark, sourceTable, serializedName).isEmpty)
+        withSourceDependencyDb(spark, sourceTable)(db => putDependents(db, Seq(serializedName)))
     }
 
     perMvDb.withSession {

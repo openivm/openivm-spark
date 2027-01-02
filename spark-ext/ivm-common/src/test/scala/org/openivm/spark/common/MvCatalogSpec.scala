@@ -272,6 +272,23 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
       } finally lease.release()
     }
 
+    it("advances an indexed reader without opening a source writer and restores a missing edge") {
+      val source = "advance_orders"
+      val reader = sampleMeta("advance_reader", Seq(source))
+      MvCatalog.upsert(spark, reader)
+      val telemetry = rocksdb.OpenIvmRocksDBTelemetry.start()
+      val calls =
+        try {
+          MvCatalog.upsert(spark, reader.copy(lastVersion = 7L))
+          telemetry.finish()
+        } finally telemetry.finish()
+      calls.filter(_.dbScope == "source").map(_.nativeOpenNanos).sum shouldBe 0L
+      MvCatalog.lookup(spark, reader.name).get.lastVersion shouldBe 7L
+      dropShard(source)
+      MvCatalog.upsert(spark, reader.copy(lastVersion = 8L))
+      RocksDbMvCatalogBackend.indexedDependents(spark, source) should contain(serialized(reader))
+    }
+
     it("keeps a load edge written while a dependency lookup backfills a legacy source") {
       val source   = "backfill_lookup_orders"
       val reader   = sampleMeta("backfill_lookup_reader", Seq(source))
