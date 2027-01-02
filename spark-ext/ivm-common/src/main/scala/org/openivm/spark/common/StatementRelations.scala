@@ -42,7 +42,7 @@ private[spark] object StatementRelations {
     def look(log: DeltaLog): Snapshot =
       if (live) StatementSnapshots.head(log, Some(asked)) else StatementSnapshots.latest(log)
     val kept = registered(spark, names)
-    StatementSnapshots.lookAt(kept.values.flatMap(DeltaTableVersion.deltaLogFromPlan))
+    if (live) StatementSnapshots.lookAt(kept.values.flatMap(DeltaTableVersion.deltaLogFromPlan))
     val current = kept.filter { case (_, plan) => atHead(plan, look) }
     name =>
       current.get(name) match {

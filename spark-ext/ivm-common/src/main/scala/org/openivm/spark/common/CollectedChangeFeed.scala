@@ -90,9 +90,14 @@ private[spark] object CollectedChangeFeed {
   // Use Delta's clock and the committed timestamp (not the writer's wall clock).
   // This threshold selects a stronger read proof, not a reason to reject history.
   def pastRetention(snapshot: Snapshot, version: Long): Boolean = {
-    val point    = if (version == snapshot.version) snapshot else StatementSnapshots.at(snapshot.deltaLog, version)
+    val committed =
+      if (version == snapshot.version) snapshot.timestamp
+      else
+        StatementSnapshots
+          .committedAt(snapshot, version)
+          .getOrElse(StatementSnapshots.at(snapshot.deltaLog, version).timestamp)
     val duration = DeltaConfigs.TOMBSTONE_RETENTION.fromMetaData(snapshot.metadata)
-    point.timestamp < snapshot.deltaLog.clock.getTimeMillis() - DeltaConfigs.getMilliSeconds(duration)
+    committed < snapshot.deltaLog.clock.getTimeMillis() - DeltaConfigs.getMilliSeconds(duration)
   }
 
   final class IncompatibleSchema private[common] (val first: Long, val last: Long, detail: String, cause: Throwable)

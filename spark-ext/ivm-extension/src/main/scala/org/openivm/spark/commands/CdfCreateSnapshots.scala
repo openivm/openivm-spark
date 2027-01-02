@@ -207,7 +207,6 @@ private[spark] object CdfCreateSnapshots {
     def verify(spark: SparkSession): Unit = {
       StatementSnapshots.renew()
       val logs = DeltaTableVersion.deltaLogOptions(spark, sources.map(reference))
-      StatementSnapshots.lookAt(logs.values)
       sources.foreach(source => verified(source, logs.get(reference(source))))
     }
 
@@ -1001,7 +1000,6 @@ private[spark] object CdfCreateSnapshots {
   /** Refuses when a name collected at `snapshots` no longer resolves to the same physical Delta table. */
   def verifyCollected(spark: SparkSession, snapshots: Map[String, Snapshot]): Unit = {
     val logs = DeltaTableVersion.deltaLogOptions(spark, snapshots.keys.toSeq)
-    StatementSnapshots.lookAt(logs.values)
     snapshots.foreach { case (name, end) =>
       val log = logs.get(name).getOrElse {
         throw new IllegalStateException(s"CDF input '$name' is no longer a Delta table")

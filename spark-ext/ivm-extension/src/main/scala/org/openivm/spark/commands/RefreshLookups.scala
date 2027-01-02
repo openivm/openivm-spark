@@ -20,17 +20,22 @@ import scala.util.control.NonFatal
 private[commands] object RefreshLookups {
   import MvCommandHelper._
 
-  /** Under the view's locks: the catalog entries of the view and its sources and the latest commit of every table the
-    * checks before planning read, then the relations those checks resolve by name.
+  /** Under the view's locks: the catalog entries, the relations and the latest commits that the checks before planning
+    * read.
     */
   def held(spark: SparkSession, name: TableIdentifier, view: MvMetadata): Unit = ahead {
     val public    = MvCatalog.qualifiedName(spark, name)
     val backing   = if (view.usesBackingDataTable) Seq(dataTableId(public)) else Nil
     val published = view.properties.get(PublishedTable.Table).map(_ => PublishedTable.sibling(spark, view)).toSeq
-    val entries = (Seq(public) ++ backing ++ published)
-      .filter(_.catalog.forall(_.equalsIgnoreCase("spark_catalog"))) ++ view.sourceTables.flatMap { source =>
-      SessionCatalogLookup.sessionIdentifier(spark, spark.sessionState.sqlParser.parseMultipartIdentifier(source))
-    }
+    // Only the checks of a publication ask for the sources already here.
+    val sources =
+      if (published.isEmpty) Nil
+      else
+        view.sourceTables.flatMap { source =>
+          SessionCatalogLookup.sessionIdentifier(spark, spark.sessionState.sqlParser.parseMultipartIdentifier(source))
+        }
+    val entries =
+      (Seq(public) ++ backing ++ published).filter(_.catalog.forall(_.equalsIgnoreCase("spark_catalog"))) ++ sources
     val upstreams = upstreamMvDependencies(metaName(name), Some(view)).map(_.deltaLogDataPath)
     val tables    = (view.location +: view.properties.get(PublishedTable.Location).toSeq) ++ upstreams
     StatementRelations.lookAhead(
@@ -55,15 +60,14 @@ private[commands] object RefreshLookups {
   }
 
   /** Before planning: a query of each relation a refresh in session `spark` reads, which asks for the user's rights to
-    * it as every refresh does, and, for each source, the commits after the version the view last read and the versions
-    * around it.
+    * it as every refresh does, and, for each source, a listing of its commits since the version the view last read.
     */
   def planning(spark: SparkSession, name: TableIdentifier, view: MvMetadata, cursors: Map[String, Long]): Unit = ahead {
     if (StatementRelations.lookAhead(spark, view.sourceTables.distinct :+ sqlIdent(name))) StatementSnapshots.admit()
     cursors.foreach { case (source, cursor) =>
       DeltaTableVersion
         .deltaLogOption(spark, source)
-        .foreach(log => StatementSnapshots.lookAhead(log, cursor, Seq(cursor, cursor + 1L)))
+        .foreach(StatementSnapshots.lookAhead(_, cursor))
     }
   }
 

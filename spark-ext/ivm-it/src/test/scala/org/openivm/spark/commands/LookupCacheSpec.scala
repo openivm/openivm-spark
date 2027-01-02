@@ -186,14 +186,14 @@ class LookupCacheSpec extends IvmParitySpecBase("lookup-cache") with CdfMode {
 }
 
 object LookupCacheSpec {
-  @volatile private var denied               = Set.empty[String]
-  @volatile private var seen: Path => Unit = _ => ()
+  @volatile private var denied             = Set.empty[String]
+  @volatile private var seen: Path => Unit = (_: Path) => ()
 
   /** Runs `body` while `look` is told of each file that is opened and each folder that is listed, and can refuse it. */
   def seeing[A](look: Path => Unit)(body: => A): A = {
     seen = look
     try body
-    finally seen = _ => ()
+    finally seen = (_: Path) => ()
   }
 
   class Files extends LocalFileSystem {
