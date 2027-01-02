@@ -37,7 +37,8 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
       sql(s"INSERT INTO $source VALUES (1),(1),(2)")
       sql(
         s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES " +
-          s"('openivm.publish.table'='$out','openivm.publish.replace'='true') AS $query"
+          s"('openivm.publish.table'='$out','openivm.publish.replace'='true'," +
+          s"'delta.enableChangeDataFeed'='true') AS $query"
       )
       val first   = head(out)
       val backing = DeltaLog.forTable(spark, new Path(meta(view).location))
@@ -83,7 +84,8 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     val out  = "pubage_copy"
     sql(
       s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('openivm.publish.table'='$out', " +
-        "'delta.logRetentionDuration'='interval 1 day') AS SELECT 1 AS k"
+        "'delta.logRetentionDuration'='interval 1 day'," +
+        "'delta.deletedFileRetentionDuration'='interval 1 day') AS SELECT 1 AS k"
     )
     val backing = DeltaLog.forTable(spark, new Path(meta(view).location))
     val before  = head(out)
