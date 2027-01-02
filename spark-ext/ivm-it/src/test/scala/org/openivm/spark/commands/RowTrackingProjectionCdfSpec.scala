@@ -16,7 +16,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class RowTrackingSourceMaintenanceCdfSpec extends IvmParitySpecBase("row-tracking-source-maintenance") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.databricks.delta.stats.collect" -> "true",
-    FeatureGate.DeltaAutoCompactKey        -> "false"
+    FeatureGate.DeltaAutoCompactKey        -> "false",
+    FeatureGate.StateSyncAsyncEnabledKey   -> "false"
   )
 
   for {

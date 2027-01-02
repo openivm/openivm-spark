@@ -205,15 +205,21 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
     val completed = body.replace("ORDER BY t)", s"ORDER BY t, STRUCT(${fields.mkString(", ")}))")
     val hash      = org.openivm.spark.common.RewriteLineage.sha256Utf8 _
     val binding = StrictWindowBinding(
-      hash(DeltaInputPlan.mvKey(spark, cmd.name)), body, Set(at), hash(completed), columns = Map(at -> fields)
+      hash(DeltaInputPlan.mvKey(spark, cmd.name)),
+      body,
+      Set(at),
+      hash(completed),
+      columns = Map(at -> fields)
     )
-    cmd.copy(
-      originalQueryText = completed,
-      query = spark.sessionState.sqlParser.parsePlan(completed),
-      authoredQueryText = Some(body),
-      windowOrder = Some(binding)
-    ).run(spark)
-    def meta = MvCatalog.lookupReadOnly(spark, cmd.name).get
+    cmd
+      .copy(
+        originalQueryText = completed,
+        query = spark.sessionState.sqlParser.parsePlan(completed),
+        authoredQueryText = Some(body),
+        windowOrder = Some(binding)
+      )
+      .run(spark)
+    def meta   = MvCatalog.lookupReadOnly(spark, cmd.name).get
     val before = DeltaTableVersion.requireSnapshot(spark, meta.location)
     sql(StrictWindowOrder.complete(spark, body, policy)).head().getInt(2) shouldBe 0
     cmd.run(spark)
