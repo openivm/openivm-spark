@@ -42,11 +42,13 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
   it("refreshes many changed files without putting their paths in the Spark plan") {
     val src  = "dsu_many_files"
     val view = "dsu_many_files_mv"
-    sql(s"CREATE TABLE $src (v INT, id INT) USING DELTA PARTITIONED BY (id) " +
-      "TBLPROPERTIES ('delta.enableChangeDataFeed'='false','delta.enableDeletionVectors'='false')")
+    sql(
+      s"CREATE TABLE $src (v INT, id INT) USING DELTA PARTITIONED BY (id) " +
+        "TBLPROPERTIES ('delta.enableChangeDataFeed'='false','delta.enableDeletionVectors'='false')"
+    )
     sql(s"INSERT INTO $src SELECT 1, CAST(id AS INT) FROM range(65)")
     create(view, s"SELECT id,v FROM $src $exact")
-    val files = DeltaTableVersion.deltaLogFor(spark, src).update().allFiles.collect()
+    val files = DeltaTableVersion.registeredDeltaLogOption(spark, src).get.update().allFiles.collect()
     val paths = files.iterator.map(_.path).toSet
     paths.size should be >= 65
     sql(s"UPDATE $src SET v = 2 WHERE id < 64")
@@ -70,8 +72,8 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
       guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
       OpenIvmCostCountBus.drain(spark.sparkContext)
     } finally spark.listenerManager.unregister(listener)
-    scans.asScala.toSeq should not be empty
-    scans.asScala.toSeq should not contain true
+    scans.isEmpty shouldBe false
+    scans.asScala.exists(identity) shouldBe false
     assertMvCorrect(view, s"SELECT id,v FROM $src")
   }
 
