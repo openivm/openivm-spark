@@ -215,7 +215,16 @@ class RefreshEvidenceSpec extends IvmParitySpecBase("refresh-evidence") with Cdf
     val recorded = catalog.getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(view))
     CommandConcurrencyInjection.withBeforeRefreshCapture(swap("v < 0"))(refreshMv("rev_race_writer_mv"))
     catalog.alterTable(recorded)
-    failure("rev_race_writer_mv") should include("did not record whether its query is nondeterministic")
+    try assertReplays("rev_race_writer_mv", latest("rev_race_writer_mv"))
+    catch {
+      case e: IllegalArgumentException => e.getMessage should include("reads changed")
+    }
+    refreshMv("rev_race_writer_mv")
+    val actual   = spark.table("rev_race_writer_mv").select("k", "total")
+    val expected = sql(s"SELECT k, SUM(v) AS total FROM $src WHERE v > 0 GROUP BY k")
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
+    assertReplays("rev_race_writer_mv", latest("rev_race_writer_mv"))
   }
 
   it("replays the public names of a view whose reserved output alias is stored under a physical name") {

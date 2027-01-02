@@ -272,23 +272,26 @@ class ReplacedGenerationRetireSpec extends AnyFunSpec with Matchers with BeforeA
       }
       warnings.filter(_.contains(old)).loneElement should include("holds no Delta table")
       files.tail.foreach(file => fs.exists(file) shouldBe true)
-      def contents: Map[String, Vector[Byte]] =
-        fs.listStatus(new Path(old))
-          .map { file =>
-            file.isFile shouldBe true
-            val bytes = new Array[Byte](file.getLen.toInt)
-            val in    = fs.open(file.getPath)
-            try in.readFully(bytes)
-            finally in.close()
-            file.getPath.toString -> bytes.toVector
+      def contents(root: Path): Map[String, Vector[Byte]] =
+        fs.listStatus(root)
+          .flatMap { file =>
+            if (file.isDirectory)
+              Seq(s"${file.getPath}/" -> Vector.empty[Byte]) ++ contents(file.getPath)
+            else {
+              val bytes = new Array[Byte](file.getLen.toInt)
+              val in    = fs.open(file.getPath)
+              try in.readFully(bytes)
+              finally in.close()
+              Seq(file.getPath.toString -> bytes.toVector)
+            }
           }
           .toMap
-      val before  = contents
+      val before  = contents(new Path(old))
       val error   = intercept[Exception](mv(view, H2, gen2(src)))
       val message = causes(error).map(e => String.valueOf(e.getMessage)).mkString("\n")
       message should include("Refusing to overwrite an unproven CREATE location")
       message should include(old)
-      contents shouldBe before
+      contents(new Path(old)) shouldBe before
       fs.delete(new Path(old), true) shouldBe true
       mv(view, H2, gen2(src))
       assertMvCorrect(view, gen2(src))
