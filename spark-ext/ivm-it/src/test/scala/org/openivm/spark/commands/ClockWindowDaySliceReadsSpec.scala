@@ -111,6 +111,16 @@ class ClockWindowDaySliceReadsSpec extends IvmParitySpecBase("clock-window-day-s
         sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getString(4)
       }
     }
+    // CREATE cannot prove a STRING partition survived storage exactly. Establish both proofs before timing the cuts.
+    val warm = T0.plusSeconds(1L)
+    views.foreach { view =>
+      refresh(view, warm)
+      RefreshProfileCatalog
+        .scanAll(spark)
+        .find(r => r.refreshId == lastRefresh && r.stepName == "stored_rows_proof")
+        .map(_.detail)
+        .toSeq should contain oneOf ("proof=clock_window;outcome=checked", "proof=clock_window;outcome=proved")
+    }
     val instants = Seq(T0.plusSeconds(3600L), T0.plusSeconds(3600L + 86400L))
     val reads = instants.map { at =>
       spark.conf.set(FeatureGate.ClockWindowClockDeltaEnabledKey, "false")
