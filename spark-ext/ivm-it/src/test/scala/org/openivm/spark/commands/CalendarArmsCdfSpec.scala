@@ -2,14 +2,14 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.expressions.{And, Expression, Not, XxHash64}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, LogicalPlan, Union}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.types.{DataType, DateType, StringType}
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.Instant
-import java.util.Locale
 
 /** A calendar history repairs its changed dates for every entity OR its changed entities for every date. One filter of
   * that disjunction stops above every join whose inputs each hold one axis, as the SLA verdict's history crosses its
@@ -88,8 +88,8 @@ private object CalendarArmsProbe {
   @volatile var sawEntityArm = false
 }
 
-/** Sees each arm's tests on its own inputs: the date arm tests only the calendar's dates and keeps every entity, the
-  * entity arm tests the fact's entities and rejects the changed dates of the calendar.
+/** Sees each arm's tests below a join of its two axes: the date arm tests the calendar's dates and keeps every entity,
+  * the entity arm tests the fact's entities and rejects the changed dates of the calendar.
   */
 class CalendarArmsProbe extends (SparkSessionExtensions => Unit) {
   private def conjuncts(condition: Expression): Seq[Expression] = condition match {
@@ -97,22 +97,18 @@ class CalendarArmsProbe extends (SparkSessionExtensions => Unit) {
     case other            => Seq(other)
   }
 
-  // A refresh reads its inputs at pinned versions, not by their names: know each by its columns.
-  private val Calendar = Set("day", "stamp")
-  private val Facts    = Set("subject", "metric")
+  // The tests of one column's hash in `plan`, below any join it holds.
+  private def keyTests(plan: LogicalPlan): Seq[Expression] = plan.collect { case f: Filter =>
+    conjuncts(f.condition).filter(c => c.references.size == 1 && c.exists(_.isInstanceOf[XxHash64]))
+  }.flatten
 
-  private def reads(plan: LogicalPlan, columns: Set[String]): Boolean =
-    plan.collectLeaves().exists(leaf => columns.subsetOf(leaf.output.map(_.name.toLowerCase(Locale.ROOT)).toSet))
-
-  // Whether `plan` reads `input`, apart from `other`, through a test of one column's hash, rejecting it if `negated`.
-  private def tests(plan: LogicalPlan, input: Set[String], other: Set[String], negated: Boolean): Boolean =
-    plan.exists {
-      case f: Filter if reads(f.child, input) && !reads(f.child, other) =>
-        conjuncts(f.condition).exists { c =>
-          c.references.size == 1 && c.exists(_.isInstanceOf[XxHash64]) && c.isInstanceOf[Not] == negated
-        }
-      case _ => false
+  // Whether `plan` tests a value of `dataType` by its hash, rejecting it if `negated`: a date or an entity name.
+  private def tests(plan: LogicalPlan, dataType: DataType, negated: Boolean): Boolean = keyTests(plan).exists { c =>
+    c.isInstanceOf[Not] == negated && c.exists {
+      case h: XxHash64 => h.children.forall(_.dataType == dataType)
+      case _           => false
     }
+  }
 
   override def apply(extensions: SparkSessionExtensions): Unit =
     extensions.injectOptimizerRule(_ =>
@@ -120,11 +116,19 @@ class CalendarArmsProbe extends (SparkSessionExtensions => Unit) {
         override def apply(plan: LogicalPlan): LogicalPlan = {
           // The arms of a slice meet as the children of one union, or alone where each is staged.
           (plan +: plan.collect { case u: Union => u.children }.flatten).foreach { arm =>
-            val dates    = tests(arm, Calendar, Facts, negated = false)
-            val entities = tests(arm, Facts, Calendar, negated = false)
-            if (dates && !entities) CalendarArmsProbe.sawDateArm = true
-            if (entities && tests(arm, Calendar, Facts, negated = true))
-              CalendarArmsProbe.sawEntityArm = true
+            arm.foreach {
+              case j: Join =>
+                val sides = j.children
+                // The date arm keeps every entity: its fact input carries no key test at all.
+                if (sides.exists(tests(_, DateType, negated = false)) && sides.exists(keyTests(_).isEmpty))
+                  CalendarArmsProbe.sawDateArm = true
+                if (
+                  sides.exists(tests(_, StringType, negated = false)) && sides
+                    .exists(tests(_, DateType, negated = true))
+                )
+                  CalendarArmsProbe.sawEntityArm = true
+              case _ => ()
+            }
           }
           plan
         }
