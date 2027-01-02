@@ -71,6 +71,36 @@ class PublishedReaderOrderCdfSpec extends IvmParitySpecBase("published-reader-or
     assertMvCorrect("pro_clock_reader", body)
   }
 
+  it("refuses a quiet publication that moves a single positional read without changing its fingerprint") {
+    val prefix = "pro_slot"
+    val out    = s"${prefix}_out"
+    sql(s"CREATE TABLE ${prefix}_src USING DELTA AS SELECT 1 AS k,9 AS v")
+    sql(
+      s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS SELECT * FROM ${prefix}_src"
+    )
+    val named = s"${prefix}_named"
+    sql(s"CREATE MATERIALIZED VIEW $named REFRESH POLICY INCREMENTAL STRICT AS SELECT k FROM $out")
+    val readers = Seq(
+      "SELECT x FROM pro_slot_out AS t(x,y)",
+      "SELECT x FROM (SELECT * FROM pro_slot_out) t(x,y)",
+      "SELECT x FROM (SELECT 2 AS x,3 AS y UNION ALL SELECT * FROM pro_slot_out) u"
+    ).zipWithIndex.map { case (query, i) =>
+      val reader = s"${prefix}_reader_$i"
+      sql(s"CREATE MATERIALIZED VIEW $reader REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertMvCorrect(reader, query)
+      reader -> meta(reader)
+    }
+    publish(prefix, "v,k")
+    refreshMv(named)
+    assertMvCorrect(named, s"SELECT k FROM $out")
+    readers.foreach { case (reader, before) =>
+      withClue(reader) {
+        intercept[AnalysisException](refreshMv(reader)).getMessage should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
+        meta(reader) shouldBe before
+      }
+    }
+  }
+
   it("refuses a quiet reorder that changes the STRUCT(*) ranking in int_subscription_customer_current") {
     val reader = "pro_int_subscription_customer_current"
     val body = """SELECT subscription_id,customer_id FROM (

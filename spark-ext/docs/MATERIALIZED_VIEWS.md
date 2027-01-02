@@ -178,7 +178,8 @@ may need to rebuild after an incompatible schema change. A CDF reader that
 binds by name can accept a proven publication reorder even when no rows change.
 Rebuild readers that use `WITH`, `SELECT *`, `STRUCT(*)`, set operations or
 positional column aliases: a reorder can change which row a window ranks first
-even when the input rows have not changed.
+even when the input rows have not changed. A positional reader can also change
+which column it reads even if it projects only one column.
 Do not reclaim after restoring OpenIVM state to an older point than the live
 catalog and Delta tables: an out-of-date catalog can omit a live publisher.
 Existing STRICT consumers, including clocked views, consume a takeover's proven

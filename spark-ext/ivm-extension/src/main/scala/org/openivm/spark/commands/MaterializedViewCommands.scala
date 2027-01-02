@@ -13407,6 +13407,7 @@ case class RefreshMaterializedViewCommand(
           )
         case widened: SourceFingerprint.Widened => throw widenedSchema(widened)
         case SourceFingerprint.Current(freshFingerprint, properties, read) =>
+          if (!recomputesSources) SourceFingerprint.requirePublicationOrder(spark, meta, acknowledgedCursors, feedEnds)
           if (freshFingerprint != meta.sourceSchemaFingerprint || properties.nonEmpty)
             recordFingerprint(meta.name, meta.sourceSchemaFingerprint, freshFingerprint, properties)
           read
