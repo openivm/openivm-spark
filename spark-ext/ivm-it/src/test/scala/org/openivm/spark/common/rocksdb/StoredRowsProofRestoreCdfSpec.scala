@@ -110,6 +110,29 @@ package org.openivm.spark.common.rocksdb {
       } finally sc.removeSparkListener(listener)
     }
 
+    it("restores the grouped proof with an empty input and accepts that input's first rows") {
+      val sync = new File(new java.net.URI(spark.conf.get(FeatureGate.StateSyncUriKey)))
+      val view = "prg_empty_view"
+      sql("CREATE TABLE prg_spans(k STRING, d DATE) USING DELTA")
+      sql("CREATE TABLE prg_hits(k STRING, d DATE) USING DELTA")
+      sql("INSERT INTO prg_spans VALUES ('a',DATE'2026-01-03'),('a',DATE'2026-01-03'),('b',DATE'2026-01-04')")
+      val query = """WITH spans AS (SELECT k, d AS hi, date_sub(d,2) AS lo FROM prg_spans),
+        |counts AS (SELECT s.k, s.hi, count(h.d) AS n FROM spans s LEFT JOIN prg_hits h
+        |ON s.k=h.k AND s.hi>=h.d AND s.lo<=h.d GROUP BY s.k,s.hi)
+        |SELECT k,hi,n FROM counts""".stripMargin
+      create(view, query)
+      sql("INSERT INTO prg_spans VALUES ('c',DATE'2026-02-01')")
+      refresh(view)._1 shouldBe "incremental_executed"
+      newDriver(sync)()
+      sql("INSERT INTO prg_spans VALUES ('d',DATE'2026-02-02')")
+      refresh(view) shouldBe ("incremental_executed" -> "none")
+      assertMvCorrect(view, query)
+      sql("INSERT INTO prg_hits VALUES ('a',DATE'2026-01-03'),('a',DATE'2026-01-03')")
+      newDriver(sync)()
+      refresh(view) shouldBe ("incremental_executed" -> "none")
+      assertMvCorrect(view, query)
+    }
+
     it("reads only its changes on the first refresh of a driver that restored the views' state") {
       val src         = "prs_src"
       val (proj, agg) = ("prs_proj", "prs_agg")
