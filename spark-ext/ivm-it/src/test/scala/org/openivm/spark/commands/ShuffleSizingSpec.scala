@@ -9,6 +9,7 @@ import org.apache.spark.sql.execution.adaptive.{
   ShuffleQueryStageExec
 }
 import org.apache.spark.sql.functions.{count, lit, max}
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A statement that reads more than its shuffle partitions hold runs with more of them, after adaptive execution
@@ -17,6 +18,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class ShuffleSizingSpec extends IvmParitySpecBase("shuffle-sizing") with CdfMode {
   override protected def sparkMaster: String = "local[4]"
   override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey   -> "true",
     "spark.sql.shuffle.partitions"  -> "2",
     "spark.sql.adaptive.enabled"    -> "true",
     ShuffleSizing.PartitionBytesKey -> (1024 * 1024).toString
@@ -55,6 +57,35 @@ class ShuffleSizingSpec extends IvmParitySpecBase("shuffle-sizing") with CdfMode
     sized("shs_large") should be > planned
     val merge = "MERGE INTO shs_large t USING (SELECT k, v FROM shs_large) s ON t.k = s.k WHEN MATCHED THEN DELETE"
     ShuffleSizing.conf(spark, ShuffleSizing.statementBytes(spark, merge)) should not be empty
+  }
+
+  it("sizes a ranked CREATE before the writer runs and leaves the caller's partitions alone") {
+    spark.sql(
+      "CREATE TABLE shs_events USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS " +
+        "SELECT id % 10000 AS k, id AS seq, sha2(CAST(id AS STRING), 256) AS v FROM range(100000)"
+    )
+    val query = "SELECT k, seq, v FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY seq DESC, v DESC) AS rn " +
+      "FROM shs_events) r WHERE rn = 1"
+    def create(view: String): Int = {
+      val before = spark.sessionState.conf.numShufflePartitions
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+      spark.sessionState.conf.numShufflePartitions shouldBe before
+      assertMvCorrect(view, query)
+      val load = RefreshProfileCatalog
+        .scanAll(spark)
+        .find(r => r.viewName.endsWith(view) && r.stepName == "create_ctas_data_write")
+        .get
+      load.detail.split(";").find(_.startsWith("initial_partitions=")).get.split("=")(1).toInt
+    }
+    val partitions = create("shs_latest")
+    partitions should be > 2
+    partitions should be <= 8
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.shuffle.partitions" -> "12")) {
+      create("shs_explicit") shouldBe 12
+    }
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.adaptive.enabled" -> "false")) {
+      create("shs_fixed") shouldBe 2
+    }
   }
 
   it("keeps the plan of a statement whose input its shuffle partitions hold") {

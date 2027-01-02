@@ -4583,6 +4583,14 @@ shuffle partition, the refresh can enable Delta optimized write for the
 statement. The session's explicit bin size is preserved. This does not set a
 table property or change the caller's session.
 
+With adaptive execution and partition coalescing enabled, CREATE sizes the
+initial shuffle before the load, including grouped state bootstrap and ordered
+backing writes. Like a large refresh, it targets 128 MiB of known input per
+partition (`spark.openivm.shuffle.partitionBytes`), up to twice the maximum
+cluster cores, without lowering the session's initial count. Unknown inputs
+add no partitions. This estimate does not bound memory or split a hot window
+key. `create_ctas_data_write` reports the effective `initial_partitions`.
+
 The CREATE initial load and a clock-window refresh that overwrites the whole
 view bin output by bytes with multiple shuffle partitions, unless the table sets
 `delta.autoOptimize.optimizeWrite` itself. This changes the file layout, not
