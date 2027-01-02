@@ -54,7 +54,7 @@ private[commands] object PublishedTable {
   private val RetiredOwner = Prefix + "retired_owner"
   private val Owner        = "openivm.publication.generation"
   private val Cut          = "openivm.publication.version"
-  private val Receipt      = "openivm.publication.commit"
+  val Receipt              = "openivm.publication.commit"
   private val Stamp        = "openivm.publication.refreshId"
   private val Original     = "openivm.publication.originalVersion"
 

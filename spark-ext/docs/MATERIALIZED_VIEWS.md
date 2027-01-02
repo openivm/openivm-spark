@@ -174,9 +174,11 @@ schema, or a nested addition or reorder cannot preserve the destination's exact
 change feed. Use a compatible schema or publish to a new destination. Declared
 statistics columns and deletion-vector settings apply to the takeover itself.
 Existing STRICT readers
-may need to rebuild after an incompatible schema change. After a column reorder,
-rebuild readers that use `WITH`, `SELECT *`, set operations or positional column
-aliases: OpenIVM cannot prove those readers bind the same columns by name.
+may need to rebuild after an incompatible schema change. A CDF reader that
+binds by name can accept a proven publication reorder even when no rows change.
+Rebuild readers that use `WITH`, `SELECT *`, `STRUCT(*)`, set operations or
+positional column aliases: a reorder can change which row a window ranks first
+even when the input rows have not changed.
 Do not reclaim after restoring OpenIVM state to an older point than the live
 catalog and Delta tables: an out-of-date catalog can omit a live publisher.
 Existing STRICT consumers, including clocked views, consume a takeover's proven

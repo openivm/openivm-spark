@@ -13051,33 +13051,31 @@ case class RefreshMaterializedViewCommand(
         } else DeltaTableVersion.requireLatest(spark, meta.location)
       }
 
-      // A view that adopted a source's new table ID publishes it with the cut, before the cursors move past the
-      // replacement (#503).
+      var publicationOrder = Option.empty[(String, Map[String, String])]
+      // Publish clocked watermarks and adopted source identities with the cut, before the cursors advance (#503).
       def publishSkippedCut(properties: Map[String, String]): Unit = {
         val history = historyProperties(CdfChangePropagation.consumedVersions(changeBatches))
-        if ((recordCommittedCut || adoptedIdentity.nonEmpty || history.nonEmpty) && consumedCut.nonEmpty)
-          MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut ++ history)
+        publicationOrder match {
+          case Some((fingerprint, columns)) =>
+            // Once the cursor passes the reorder, its old layout is no longer part of the next interval's proof.
+            val from = meta.sourceSchemaFingerprint
+            val next =
+              MvMetadata.withCompileCacheFingerprint(properties, from, fingerprint) ++ columns ++ consumedCut ++ history
+            MvCatalog.replaceSchemaFingerprint(spark, meta.name, from, fingerprint, next)
+            meta = meta.copy(sourceSchemaFingerprint = fingerprint, properties = next)
+          case None
+              if (recordCommittedCut || clocked || adoptedIdentity.nonEmpty || history.nonEmpty) && consumedCut.nonEmpty =>
+            MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut ++ history)
+          case None => ()
+        }
       }
 
-      if (noWriteOutcome.nonEmpty) {
+      def skipUnchanged(): Seq[Row] = {
         val outcome = noWriteOutcome.get
         verifySkippedCut()
         consumeFrozenSourceDeltas()
         publishSkippedCut(meta.properties)
         propagation.markConsumed(spark, viewNameStr, changeBatches)
-        // Clocked programs verify the watermarks stored with the view, not the
-        // consumption cursor, so persist the advance a net-zero skip makes.
-        if (clocked) {
-          val advanced = CdfChangePropagation.consumedVersions(changeBatches).map { case (source, version) =>
-            source -> ChangeWatermark.DeltaVersion(version)
-          }
-          MvCatalog.updateProperties(
-            spark,
-            name,
-            meta.properties ++ MvMetadata.changeWatermarkProperties(advanced) ++
-              historyProperties(CdfChangePropagation.consumedVersions(changeBatches))
-          )
-        }
         val recorded = acknowledgeQuietMaintenance().getOrElse(meta.lastVersion)
         rememberText(recorded)
         repairQuietCursors()
@@ -13090,8 +13088,15 @@ case class RefreshMaterializedViewCommand(
           s"work_class=refresh_sql_skipped;reason=$outcome;origin_class=unknown;credit_ns=0"
         )
         emitEnd(outcome, meta.refreshTypeName, changeBatches.size)
-        return Seq.empty
+        Seq.empty
       }
+
+      // Published rows may be unchanged while their column order changed. Prove named binding before either skip.
+      if (
+        noWriteOutcome.nonEmpty && !cdfChangeBatches.exists(batch =>
+          feedEnds.get(batch.baseTable).exists(_.metadata.configuration.contains(PublishedTable.Receipt))
+        )
+      ) return skipUnchanged()
 
       var policyLayoutChanged      = false
       var policyBaselineProperties = Map.empty[String, String]
@@ -13362,13 +13367,10 @@ case class RefreshMaterializedViewCommand(
                 feedEnds
               )
             ) =>
-          val read = recordedRead.get
-          recordFingerprint(
-            meta.name,
-            meta.sourceSchemaFingerprint,
-            freshFingerprint,
-            SourceReadColumns.properties(read, freshSchemas)
-          )
+          val read    = recordedRead.get
+          val columns = SourceReadColumns.properties(read, freshSchemas)
+          publicationOrder = Some(freshFingerprint -> columns)
+          recordFingerprint(meta.name, meta.sourceSchemaFingerprint, freshFingerprint, columns)
           read
         case SourceFingerprint.Changed(freshFingerprint) if recomputesSources && readColumnsKept =>
           val read = recordedRead.get
@@ -13406,6 +13408,7 @@ case class RefreshMaterializedViewCommand(
             recordFingerprint(meta.name, meta.sourceSchemaFingerprint, freshFingerprint, properties)
           read
       }
+      if (noWriteOutcome.nonEmpty) return skipUnchanged()
       // A rebuild that adopts its sources' new types computes and records the projection a CREATE of its definition over
       // them would: the one the view recorded computes a column such as an exact DECIMAL AVG at its sources' earlier
       // types, which turns a wider value into NULL or a wrong one. One that can't refuses before anything is written
