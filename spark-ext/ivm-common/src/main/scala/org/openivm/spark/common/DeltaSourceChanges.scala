@@ -225,6 +225,24 @@ object DeltaSourceChanges {
 
     private[spark] def hasSkippedRows: Boolean = skippedChanges.nonEmpty
 
+    private[spark] def acceptedAppendFiles: Option[Vector[AddFile]] =
+      if (overwrites.isEmpty && changes.forall(c => c.insertOnly && c.removed.isEmpty && c.cdc.isEmpty && !c.restores))
+        Some(changes.flatMap(_.added))
+      else None
+
+    private[spark] def skippedPartitions: Option[Vector[Map[String, String]]] =
+      if (skippedChanges.forall(c => !c.restores && c.cdc.isEmpty && (c.added.nonEmpty || c.removed.nonEmpty)))
+        Some(skippedChanges.flatMap(c => c.added ++ c.removed).map(_.partitionValues))
+      else None
+
+    private[spark] def missingAppendFiles: Option[Vector[AddFile]] =
+      acceptedAppendFiles.map(_.filter { file =>
+        try {
+          verifyFiles(log, Seq(file))
+          false
+        } catch { case _: java.io.FileNotFoundException => true }
+      })
+
     private def skippedFeed(
         spark: SparkSession,
         selected: Vector[Change],

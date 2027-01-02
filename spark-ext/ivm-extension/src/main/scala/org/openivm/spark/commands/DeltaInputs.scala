@@ -1009,7 +1009,8 @@ private[commands] object DeltaInputs extends Logging {
       raisedFrom: Option[(Long, Long)] = None,
       since: Option[Long] = None,
       held: Boolean = false,
-      rawCopy: Boolean = false
+      rawCopy: Boolean = false,
+      days: Option[RetainedProjectionDays] = None
   ) {
     val name: String = source.name
     require(
@@ -1398,6 +1399,7 @@ private[commands] object DeltaInputs extends Logging {
         proof.put("removed_files", reset.removedFiles)
         proof.put("added_files", reset.addedFiles)
       }
+      days.flatMap(_.advance(change)).foreach(_.record(node))
       replacement.foreach(_.record(node))
       node
     }
@@ -1479,6 +1481,7 @@ private[commands] object DeltaInputs extends Logging {
       node.get("baseline_version").asLong(),
       state,
       raw,
+      days = RetainedProjectionDays.recorded(node),
       snapshot = snapshot,
       since = since,
       held = held,
@@ -1664,11 +1667,18 @@ private[commands] object DeltaInputs extends Logging {
         } else base
       }
     }
+    val certified = points.map { p =>
+      if (!p.rule.policy.skip || p.rule.policy.mode != "log" || p.rule.managed) p
+      else
+        p.copy(days =
+          RetainedProjectionDays.capture(StatementSnapshots.at(captured.verifiedLog(spark, p.source), p.source.version))
+        )
+    }
     val state = json.createObjectNode()
     state.put("definition", scope.digest)
     state.putNull("previous_clock_micros")
     val entries = state.putArray("sources")
-    points.foreach(p => entries.add(p.entry(view, p.source.version, None, fed = !snapshotInputs)))
+    certified.foreach(p => entries.add(p.entry(view, p.source.version, None, fed = !snapshotInputs)))
     Map(Property -> cutJson.writeValueAsString(state)) ++ scope.replaced
   }
 
@@ -2051,7 +2061,8 @@ private[commands] object DeltaInputs extends Logging {
       preserveTarget: Boolean = false,
       projectionOverwrite: Boolean = false,
       retracting: Set[String] = Set.empty,
-      appendFiles: Option[Map[String, DeltaSourceChanges.Plan]] = None
+      appendFiles: Option[Map[String, DeltaSourceChanges.Plan]] = None,
+      retainedProjection: Option[ClockedCdf.Result] = None
   )
 
   /** How a refresh read an input that a table replacement reset: as `feed`, the signed difference between the rows its
@@ -3037,7 +3048,7 @@ private[commands] object DeltaInputs extends Logging {
     def recover(missing: MissingHistory): Cut = {
       requireHistory(view, meta.properties(Property))
       val rebuilt =
-        if (resume || meta.refreshPolicy == RefreshPolicy.Auto)
+        if (resume || meta.refreshPolicy != RefreshPolicy.Full)
           try
             rebuildFromCurrentSnapshots(
               spark,
@@ -3095,6 +3106,12 @@ private[commands] object DeltaInputs extends Logging {
         (!FeatureGate.netZeroReloadSkipEnabled(spark) ||
           !DeltaCommitClassifier.reloadShaped(log, batch.startVersionExclusive, batch.endVersionInclusive))
       }
+    val canRetainProjection = !resume && plan.isInstanceOf[CalendarProjection.Projection] &&
+      program.proofQuery.isEmpty && winner.isEmpty && checkWinner.isEmpty &&
+      points.forall(p =>
+        p.rule.policy.skip && p.rule.policy.mode == "log" && !p.rule.managed && p.snapshot &&
+          p.days.nonEmpty
+      )
     val changes =
       try {
         if (program.proofQuery.nonEmpty) {
@@ -3155,13 +3172,13 @@ private[commands] object DeltaInputs extends Logging {
               def needsFiles(actions: DeltaSourceChanges.Plan): Boolean =
                 actions.overwrites.nonEmpty || (actions.accepted.nonEmpty && !actions.insertOnly) || !sampleFull
               checked.get(b.baseTable) match {
-                case Some(actions) if rewriteProjection => actions
-                case Some(actions)                      =>
+                case Some(actions) if rewriteProjection || canRetainProjection => actions
+                case Some(actions)                                             =>
                   // The reset review already verified a reset, but not an ordinary interval.
                   if (actions.overwrites.isEmpty && needsFiles(actions)) actions.verifyFeedFiles()
                   actions
-                case None if rewriteProjection => inspect(verify = false)
-                case None if !sampleFull       => inspect(verify = true)
+                case None if rewriteProjection || canRetainProjection => inspect(verify = false)
+                case None if !sampleFull                              => inspect(verify = true)
                 case None =>
                   val actions = inspect(verify = false)
                   if (needsFiles(actions)) inspect(verify = true) else actions
@@ -3332,7 +3349,66 @@ private[commands] object DeltaInputs extends Logging {
     val (original, relocated) = candidates.partition { case (name, _) => ordered(old(name).source.tableId) }
     val originalTables        = original.keySet.map(name => old(name).source.tableId)
     val exactBefore           = relocated.map { case (name, change) => name -> change.beforeImageVersion }
-    val retained              = points.flatMap(_.retained(spark, view)).toMap
+    val targetHistory = canRetainProjection && !overwrite && replaced.isEmpty && originalTables.isEmpty &&
+      changes.values.forall(c => c.overwrites.isEmpty && c.acceptedAppendFiles.nonEmpty) &&
+      (points.exists(_.held) || changes.values.exists(c =>
+        c.missingSkippedFiles.nonEmpty ||
+          c.missingAppendFiles.exists(_.nonEmpty)
+      ))
+    if (targetHistory) {
+      val proofs = points.flatMap(p => p.days.flatMap(_.advance(changes.get(p.name))).map(p.name -> _)).toMap
+      val inputs = ClockedCdf.Inputs(
+        spark,
+        meta.copy(lastVersion = target.version),
+        program.previous(meta.properties),
+        captured,
+        intervals,
+        _ => throw new IllegalStateException("Retained projection owns its feed"),
+        true,
+        _ => false,
+        calendarFeedTarget = Some(target)
+      )
+      val instruction = plan.asInstanceOf[CalendarProjection.Projection].retainedChanges(inputs, proofs, changes)
+      instruction match {
+        case None =>
+          throw new OpenIvmInputRebaselineRequiredException(
+            view,
+            s"Cannot preserve the accepted bag of $view: retained day proof is missing, a skipped correction " +
+              "overlaps an unread append or entering day, or accepted future rows are not held in the output. " +
+              "Restore the missing input history and retry. No source cursor or target rows were advanced."
+          )
+        case Some(update) =>
+          val published = points.map(p =>
+            p.copy(
+              source = now(p.name),
+              head = None,
+              snapshot = true,
+              compensation = None,
+              pruned = None,
+              since = p.since.orElse(Some(p.source.version)),
+              held = true
+            )
+          )
+          val report = json.createObjectNode().put("definition", signature)
+          previousClock.fold(report.putNull("previous_clock_micros"))(report.put("previous_clock_micros", _))
+          val array = report.putArray("sources")
+          published.foreach(p => array.add(p.entry(view, versions(p.name), changes.get(p.name), fed = true)))
+          return Cut(
+            captured.withInputs(published.flatMap(_.retained(spark, view)).toMap),
+            intervals,
+            Nil,
+            Map.empty,
+            true,
+            false,
+            changes.values.exists(_.skipped.nonEmpty),
+            cutJson.writeValueAsString(report),
+            Set.empty,
+            reconcileOwners = false,
+            retainedProjection = Some(update)
+          )
+      }
+    }
+    val retained = points.flatMap(_.retained(spark, view)).toMap
     // A rewrite can change the winner even with no signed rows. Use the
     // stored output as the prior only for a proved maintenance prefix.
     val compare   = original.collect { case (name, change) if change.retiresOriginalFiles => name }.toSet

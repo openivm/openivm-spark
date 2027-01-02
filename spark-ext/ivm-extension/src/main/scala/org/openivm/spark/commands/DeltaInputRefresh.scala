@@ -1803,13 +1803,27 @@ private[commands] object DeltaInputRefresh extends Logging {
       ClockedCdf.Update(
         step,
         () => {
-          val writer = rows.write
-            .format("delta")
-            .mode("overwrite")
-            .option("partitionOverwriteMode", "static")
-            .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
-          if (!cut.projectionOverwrite) writer.option("replaceWhere", "true")
-          writer.save(meta.location)
+          val exactRecovery = cut.recoveryReason.contains("delta_input_history_rebuilt") &&
+            rows.schema.fields.forall(f => CdfNetChangeGrouping.supports(f.dataType))
+          if (exactRecovery) {
+            val partitions = NetProjection.textPartitions(snapshot)
+            val current    = NetProjection.storedPartitions(rows, partitions)
+            val old = StatementClockProjection
+              .previousRows(spark, meta.copy(lastVersion = base))
+              .select(current.columns.map(n => col(DistinctPresence.quote(n))): _*)
+            val signed = current
+              .withColumn(DistinctPresence.SignColumn, lit(1).cast("decimal(38,0)"))
+              .unionByName(old.withColumn(DistinctPresence.SignColumn, lit(-1).cast("decimal(38,0)")))
+            NetProjection.write(NetProjection.consolidated(signed), view, meta.location, base)((_, _) => None)
+          } else {
+            val writer = rows.write
+              .format("delta")
+              .mode("overwrite")
+              .option("partitionOverwriteMode", "static")
+              .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
+            if (!cut.projectionOverwrite) writer.option("replaceWhere", "true")
+            writer.save(meta.location)
+          }
           scanned().foreach(n => profile.appendStep(AnyRowsLimit.ScanStep, n.toString, 0L))
         }
       )
@@ -1833,7 +1847,8 @@ private[commands] object DeltaInputRefresh extends Logging {
       )
     if (costFull) cut = cut.copy(overwrite = true, recoveryReason = Some(RefreshCostGuard.Reason))
     val instruction =
-      if (cut.preserveTarget) ClockedCdf.Unchanged
+      if (cut.retainedProjection.nonEmpty) cut.retainedProjection.get
+      else if (cut.preserveTarget) ClockedCdf.Unchanged
       else if (cut.overwrite || (fullSample && !skipping)) fullRecompute(cut)
       else if (cut.projectionOverwrite) fullRecompute(cut, "delta_input_projection_overwrite")
       else if (netZero) ClockedCdf.Unchanged
@@ -1870,7 +1885,7 @@ private[commands] object DeltaInputRefresh extends Logging {
             val recovery =
               if (missing.raced)
                 Left("history disappeared during refresh")
-              else if (meta.refreshPolicy == RefreshPolicy.Auto)
+              else if (meta.refreshPolicy != RefreshPolicy.Full)
                 DeltaInputs.rebuildAfterUnavailablePrior(
                   spark,
                   meta,
@@ -1925,6 +1940,7 @@ private[commands] object DeltaInputRefresh extends Logging {
           if (netZero) "cdf_net_zero_skip" -> None
           else if (cut.preserveTarget) "noop_fast_exit" -> Some("inputs_resumed_with_unread_history")
           else if (cut.intervals.isEmpty) "no_pending_deltas" -> None
+          else if (cut.retainedProjection.nonEmpty) "noop_fast_exit" -> Some("retained_projection_history")
           else
             "noop_fast_exit" -> Some(
               if (cut.replaced.nonEmpty) "input_replaced"

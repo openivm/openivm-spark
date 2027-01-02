@@ -6,6 +6,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   And,
   Attribute,
   BinaryComparison,
+  Cast,
   Coalesce,
   CurrentDate,
   Expression,
@@ -26,7 +27,7 @@ import org.apache.spark.sql.delta.files.TahoeBatchFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.types.{ArrayType, DataType, DateType, MapType, StringType, StructType, TimestampType}
-import org.openivm.spark.common.{RefreshTypeCode, StatementSnapshots}
+import org.openivm.spark.common.{DeltaSourceChanges, MvProjectionSource, RefreshTypeCode, StatementSnapshots}
 
 import java.time.{Instant, ZoneId}
 import scala.util.Try
@@ -360,6 +361,174 @@ private[commands] object CalendarProjection extends PredicateHelper {
       }
 
     def changes(input: Inputs): Option[Update] = expiry(input).orElse(standardChanges(input))
+
+    def retainedChanges(
+        input: Inputs,
+        proofs: Map[String, RetainedProjectionDays],
+        changes: Map[String, DeltaSourceChanges.Plan]
+    ): Option[ClockedCdf.Result] = {
+      if (precise || slice.nonEmpty || day(input.previous) > today) return None
+      val sourceOf = WindowRefreshSources.resolve(input.spark, input.meta.sourceTables).getOrElse(return None)
+      if (static && EvaluationClock.dependsOn(query)) return None
+      if (query.exists(_.expressions.exists(!_.deterministic))) return None
+      if (proofs.keySet != input.meta.sourceTables.toSet) return None
+
+      final case class Range(source: String, column: String, output: Int, low: String, high: String, oldHigh: String)
+      def value(e: Expression, at: Int): Option[String] = {
+        val bound = onDay(e, at)
+        if (bound.dataType != StringType || !bound.foldable) None
+        else Try(bound.eval()).toOption.flatMap(Option(_)).map(_.toString).filter(_.matches("[0-9]{8}"))
+      }
+      def leaf(
+          node: LogicalPlan,
+          output: Seq[Expression],
+          conditions: Seq[Expression]
+      ): Option[Vector[Range]] = {
+        def direct(e: Expression): Expression =
+          e.transformUp { case c: Cast if c.child.dataType == c.dataType => c.child }
+        if (static) return for {
+          name  <- sourceOf(node)
+          proof <- proofs.get(name)
+          key   <- node.output.find(a => a.name == proof.column && a.dataType == StringType)
+          index = output.indexWhere(e => direct(e).semanticEquals(key)) if index >= 0
+        } yield Vector(Range(name, proof.column, index, "00000000", "99999999", "99999999"))
+        val predicates = conditions.flatMap(splitConjunctivePredicates).map(direct)
+        if (predicates.exists(e => MaintainedReads.clocked(e) && !dated(e))) return None
+        val terms = predicates.filter(dated)
+        val lower = terms.collect { case GreaterThanOrEqual(a: Attribute, bound) => a -> bound }
+        val upper = terms.collect { case LessThanOrEqual(a: Attribute, bound) => a -> bound }
+        for {
+          name <- sourceOf(node)
+          lo   <- lower.headOption if lower.size == 1 && upper.size == 1 && terms.size == 2
+          hi = upper.head
+          if lo._1.semanticEquals(hi._1) && lo._1.dataType == StringType
+          index = output.indexWhere(e => direct(e).semanticEquals(lo._1)) if index >= 0
+          oldLow  <- value(lo._2, day(input.previous))
+          oldHigh <- value(hi._2, day(input.previous))
+          low     <- value(lo._2, today) if low >= oldLow
+          high    <- value(hi._2, today) if high >= oldHigh && low <= high && oldLow <= oldHigh
+        } yield Vector(Range(name, lo._1.name, index, low, high, oldHigh))
+      }
+      def descend(
+          node: LogicalPlan,
+          output: Seq[Expression],
+          conditions: Seq[Expression]
+      ): Option[Vector[Range]] = node match {
+        case p: Project =>
+          if (p.projectList.exists(e => MaintainedReads.clocked(e) || !e.deterministic)) None
+          else {
+            val bindings = p.projectList.map {
+              case a: Alias => a.exprId -> a.child
+              case a        => a.exprId -> a
+            }.toMap
+            def through(e: Expression): Expression =
+              e.transform { case a: Attribute if bindings.contains(a.exprId) => bindings(a.exprId) }
+            descend(p.child, output.map(through), conditions.map(through))
+          }
+        case a: SubqueryAlias => descend(a.child, output, conditions)
+        case f: Filter =>
+          if (!f.condition.deterministic) None
+          else descend(f.child, output, conditions :+ f.condition)
+        case u: Union if !u.byName && !u.allowMissingCol =>
+          val branches = u.children.map { child =>
+            val bindings = u.output.map(_.exprId).zip(child.output).toMap
+            def through(e: Expression): Expression =
+              e.transform { case a: Attribute if bindings.contains(a.exprId) => bindings(a.exprId) }
+            descend(child, output.map(through), conditions.map(through))
+          }
+          if (branches.forall(_.nonEmpty)) Some(branches.flatMap(_.get).toVector) else None
+        case other => leaf(other, output, conditions)
+      }
+      val ranges = descend(query, query.output, Seq.empty).getOrElse(return None)
+      if (ranges.isEmpty || ranges.map(r => (r.output, r.low, r.high, r.oldHigh)).distinct.size != 1)
+        return None
+      if (ranges.map(_.source).toSet != input.meta.sourceTables.toSet) return None
+      val range = ranges.head
+      val snapshots = ranges.map { r =>
+        val source = input.pinned.sources.find(_.name == r.source).get
+        val head   = StatementSnapshots.at(input.pinned.verifiedLog(input.spark, source), source.version)
+        val proof  = proofs(r.source)
+        val fields = head.metadata.partitionSchema.fields
+        if (
+          proof.column != r.column || proof.acceptedHigh > r.high || fields.length != 1 ||
+          fields.head.name != r.column || fields.head.dataType != StringType ||
+          head.metadata.configuration.getOrElse("delta.columnMapping.mode", "none") != "none"
+        ) return None
+        val files = head.allFiles.take(MaxDayFiles + 1)
+        if (files.length > MaxDayFiles) return None
+        val days = RetainedProjectionDays.values(files.toSeq.map(_.partitionValues), r.column).getOrElse(return None)
+        r.source -> days
+      }.toMap
+      val missing = changes.toSeq.flatMap { case (name, change) =>
+        val files = change.missingAppendFiles.getOrElse(return None)
+        RetainedProjectionDays.values(files.map(_.partitionValues), proofs(name).column).getOrElse(return None)
+      }.toSet
+      val entering =
+        if (static) Set.empty[String]
+        else {
+          val days = snapshots.values.flatten.toSet ++ proofs.values.flatMap(_.skipped)
+          days.filter(d => d > range.oldHigh && d >= range.low && d <= range.high)
+        }
+      val repair = missing.filter(d => d >= range.low && d <= range.high) ++ entering
+      // Each branch contributes to a UNION bag: a correction in any branch defeats snapshot reconstruction of its day.
+      if (repair.nonEmpty && proofs.values.exists(p => p.unknown || p.skipped.exists(repair))) return None
+      val feeds = changes.map { case (name, change) =>
+        val column = proofs(name).column
+        val files  = change.acceptedAppendFiles.getOrElse(return None)
+        val admitted = files
+          .filter { file =>
+            val value = RetainedProjectionDays.values(Seq(file.partitionValues), column).getOrElse(return None).head
+            value >= range.low && value <= range.high && !repair(value)
+          }
+          .map(_.path)
+          .toSet
+        val rows = MvProjectionSource.project(
+          change.changeFeed(input.spark, admitted),
+          input.pinned.sources.find(_.name == name).get.schema,
+          Seq("_change_type"),
+          MvProjectionSource.outputNames(input.spark, name)
+        )
+        name -> rows
+      }
+      val active   = input.batches.filter(b => changes.get(b.baseTable).exists(_.accepted.nonEmpty))
+      val fed      = input.copy(batches = active, read = b => feeds(b.baseTable))
+      val appended = projectedFeed(fed, frozen).getOrElse(return None)
+      val key      = DistinctPresence.quote(query.output(range.output).name)
+      val previous = StatementClockProjection
+        .previousRows(input.spark, input.meta)
+        .select(query.output.map(a => col(DistinctPresence.quote(a.name))): _*)
+      def selected(rows: DataFrame): DataFrame = rows.where(col(key).isin(repair.toSeq.sorted: _*))
+      val signed =
+        if (repair.isEmpty) appended
+        else {
+          val current = input.pinned
+            .withInputs(input.pinned.sources.map { source =>
+              source.name -> (() =>
+                CdfCreateSnapshots
+                  .readSnapshot(input.spark, source)
+                  .where(col(DistinctPresence.quote(proofs(source.name).column)).isin(repair.toSeq.sorted: _*))
+              )
+            }.toMap)
+            .initialRows(input.spark, frozen)
+          appended
+            .unionByName(current.withColumn(SignColumn, lit(1)))
+            .unionByName(selected(previous).withColumn(SignColumn, lit(-1)))
+        }
+      if (active.isEmpty && repair.isEmpty && unchanged(input.previous)) Some(ClockedCdf.Unchanged)
+      else
+        Some(
+          Update(
+            if (repair.nonEmpty) "retained_projection_day_recovery"
+            else if (static) "retained_projection_append"
+            else "retained_calendar_projection",
+            () => {
+              val expired = previous.where(s"$key < '${range.low}'").withColumn(SignColumn, lit(-1))
+              writeSigned(input, if (static || unchanged(input.previous)) signed else signed.unionByName(expired))
+            },
+            keepsHistory = true
+          )
+        )
+    }
 
     private def standardChanges(input: Inputs): Option[Update] = signedChanges(input).map { signed =>
       if (input.insertOnly && unchanged(input.previous))

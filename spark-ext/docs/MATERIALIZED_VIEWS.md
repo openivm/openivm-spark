@@ -1781,7 +1781,7 @@ proved redundant; pruned files are not required.
 If a required change-history file has expired, including a commit that
 Delta's log cleanup removed once it was older than the input's
 `delta.logRetentionDuration` (30 days by default) and the view had not read
-it, `AUTO` may rebaseline from the captured source snapshots only for
+it, `AUTO` and `INCREMENTAL STRICT` may rebaseline from the captured source snapshots only for
 tracked, unmanaged inputs with no range state, winner or
 exact-input proof, or unverified pending
 write. A skipping input qualifies when it reads its snapshot, its compensation
@@ -1794,8 +1794,8 @@ or unverifiable intent prevents recovery. OpenIVM verifies every file and
 deletion vector in the snapshots before allowing the full recompute.
 It records the captured versions as a
 new baseline; it does not claim the missing signed interval was consumed,
-and the next new change remains incremental. `STRICT`, ineligible `AUTO`
-cases, or unreadable captured snapshots fail with an actionable view, input
+and the next new change remains incremental. Ineligible recovery
+cases or unreadable captured snapshots fail with an actionable view, input
 and version-range error without advancing target rows or source cursors.
 For an exact subscription, `OPENIVM_INPUT_REBASELINE_REQUIRED` (SQLSTATE
 `55000`) names `ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT`.
@@ -2084,6 +2084,30 @@ past this change fails closed rather than dropping appends. Its cut entry
 records the `compensation` it reads with its rows and bytes, and the cut's
 `skipped_compensation`, which refresh evidence repeats, counts the view's
 generations on disk and their bytes.
+
+A static projection or monotone calendar `UNION ALL` can instead keep its
+accepted output in the target. Before first publication CREATE records a
+conservative per-input partition-day proof for a single unmapped STRING
+partition in `yyyyMMdd` format. Every skipped change adds all its removed and
+added partition days, including mixed insert/update commits whose data files
+later disappear. The proof is cumulative, not merely the last refresh's skip
+count. Missing proof in an older cut does not authorize this recovery.
+
+If accepted append files were compacted and vacuumed, refresh reconstructs
+only their visible days from the **pinned** current snapshots, subtracting the
+previous output for those same days. Every contributing input must prove that
+none of those days ever had a skipped correction since CREATE. Newly entering
+calendar days require the same proof. Readable appends outside repaired days
+and all still-visible accepted target rows retain their multiplicities; expired
+output is subtracted directly. Recovery reports
+`retained_projection_day_recovery`; later ordinary appends stay incremental.
+It never uses value equality to guess missing input identities or opts into
+discarding skipped history. Overlapping corrections, unproved partition
+domains, unsupported joins/raw-history consumers, unavailable required
+retained copies and accepted future rows outside the exposed window refuse
+before publishing rows or source cursors. Existing retained-copy readers keep
+their original recovery path. Proofs and snapshot metadata scans are bounded;
+exceeding those bounds refuses rather than approximating the accepted bag.
 
 When skipped UPDATEs add negative rows, the engine nets only generations that
 could contain equal rows. A generation can prove disjointness with the minimum
