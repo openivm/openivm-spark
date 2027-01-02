@@ -135,6 +135,35 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     Files.readAllBytes(foreign).toSeq shouldBe contents.toSeq
   }
 
+  Seq(false, true).foreach { feed =>
+    it(s"#830 writes a few hundred changed rows as one file, change feed $feed") {
+      val source = s"pub830_${feed}_src"
+      val view   = s"pub830_${feed}_mv"
+      val out    = s"pub830_${feed}_copy"
+      val query  = s"SELECT k, v FROM $source"
+      sql(s"CREATE TABLE $source(k INT, v STRING) USING DELTA")
+      sql(s"INSERT INTO $source SELECT CAST(id AS INT), CAST(id AS STRING) FROM range(0, 400)")
+      sql(publish(view, out, query, if (feed) ",'delta.enableChangeDataFeed'='true'" else ""))
+      def added(change: => Unit): Seq[String] = {
+        val before = head(out).allFiles.collect().map(_.path).toSet
+        change
+        refreshMv(view)
+        head(out).allFiles.collect().map(_.path).filterNot(before).toSeq
+      }
+      // Without merging, every partition of the comparison is a file unless the publication sizes its writes.
+      val split =
+        Map("spark.sql.shuffle.partitions" -> "20", "spark.sql.adaptive.coalescePartitions.enabled" -> "false")
+      MvCommandHelper.withSessionConf(spark, split) {
+        added(
+          sql(s"INSERT INTO $source SELECT CAST(id AS INT), CAST(id AS STRING) FROM range(400, 700)")
+        ) should have size 1
+        assertMvCorrect(out, query)
+        added(sql(s"UPDATE $source SET v = concat(v, 'x') WHERE k < 300")) should have size 1
+        assertMvCorrect(out, query)
+      }
+    }
+  }
+
   it("#564 keeps idle publications unchanged and only appends the new rows") {
     sql("CREATE TABLE pub564_src(k INT,v STRING) USING DELTA")
     sql("INSERT INTO pub564_src VALUES (1,'a'),(2,NULL)")
