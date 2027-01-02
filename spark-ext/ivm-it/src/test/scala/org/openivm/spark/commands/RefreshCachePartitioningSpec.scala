@@ -42,6 +42,17 @@ class RefreshCachePartitioningSpec extends IvmParitySpecBase("refresh-cache-part
     "spark.sql.adaptive.coalescePartitions.parallelismFirst" -> "false"
   )
 
+  it("keeps a command clone from inheriting a transient caller coalescing setting") {
+    val key = "spark.sql.adaptive.coalescePartitions.enabled"
+    MvCommandHelper.withSessionConf(spark, Map(key -> "false")) {
+      MvCommandHelper.withIsolatedCommandSession(spark) { isolated =>
+        isolated.conf.get(key) shouldBe "true"
+        spark.conf.get(key) shouldBe "false"
+      }
+      spark.conf.get(key) shouldBe "false"
+    }
+  }
+
   Seq(false, true).foreach { mutablePartitioning =>
     it(s"coalesces refresh-owned caches without changing caller caches ($mutablePartitioning)") {
       val saved = spark.conf.getOption(cachedPlanKey)

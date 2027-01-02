@@ -1728,6 +1728,14 @@ private[commands] object MvCommandHelper {
   val SnapshotPartitionsKey     = "spark.databricks.delta.snapshotPartitions"
   val RefreshSnapshotPartitions = "8"
 
+  def withIsolatedCommandSession[A](spark: SparkSession)(body: SparkSession => A): A =
+    org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+      val key = "spark.sql.adaptive.coalescePartitions.enabled"
+      // A concurrent Fabric MERGE can temporarily change the caller's SQLConf.
+      isolated.conf.set(key, spark.sparkContext.getConf.get(key, "true"))
+      body(isolated)
+    }
+
   def compactAppendSchema(schema: StructType): Boolean =
     schema.length <= 64 && schema.fields.forall { field =>
       field.dataType match {
@@ -5357,7 +5365,7 @@ case class CreateMaterializedViewCommand(
           val threadName = Thread.currentThread().getName
           val lockAcqMs  = (System.nanoTime() - lockWaitT0) / 1000000L
           profile.appendStep("acquire_locks", s"thread=$threadName", lockAcqMs)
-          org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+          MvCommandHelper.withIsolatedCommandSession(spark) { isolated =>
             OpenIvmMetrics.CreateInflight.incrementAndGet()
             try {
               CommandConcurrencyInjection.maybePauseBeforeCreate()
@@ -9487,7 +9495,7 @@ case class RefreshMaterializedViewCommand(
             OpenIvmMetrics.RefreshInflight.incrementAndGet()
             try {
               DriverHeavyOperationAdmission.withPermit(spark, "refresh") {
-                org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { cloned =>
+                MvCommandHelper.withIsolatedCommandSession(spark) { cloned =>
                   val baselineSources = currentMeta
                     .filter(m =>
                       policyChange.nonEmpty && m.refreshPolicy == RefreshPolicy.Full &&
