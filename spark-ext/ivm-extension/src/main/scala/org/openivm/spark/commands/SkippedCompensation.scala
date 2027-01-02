@@ -269,11 +269,13 @@ private[commands] object SkippedCompensation {
         FloatingPointBits.exceptAll(rows, minus)
       else {
         // Only a row equal to a minus row can cancel, and equal rows hash alike: the others skip the comparison.
+        // The snapshot's hash stays inside the joins: as a column it is a constraint over every column, of which Spark
+        // keeps a copy for each subset of the columns that a projection above renames.
         val hash       = "_openivm_compensation_hash"
         val hashes     = broadcast(minus.select(rowHash(minus).as(hash)).distinct())
-        val routed     = rows.withColumn(hash, rowHash(rows))
-        val candidates = routed.join(hashes, Seq(hash), "left_semi").drop(hash)
-        val untouched  = routed.join(hashes, Seq(hash), "left_anti").drop(hash)
+        val matched    = rowHash(rows) === hashes(hash)
+        val candidates = rows.join(hashes, matched, "left_semi")
+        val untouched  = rows.join(hashes, matched, "left_anti")
         FloatingPointBits.exceptAll(candidates, minus).unionByName(untouched)
       }
     }
