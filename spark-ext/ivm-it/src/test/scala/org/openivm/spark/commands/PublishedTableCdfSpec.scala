@@ -57,7 +57,8 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
         reader
       }
       val before = head(out)
-      val other  = spark.newSession()
+      if (layout == "copy") before.numOfFiles shouldBe 1L
+      val other = spark.newSession()
       other.conf.set("spark.databricks.delta.vacuum.logging.enabled", "true")
       val target = s"delta.`${before.deltaLog.dataPath}`"
       if (layout == "append") sql(s"INSERT INTO $input VALUES (4),(4)")
@@ -75,9 +76,16 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
       actual.version shouldBe before.version + 3L
       actual.metadata.configuration("openivm.publication.commit") shouldBe (before.version + 1L).toString
       assertMvCorrect(out, query)
-      val actions  = sql(s"SELECT k,_change_type FROM table_changes('$out',${actual.version},${actual.version})")
-      val expected = if (layout == "append") "(4,'insert'),(4,'insert')" else "(2,'delete'),(4,'insert')"
-      val feed     = sql(s"SELECT * FROM VALUES $expected AS t(k,_change_type)")
+      val actions = sql(s"SELECT k,_change_type FROM table_changes('$out',${actual.version},${actual.version})")
+      val expected = layout match {
+        case "append" => "(4,'insert'),(4,'insert')"
+        // Without DVs, the copied file contributes both images of its unchanged rows.
+        case "copy" =>
+          "(1,'delete'),(1,'delete'),(2,'delete'),(3,'delete')," +
+            "(1,'insert'),(1,'insert'),(3,'insert'),(4,'insert')"
+        case _ => "(2,'delete'),(4,'insert')"
+      }
+      val feed = sql(s"SELECT * FROM VALUES $expected AS t(k,_change_type)")
       actions.exceptAll(feed).count() shouldBe 0L
       feed.exceptAll(actions).count() shouldBe 0L
       readers.foreach { reader =>
