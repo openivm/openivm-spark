@@ -10,6 +10,7 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRela
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.CdfChangePropagation.ResolvedSource
+import org.openivm.spark.common.StatementSnapshots
 
 import scala.util.control.NonFatal
 
@@ -39,7 +40,7 @@ private[commands] object LockedDeltaScan {
             lock.fold(index.versionToUse.contains(version))(log =>
               (index.deltaLog eq log) && index.versionToUse.isEmpty && !lacksChecksum(log, version)
             )
-          snap = index.getSnapshot
+          snap = lock.fold(index.getSnapshot)(StatementSnapshots.latest)
           if snap.version == version && index.metadata.id == snap.metadata.id
           files <- committedFiles(snap, conf, whole)
         } yield {

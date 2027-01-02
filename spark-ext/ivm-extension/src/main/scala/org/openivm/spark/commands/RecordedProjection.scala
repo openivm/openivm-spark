@@ -25,7 +25,8 @@ import org.openivm.spark.common.{
   RefreshPolicy,
   RefreshTypeCode,
   SparkRefreshRewriter,
-  StatementRelations
+  StatementRelations,
+  StatementSnapshots
 }
 import org.openivm.spark.compiler.SparkExpressionPrepass
 
@@ -207,8 +208,9 @@ private[commands] object RecordedProjection {
     else
       Try {
         val log        = DeltaLog.forTable(spark, new Path(meta.location))
-        val stored     = restoring.fold(log.update())(version => log.getSnapshotAt(version)).metadata.schema
-        val visible    = StatementRelations.table(spark, MvCommandHelper.sqlIdent(name)).schema
+        val stored     = restoring.fold(StatementSnapshots.latest(log))(log.getSnapshotAt(_)).metadata.schema
+        val public     = MvCommandHelper.sqlIdent(name)
+        val visible    = StatementRelations.tables(spark, Seq(public), live = false)(public).schema
         val ranked     = rankedColumns(definition, meta, visible, stored)
         val drifted    = retypedColumns(meta, visible, stored, ranked.keySet)
         val summed     = integralSums(stored)

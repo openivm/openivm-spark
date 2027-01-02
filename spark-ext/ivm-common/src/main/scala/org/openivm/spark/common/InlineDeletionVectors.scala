@@ -171,7 +171,12 @@ object InlineDeletionVectors extends Logging {
     * snapshot `log` last loaded when it holds them all, so checking a range neither lists nor updates the log. A range
     * that snapshot doesn't hold, such as one before its checkpoint, is read from the log.
     */
-  private def commits(log: DeltaLog, startExclusive: Long, endInclusive: Long): Iterator[(Long, Seq[Action])] = {
+  private[spark] def commits(
+      log: DeltaLog,
+      startExclusive: Long,
+      endInclusive: Long,
+      failOnDataLoss: Boolean = false
+  ): Iterator[(Long, Seq[Action])] = {
     val files = log.unsafeVolatileSnapshot.logSegment.deltas
       .map(_.getPath)
       .filter(FileNames.isDeltaFile)
@@ -181,7 +186,7 @@ object InlineDeletionVectors extends Logging {
     if (files.map(_._1) == (startExclusive + 1L to endInclusive)) {
       val conf = log.newDeltaHadoopConf()
       files.iterator.map { case (version, path) => version -> log.store.read(path, conf).map(Action.fromJson) }
-    } else log.getChanges(startExclusive + 1L, failOnDataLoss = false).takeWhile(_._1 <= endInclusive)
+    } else log.getChanges(startExclusive + 1L, failOnDataLoss = failOnDataLoss).takeWhile(_._1 <= endInclusive)
   }
 
   /** `rows`, the replay of `version` of `log`, stamped with the commit timestamp Delta's change-feed reader gives it. */

@@ -335,9 +335,8 @@ object CdfChangeAvailability {
       }
       .map(_.commits)
       .getOrElse {
-        deltaLog
-          .getChanges(first, failOnDataLoss = false)
-          .takeWhile(_._1 <= math.max(snapshot.version, endVersionInclusive))
+        InlineDeletionVectors
+          .commits(deltaLog, startVersionExclusive, math.max(snapshot.version, endVersionInclusive))
           .map { case (version, actions) => version -> actions.toVector }
           .toVector
       }

@@ -412,7 +412,7 @@ private[spark] object CdfCreateSnapshots {
     import org.apache.spark.sql.delta.actions.{Action, CommitInfo, Metadata, Protocol}
     def verify(condition: Boolean, reason: => String): Unit =
       if (!condition) throw new UnverifiedHistory(reason + remedy)
-    def commitRange = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
+    def commitRange = org.openivm.spark.common.InlineDeletionVectors.commits(log, start, end, failOnDataLoss = true)
     val listed      = if (startUnread && end > start) Some(commitRange.toVector) else None
     val baseline = listed.fold(start) { commits =>
       commits
