@@ -140,6 +140,45 @@ class RepairRefusalCdfSpec extends IvmParitySpecBase("repair-refusal") with CdfM
     )
   }
 
+  it("computes a view whose repair refuses although its sums round") {
+    sql("CREATE TABLE rrd_os (machine STRING, started BIGINT, os STRING) USING DELTA")
+    sql("CREATE TABLE rrd_load (machine STRING, used DOUBLE) USING DELTA")
+    sql("INSERT INTO rrd_os VALUES ('m1', 1, 'a'), ('m2', 1, 'b')")
+    def append(rows: String*): Unit =
+      sql(s"SELECT * FROM VALUES ${rows.mkString(", ")} AS t(machine, used)")
+        .coalesce(1)
+        .write
+        .format("delta")
+        .mode("append")
+        .saveAsTable("rrd_load")
+    append("('m1', 0.1D)", "('m1', 0.2D)", "('m1', 0.3D)", "('m2', 1.5D)")
+    val body =
+      """WITH os_current AS (
+        |  SELECT last_known.* FROM (
+        |    SELECT MAX_BY(STRUCT(*), STRUCT(started, *)) FILTER (WHERE started IS NOT NULL) AS last_known
+        |    FROM rrd_os GROUP BY machine
+        |  ) AS latest
+        |)
+        |SELECT o.os, COUNT(*) AS n, SUM(l.used) AS used
+        |FROM os_current o JOIN rrd_load l ON o.machine = l.machine GROUP BY o.os""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW rrd_used REFRESH POLICY INCREMENTAL STRICT AS $body")
+    def used(relation: String): Double = sql(s"SELECT used FROM $relation WHERE os = 'a'").head().getDouble(0)
+    val stored                         = used("rrd_used")
+    // The same rows in the opposite order.
+    sql("DELETE FROM rrd_load WHERE machine = 'm1'")
+    append("('m1', 0.3D)", "('m1', 0.2D)", "('m1', 0.1D)")
+    withClue("the sum must round differently: ")(used(s"($body)") should not be stored)
+    Seq(1, 2).foreach { n =>
+      sql(s"INSERT INTO rrd_os VALUES ('m2', ${10 + n}, 'new$n')")
+      refreshMv("rrd_used")
+      val rounded        = "SELECT os, n, ROUND(used, 6) AS used FROM"
+      val (held, wanted) = (sql(s"$rounded rrd_used"), sql(s"$rounded ($body)"))
+      held.exceptAll(wanted).count() shouldBe 0L
+      wanted.exceptAll(held).count() shouldBe 0L
+      steps("rrd_used").map(_.stepName) should contain("group_repair_refused")
+    }
+  }
+
   it("computes a view that reads the clock where its repair refuses, and the next time without trying it") {
     sql("CREATE TABLE rrc_facts (k STRING, d DATE, id INT) USING DELTA")
     sql(

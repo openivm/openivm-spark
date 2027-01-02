@@ -16040,8 +16040,12 @@ case class RefreshMaterializedViewCommand(
             DeltaTableVersion.deltaLogOption(spark, meta.location).exists(_.update().metadata.partitionColumns.isEmpty)
           )
         else None
-      // Computed once and compared, whichever writer the repair would have used.
-      def computed(costs: => Option[String]): Option[(String, DataFrame, StructType)] =
+      // Computed once and compared, whichever writer the repair would have used. Where the repair refuses, nothing else
+      // writes the view, so sums that only round differently are written as well.
+      def computed(
+          costs: => Option[String],
+          refused: => Boolean
+      ): Option[(String, DataFrame, StructType)] =
         if (
           !((keyRepaired && requireCommittedCut) || compiledProgram) ||
           (meta.usesBackingDataTable && !(partitionedWindow && repairInitialLoad.nonEmpty) &&
@@ -16061,15 +16065,19 @@ case class RefreshMaterializedViewCommand(
           for {
             detail <- costs
             if RepairLimit.determined(meta, signedPlan)
-            if !floatSums ||
-              (!meta.properties.contains(RepairLimit.RoundingProperty) && refreshPinnedIdentities.isEmpty)
+            if !floatSums || (refreshPinnedIdentities.isEmpty &&
+              (refused || !meta.properties.contains(RepairLimit.RoundingProperty)))
             if Try(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery)).isSuccess
             (rows, target) <- recomputeDiffPlan(detail)
           } yield (detail, grid.fold(rows)(_.rows), target)
       def storedBytes: Option[Long] =
         DeltaTableVersion.deltaLogOption(spark, meta.location).map(log => SnapshotFacts.bytes(log.update()))
       // The repair of a grid is as compact as its load. A computation follows only one that took longer.
-      computed(RepairLimit.computeFirst(spark, meta, compiledProgram || grid.isDefined, storedBytes)) match {
+      lazy val repairRefused = new RepairLimit.Costs(spark, meta).refused.nonEmpty
+      computed(
+        RepairLimit.computeFirst(spark, meta, compiledProgram || grid.isDefined, storedBytes),
+        repairRefused
+      ) match {
         case Some((costs, rows, target)) =>
           profile.appendStep(
             s"${WindowPartitionKeys.kind(meta.refreshType)}_repair_limit",
@@ -16081,7 +16089,7 @@ case class RefreshMaterializedViewCommand(
             return applyBoundedCdf(
               cdfChangeBatches,
               WindowPartitionKeys.kind(meta.refreshType) +
-                (if (new RepairLimit.Costs(spark, meta).refused.nonEmpty) "_repair_refused" else "_recompute_diff"),
+                (if (repairRefused) "_repair_refused" else "_recompute_diff"),
               RepairLimit.measured(spark, meta, whole = true, started, profile)
             ) {
               withSessionConf(
@@ -16094,7 +16102,7 @@ case class RefreshMaterializedViewCommand(
                 writeRecomputeDiff(
                   rows,
                   target,
-                  accepts = changed => !floatSums || !RecomputeDiff.mayBeRounding(changed, target)
+                  accepts = changed => !floatSums || repairRefused || !RecomputeDiff.mayBeRounding(changed, target)
                 )
               )
             }
@@ -16117,7 +16125,8 @@ case class RefreshMaterializedViewCommand(
           val costs = new RepairLimit.Costs(spark, meta)
           costs.computable && storedBytes.exists(_ <= RepairLimit.MaxComparedBytes) &&
           DeltaTableVersion.requireLatest(spark, meta.location) == started &&
-          computed(Some(s"repair_refused=$reason")).nonEmpty && Try(RepairLimit.refuse(spark, meta, reason)).isSuccess
+          computed(Some(s"repair_refused=$reason"), refused = true).nonEmpty &&
+          Try(RepairLimit.refuse(spark, meta, reason)).isSuccess
         }
       }
 

@@ -747,7 +747,8 @@ nothing computes the view instead, under the same conditions as above, with the
 reason `window_repair_refused`, `group_repair_refused` or `left_join_repair_refused`.
 The profile's `repair_limit` step names why as `repair_refused`. Later refreshes
 compute the view without trying the repair until its definition, the engine or an
-SQL setting changes. A view larger than 64 GB, one whose rows a tie can decide and
+SQL setting changes. They also write floating-point sums that differ only in their
+rounding, since no repair could leave those rows alone. A view larger than 64 GB, one whose rows a tie can decide and
 one that loads faster than the minimum still refuse the refresh.
 
 A view that was computed without a recorded repair tries the repair in its next
