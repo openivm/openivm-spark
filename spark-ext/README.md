@@ -43,6 +43,14 @@ execution IDs or timing/stage ownership.
 
 ## Materialized view storage
 
+Repeated calendar references with global `MIN`/`MAX` windows can share a
+bounded, fixed-width calendar on both local and cluster masters. Each pinned
+snapshot materializes its own calendar; old and fresh cuts never share rows.
+The existing row and byte budgets include every direct consumer and the null
+bitmap. Unsupported shapes or over-budget calendars retain their original
+plans. This removes repeated window planning, not the cost of the bounded
+materialization job, and does not persist or cache Cartesian outputs.
+
 Put table properties before the partition clause. Partition columns name
 top-level output columns and cannot be combined with `CLUSTER BY`.
 
