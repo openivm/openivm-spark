@@ -6,73 +6,116 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.duration._
 
 class ForecastSpec extends AnyFunSpec with Matchers {
-  private val settings =
-    Settings(minimum = 1, maximum = 199, history = None, arrival = 150.seconds, tasksPerSecond = 2000)
-
-  // Ten minutes of little work, then ten minutes that need 1,000 cores from the step "large" on.
-  private val run = RunRecord(
-    stepMs = 10000L,
-    cores = IndexedSeq.fill(60)(10) ++ IndexedSeq.fill(60)(1000),
-    marks = Map("first" -> 0L, "small" -> 300000L, "large" -> 600000L)
+  private val settings = Settings(
+    minimum = 1,
+    maximum = 199,
+    history = None,
+    arrival = 150.seconds,
+    comeback = 10.minutes,
+    deltaStates = false,
+    tasksPerSecond = 2000
   )
 
-  private def minutes(m: Double): Long = (m * 60000).toLong
+  // Ten minutes that need 10 slots, then ten that need 1,000. A Spark job starts every half minute.
+  private val run = RunRecord(
+    stepMs = 10000L,
+    slots = IndexedSeq.fill(60)(10) ++ IndexedSeq.fill(60)(1000),
+    jobs = IndexedSeq.tabulate(120)(_ / 3 + 1),
+    marks = Map("first" -> Mark(0L, 0), "small" -> Mark(300000L, 10), "large" -> Mark(600000L, 20))
+  )
 
-  it("sees a step coming as long ahead as an executor takes, and not earlier") {
-    val forecast = new Forecast(Seq(run), settings)
-    forecast.started("first", 0L)
-    forecast.started("small", minutes(5))
-    forecast.soon(minutes(7)) shouldBe 10.0
-    forecast.soon(minutes(8)) shouldBe 1000.0
-    forecast.started("large", minutes(10))
-    forecast.soon(minutes(19)) shouldBe 1000.0
-    forecast.soon(minutes(20)) shouldBe 0.0
+  private def ms(minute: Double): Long                  = (minute * 60000).toLong
+  private def soon(f: Forecast, minute: Double): Double = f.needed(ms(minute), settings.ahead, settings.lasting)
+
+  /** A run that starts the step "small" with its eleventh job, as the recorded one did after five minutes. */
+  private def reaching(small: Double, earlier: RunRecord*): Forecast = {
+    val forecast = new Forecast(earlier, settings)
+    forecast.started("first", Mark(0L, 0))
+    forecast.started("small", Mark(ms(small), 10))
+    forecast.observe(ms(small), 11, 10)
+    forecast
+  }
+
+  it("sees a need coming as long ahead as an executor takes, and not earlier") {
+    val forecast = reaching(small = 5, run)
+    forecast.observe(ms(7), 15, 10)
+    soon(forecast, 7) shouldBe 10.0
+    forecast.observe(ms(8), 17, 10)
+    soon(forecast, 8) shouldBe 1000.0
+    forecast.observe(ms(20), 41, 10)
+    soon(forecast, 20) shouldBe 0.0
   }
 
   it("follows a run that is faster or slower than the recorded one") {
-    val faster = new Forecast(Seq(run), settings)
-    faster.started("first", 0L)
-    faster.started("small", minutes(1))
-    faster.soon(minutes(4)) shouldBe 1000.0
+    val faster = reaching(small = 1, run)
+    faster.observe(ms(4), 17, 10)
+    soon(faster, 4) shouldBe 1000.0
 
-    val slower = new Forecast(Seq(run), settings)
-    slower.started("first", 0L)
-    slower.started("small", minutes(15))
-    slower.soon(minutes(16)) shouldBe 10.0
-    slower.soon(minutes(18)) shouldBe 1000.0
+    val slower = reaching(small = 15, run)
+    slower.observe(ms(16), 13, 10)
+    soon(slower, 16) shouldBe 10.0
+    slower.observe(ms(18), 17, 10)
+    soon(slower, 18) shouldBe 1000.0
   }
 
-  it("keeps expecting a late step for a while, then goes on without it") {
-    val late = new Forecast(Seq(run), settings)
-    late.started("small", minutes(5))
-    (10 to 15).foreach(m => late.soon(minutes(m)) shouldBe 1000.0)
-    late.soon(minutes(21)) shouldBe 0.0
+  it("isn't held up where a step takes a few jobs less") {
+    val forecast = reaching(small = 5, run)
+    forecast.observe(ms(8), 14, 10)
+    soon(forecast, 8) shouldBe 1000.0
+  }
+
+  it("keeps expecting what comes after a job that takes longer, then goes on without it") {
+    val forecast = reaching(small = 5, run)
+    (8 * 60 to 13 * 60).foreach { second =>
+      forecast.observe(second * 1000L, 17, 10)
+      soon(forecast, second / 60.0) shouldBe 1000.0
+    }
+    forecast.observe(ms(21), 17, 10)
+    soon(forecast, 21) shouldBe 0.0
   }
 
   it("predicts from the latest run of the same pipeline only") {
-    val other = RunRecord(10000L, IndexedSeq.fill(120)(5000), Map("x" -> 0L, "y" -> 1000L, "z" -> 2000L))
-    val same  = new Forecast(Seq(other, run), settings)
-    same.started("first", 0L)
-    same.started("small", minutes(5))
-    same.soon(minutes(8)) shouldBe 1000.0
+    val other = run.copy(slots = IndexedSeq.fill(120)(5000), marks = Seq("x", "y", "z").map(_ -> Mark(0L, 0)).toMap)
+    val same  = reaching(small = 5, other, run)
+    same.observe(ms(8), 17, 10)
+    soon(same, 8) shouldBe 1000.0
 
     val stranger = new Forecast(Seq(other), settings)
-    Seq("first", "small", "large").foreach(stranger.started(_, 1000L))
+    Seq("first", "small", "large").foreach(stranger.started(_, Mark(1000L, 0)))
     stranger.known shouldBe false
-    stranger.soon(2000L) shouldBe 0.0
+    soon(stranger, 0.1) shouldBe 0.0
   }
 
   it("orders nothing for a session that doesn't run the pipeline") {
-    val busy     = RunRecord(10000L, IndexedSeq.fill(120)(1000), Map("first" -> 30000L))
-    val forecast = new Forecast(Seq(busy), settings)
-    forecast.soon(0L) shouldBe 1000.0
-    forecast.soon(minutes(3.5)) shouldBe 0.0
+    val forecast = new Forecast(Seq(run.copy(slots = IndexedSeq.fill(120)(1000))), settings)
+    soon(forecast, 0) shouldBe 1000.0
+    soon(forecast, 3.5) shouldBe 0.0
+    forecast.started("something else", Mark(ms(4), 9))
+    soon(forecast, 4) shouldBe 0.0
   }
 
-  it("expects less on a day that turns out to need less") {
-    val forecast = new Forecast(Seq(run), settings)
-    forecast.started("large", 0L)
-    (1 to 300).foreach(s => forecast.observe(s * 1000L, 100))
-    forecast.soon(300000L) shouldBe 250.0
+  it("doesn't expect of a refresh what the first load needed") {
+    val load     = run.copy(marks = run.marks.map { case (step, mark) => s"create $step" -> mark })
+    val forecast = new Forecast(Seq(load), settings)
+    forecast.known shouldBe false
+    forecast.started("first", Mark(0L, 0))
+    forecast.known shouldBe false
+    val again = new Forecast(Seq(load), settings)
+    again.started("create first", Mark(0L, 0))
+    again.known shouldBe true
+  }
+
+  it("lets an earlier run that was nothing like this one count for nothing within minutes") {
+    val night = IndexedSeq.fill(2880)(3200)
+    val wrong = RunRecord(10000L, night, night.indices.map(_ + 1), Map("first" -> Mark(0L, 0)))
+    // One job that never ends, and a new job every four minutes.
+    Seq[Int => Int](_ => 1, second => second / 240 + 1).foreach { jobs =>
+      val forecast = new Forecast(Seq(wrong), settings)
+      forecast.started("first", Mark(0L, 0))
+      (1 to 36000).foreach { second =>
+        forecast.observe(second * 1000L, jobs(second), 0)
+        if (second > 600) soon(forecast, second / 60.0) should be < 10.0
+      }
+    }
   }
 }

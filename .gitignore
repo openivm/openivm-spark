@@ -49,3 +49,6 @@ node_modules/
 # Python bytecode.
 __pycache__/
 *.py[cod]
+
+# Executors that the autoscaler tests start
+spark-ext/ivm-autoscaler/work/

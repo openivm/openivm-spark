@@ -4,7 +4,6 @@ import org.apache.spark.{ExecutorAllocationManager, SparkContext}
 import org.apache.spark.resource.ResourceProfile
 import org.apache.spark.scheduler.{SparkListenerInterface, SparkListenerUnpersistRDD}
 
-import scala.util.{Failure, Try}
 import scala.util.control.NonFatal
 
 /** The executor limits of Spark's dynamic allocation, moved while the application runs.
@@ -20,42 +19,43 @@ final class ExecutorLimits private[openivm] (
 ) {
   import ExecutorLimits._
 
-  private var current = configured
+  private var current  = configured
+  private var restored = false
 
   /** Whether the maximum can move. Where that would change the configured value, which other code reads, only the
     * minimum does.
     */
   def maximumMoves: Boolean = setter.maximumMoves
 
-  /** Moves the limits. The maximum never exceeds the configured one; the minimum can go below it. */
-  def set(wanted: Range): Unit = synchronized {
+  /** Moves the limits, until [[restore]]. The maximum never exceeds the configured one; the minimum can go below it. */
+  def set(wanted: Range): Unit = synchronized(if (!restored) {
     val range = wanted
       .copy(maximum = if (maximumMoves) wanted.maximum else configured.maximum)
       .within(Range(0, configured.maximum))
-    if (range != current) {
-      // In this order the minimum never exceeds the maximum in between.
-      if (range.maximum >= current.maximum) {
-        setMaximum(range.maximum)
-        setter.minimum(range.minimum)
-      } else {
-        setter.minimum(range.minimum)
-        setMaximum(range.maximum)
-      }
-      current = range
+    // Spark's next round sees both limits and the target that fits them.
+    manager.synchronized {
+      if (range != current) write(range)
+      align(range)
     }
-    align(range)
-  }
+  })
 
-  /** Puts the configured limits back, whatever state a failed change left. */
+  /** Puts the configured limits back for good. Where that fails it can be called again. */
   def restore(): Unit = synchronized {
-    val failures = Seq(Try(setter.minimum(configured.minimum)), Try(setMaximum(configured.maximum))).collect {
-      case Failure(error) => error
-    }
-    current = configured
-    failures.foreach(throw _)
+    restored = true
+    manager.synchronized(write(configured))
   }
 
-  private def setMaximum(executors: Int): Unit = if (maximumMoves) setter.maximum(executors)
+  private def write(range: Range): Unit = {
+    // In this order the minimum never exceeds the maximum in between. A failed change can have left either of them.
+    if (range.maximum >= current.maximum || restored) {
+      setter.maximum(range.maximum)
+      setter.minimum(range.minimum)
+    } else {
+      setter.minimum(range.minimum)
+      setter.maximum(range.maximum)
+    }
+    current = range
+  }
 
   /** The executors Spark last asked the cluster manager for. */
   def target: Int = manager.synchronized(manager.numExecutorsTargetPerResourceProfileId(Profile))
@@ -123,10 +123,12 @@ object ExecutorLimits {
         override def maximum(executors: Int): Unit = manager.synchronized(high.setInt(manager, executors))
       }
       val probe = if (configured.maximum > configured.minimum.max(1)) configured.maximum - 1 else configured.maximum
-      setter.maximum(probe)
-      Thread.sleep(SettleMs)
-      val lasts = manager.synchronized(high.getInt(manager)) == probe
-      setter.maximum(configured.maximum)
+      val lasts =
+        try {
+          setter.maximum(probe)
+          Thread.sleep(SettleMs)
+          manager.synchronized(high.getInt(manager)) == probe
+        } finally setter.maximum(configured.maximum)
       if (lasts) Some(setter) else None
     } catch { case NonFatal(_) => None }
 
@@ -146,12 +148,14 @@ object ExecutorLimits {
     } catch { case NonFatal(_) => None }
 
   /** A queue of its own: every task is an event, and a slow reader must not hold up the listeners that publish
-    * OpenIVM's state.
+    * OpenIVM's state. It's long, because Spark drops events where a queue is full.
     */
   private val Queue = "openivmAutoscaler"
 
-  def listen(context: SparkContext, listener: SparkListenerInterface): Unit =
+  def listen(context: SparkContext, listener: SparkListenerInterface): Unit = {
+    context.conf.setIfMissing(s"spark.scheduler.listenerbus.eventqueue.$Queue.capacity", "1000000")
     context.listenerBus.addToQueue(listener, Queue)
+  }
 
   /** Events the listener hasn't seen yet, or None once Spark dropped one. */
   def unseenEvents(context: SparkContext): Option[Int] = {
@@ -168,21 +172,24 @@ object ExecutorLimits {
 
   def executors(context: SparkContext): Seq[String] = context.getExecutorIds()
 
-  private val DeltaStates = Seq("Delta Table State", "Delta Source Snapshot")
+  def cachedRdds(context: SparkContext): Map[Int, String] =
+    context.getPersistentRDDs.map { case (id, rdd) => id -> Option(rdd.name).getOrElse(rdd.toString).take(120) }.toMap
 
-  /** Delta's cached states of table versions. Each is small, is spread over most executors and keeps them all from being
-    * retired; the log files it was computed from are still there. Nothing else is listed: OpenIVM's own cached rows can
-    * be expensive, and a local checkpoint can't be computed again.
+  // As Delta names the cached state of a table version.
+  private val DeltaState = """Delta (?:Table State(?: with Stats)?|Source Snapshot) #\d+ - .+""".r
+
+  /** Delta's cached states of table versions. They are small, spread over most executors, and computed from log files
+    * that stay. OpenIVM's own cached rows aren't among them, nor is a local checkpoint, which can't be computed again.
     */
   def deltaStates(context: SparkContext): Seq[Int] =
     context.getPersistentRDDs.collect {
-      case (id, rdd) if rdd.checkpointData.isEmpty && DeltaStates.exists(Option(rdd.name).getOrElse("").startsWith) =>
+      case (id, rdd)
+          if rdd.checkpointData.isEmpty && DeltaState.pattern.matcher(Option(rdd.name).getOrElse("")).matches =>
         id
     }.toSeq
 
-  /** Removes an RDD's blocks from the executors. It stays marked as cached: whoever computes it next caches it again. */
-  def dropBlocks(context: SparkContext, rdd: Int): Unit = {
-    context.env.blockManager.master.removeRdd(rdd, blocking = false)
-    context.listenerBus.post(SparkListenerUnpersistRDD(rdd))
-  }
+  /** Lets Spark retire an executor that holds blocks of this RDD. The blocks stay as long as their executor does, and
+    * what is lost with it is computed again when it's read, as after any lost executor.
+    */
+  def unprotect(context: SparkContext, rdd: Int): Unit = context.listenerBus.post(SparkListenerUnpersistRDD(rdd))
 }

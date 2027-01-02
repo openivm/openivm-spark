@@ -1,5 +1,6 @@
 package org.apache.spark.openivm
 
+import org.apache.spark.{SparkConf, SparkContext}
 import org.apache.spark.openivm.ExecutorLimits.Range
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -33,6 +34,31 @@ class ExecutorLimitsSpec extends AnyFunSpec with Matchers {
   it("offers nothing where neither works") {
     ExecutorLimits.fields(new Object, configured) shouldBe None
     ExecutorLimits.offered(new Object, configured) shouldBe None
+  }
+
+  it("doesn't move the limits any more after they were restored") {
+    val conf = new SparkConf(false)
+      .setMaster("local-cluster[1,1,1024]")
+      .setAppName("limits")
+      .set("spark.dynamicAllocation.enabled", "true")
+      .set("spark.dynamicAllocation.shuffleTracking.enabled", "true")
+      .set("spark.dynamicAllocation.minExecutors", "3")
+      .set("spark.dynamicAllocation.maxExecutors", "9")
+    val context = new SparkContext(conf)
+    try {
+      val limits  = ExecutorLimits.of(context).get
+      val manager = context.executorAllocationManager.get
+      def now = Seq("minNumExecutors", "maxNumExecutors").map { name =>
+        val field = manager.getClass.getDeclaredField(name)
+        field.setAccessible(true)
+        field.getInt(manager)
+      }
+      limits.set(Range(1, 5))
+      now shouldBe Seq(1, 5)
+      limits.restore()
+      limits.set(Range(1, 5))
+      now shouldBe Seq(3, 9)
+    } finally context.stop()
   }
 
   it("keeps every range inside the configured one") {

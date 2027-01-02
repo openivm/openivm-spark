@@ -1,109 +1,151 @@
 package org.openivm.spark.autoscaler
 
 import scala.collection.mutable
+import scala.concurrent.duration.FiniteDuration
 
 /** What one run of a pipeline needed, as the next one is predicted from it.
   *
-  * @param stepMs the time each entry of `cores` covers
-  * @param cores  the mean task slots that were needed in it
-  * @param marks  when each step of the pipeline began, in milliseconds since the run's start
+  * @param stepMs the time each entry of `slots` and `jobs` covers
+  * @param slots  the mean task slots that were needed in it
+  * @param jobs   the Spark jobs that had started by then
+  * @param marks  where the run was when each step of the pipeline began
   */
-private[autoscaler] final case class RunRecord(stepMs: Long, cores: IndexedSeq[Int], marks: Map[String, Long])
+private[autoscaler] final case class RunRecord(
+    stepMs: Long,
+    slots: IndexedSeq[Int],
+    jobs: IndexedSeq[Int],
+    marks: Map[String, Mark]
+) {
 
-/** What the pipeline needs next, from what it needed the last times it got this far.
+  /** Whether it filled its views for the first time. What follows it is a refresh, which needs far less. */
+  val firstLoad: Boolean = marks.keys.count(_.startsWith(DemandListener.FirstLoad)) * 3 > marks.size
+
+  /** When so many jobs had started. The run's end where they never did. */
+  def reachedMs(started: Int): Long = {
+    var low  = 0
+    var high = jobs.size
+    while (low < high) {
+      val middle = (low + high) / 2; if (jobs(middle) < started) low = middle + 1 else high = middle
+    }
+    low * stepMs
+  }
+}
+
+/** How far a run was.
   *
-  * A run is placed in an earlier one by the steps both started. Between two steps it moves on with the clock.
+  * @param atMs milliseconds since its start
+  * @param jobs Spark jobs it had started
+  */
+private[autoscaler] final case class Mark(atMs: Long, jobs: Int)
+
+/** What the pipeline needs next, from what it needed the last time it got this far.
+  *
+  * A run is placed in an earlier one by the steps of the pipeline both started. Between two of them it moves on with the
+  * clock, but not past a job that hasn't started yet: what came after that is still to come.
   *
   * @param earlier the records of earlier runs, the newest first
   */
 private[autoscaler] final class Forecast(earlier: Seq[RunRecord], settings: Settings) {
   import Forecast._
 
-  private var seen     = Vector.empty[(String, Long)]
-  private val started  = mutable.HashSet.empty[String]
-  private var basis    = earlier.headOption
-  private var offsetMs = 0L
-  private var heldMs   = Option.empty[Long] // since when this run waits for the next known step
-  private val accuracy = mutable.Queue.empty[(Long, Double, Double)]
+  private var seen      = Vector.empty[(String, Mark)]
+  private val started   = mutable.HashSet.empty[String]
+  private var basis     = earlier.find(!_.firstLoad)
+  private var clockMs   = 0L // how much later than the earlier run this one is
+  private var extraJobs = 0  // how many more jobs it has started
+  private var jobs      = 0
+  private var heldMs    = Option.empty[Long]
+  private val accuracy  = mutable.Queue.empty[(Long, Double, Double)]
 
   def known: Boolean = synchronized(basis.isDefined)
 
-  /** A step of this run started, `atMs` after the run did. */
-  def started(name: String, atMs: Long): Unit = synchronized {
+  /** A step of this run started. */
+  def started(name: String, now: Mark): Unit = synchronized {
     if (started.add(name)) {
-      seen = (seen :+ ((name, atMs))).takeRight(Recent)
+      seen = (seen :+ (name -> now)).takeRight(Recent)
       basis = earlier.zipWithIndex
         .map { case (run, age) => (seen.count { case (step, _) => run.marks.contains(step) }, -age, run) }
-        .filter { case (shared, _, _) => shared > 0 || seen.size < Strange }
+        .filter { case (shared, _, run) => shared > 0 || (seen.size < Strange && !run.firstLoad) }
         .sortBy { case (shared, newer, _) => (shared, newer) }
         .lastOption
         .map(_._3)
-      heldMs = None
       basis.foreach { run =>
         // Parallel steps don't always start in the same order, so one of them alone can mislead.
-        val offsets = seen.flatMap { case (step, at) => run.marks.get(step).map(at - _) }.takeRight(Offsets)
-        if (offsets.size == Offsets) offsetMs = offsets.sorted.apply(Offsets / 2)
-        else offsets.lastOption.foreach(offsetMs = _)
+        val shared = seen.flatMap { case (step, mark) => run.marks.get(step).map(mark -> _) }.takeRight(Anchors)
+        if (shared.nonEmpty) {
+          clockMs = middle(shared.map { case (mark, before) => mark.atMs - before.atMs })
+          extraJobs = middle(shared.map { case (mark, before) => (mark.jobs - before.jobs).toLong }).toInt
+        }
       }
     }
   }
 
-  /** Task slots needed from `atMs` until an executor ordered then could be there: the level that holds long enough for
-    * it to be worth an order.
+  /** This run has started `count` jobs until now and needs `slots`. A day with few changes needs less than the one it's
+    * predicted from, and a prediction that doesn't come true at all soon counts for nothing.
     */
-  def soon(atMs: Long): Double = synchronized {
-    basis.filterNot(_ => seen.isEmpty && atMs > UnmarkedMs).fold(0.0) { run =>
-      val from   = position(run, atMs)
-      val until  = from + settings.ahead.toMillis
-      val first  = (from / run.stepMs).toInt
-      val levels = run.cores.slice(first, (until / run.stepMs).toInt + 1).sorted(Ordering[Int].reverse)
-      val steps  = (settings.lasting.toMillis / run.stepMs).toInt.max(1)
-      if (levels.size < steps) 0.0 else levels(steps - 1) * trust(atMs)
-    }
-  }
-
-  /** Compares the prediction with what was needed. A day with few changes needs less than the one it's predicted from. */
-  def observe(atMs: Long, cores: Double): Unit = synchronized {
-    if (heldMs.isEmpty && seen.nonEmpty) basis.foreach { run =>
-      accuracy.enqueue((atMs, cores, run.cores.lift((position(run, atMs) / run.stepMs).toInt).getOrElse(0).toDouble))
+  def observe(atMs: Long, count: Int, slots: Double): Unit = synchronized {
+    if (count != jobs) heldMs = None
+    jobs = count
+    basis.filter(_ => seen.nonEmpty).foreach { run =>
+      val at = position(run, atMs)
+      // While a job takes longer than it did, this run still needs what was needed before the next one.
+      val compared = if (waiting(atMs)) at - run.stepMs else at
+      accuracy.enqueue((atMs, slots, run.slots.lift((compared / run.stepMs).toInt).getOrElse(0).toDouble))
     }
     while (accuracy.headOption.exists(_._1 <= atMs - TrustMs)) accuracy.dequeue()
   }
 
-  private def trust(atMs: Long): Double = {
-    val settled = 60.0 * accuracy.size.min(60)
-    val (actual, predicted) = accuracy.foldLeft((settled, settled)) { case ((a, p), (_, cores, foreseen)) =>
-      (a + cores, p + foreseen)
+  /** Task slots needed within `ahead` from `atMs` for at least as long as `lasting`. */
+  def needed(atMs: Long, ahead: FiniteDuration, lasting: FiniteDuration): Double = synchronized {
+    basis.filter(run => atMs <= UnmarkedMs || seen.exists { case (step, _) => run.marks.contains(step) }).fold(0.0) {
+      run =>
+        val from  = position(run, atMs)
+        val first = (from / run.stepMs).toInt
+        val levels =
+          run.slots.slice(first, ((from + ahead.toMillis) / run.stepMs).toInt + 1).sorted(Ordering[Int].reverse)
+        val steps = (lasting.toMillis / run.stepMs).toInt.max(1)
+        if (levels.size < steps) 0.0 else levels(steps - 1) * trust
     }
-    if (predicted <= 0) 1.0 else (actual / predicted).max(0.25).min(1.0)
   }
 
-  /** Where the earlier run was when it had got this far. A slower run waits at the next step it hasn't started: what
-    * comes after it is still to come. Steps that never start don't hold it up for long.
-    */
+  private def trust: Double = {
+    val settled = SettledSlots * accuracy.size.min(60)
+    val (actual, predicted) = accuracy.foldLeft((settled, settled)) { case ((a, p), (_, slots, foreseen)) =>
+      (a + slots, p + foreseen)
+    }
+    if (predicted <= 0) 1.0 else (actual / predicted).min(1.0)
+  }
+
+  /** Where the earlier run was when it had got this far. */
   private def position(run: RunRecord, atMs: Long): Long = {
-    val clock   = (atMs - offsetMs).max(0L)
-    val reached = seen.flatMap { case (step, _) => run.marks.get(step) }
-    val next =
-      if (reached.isEmpty) None
+    val clock = (atMs - clockMs).max(0L)
+    if (run.jobs.isEmpty || seen.isEmpty) clock
+    else {
+      val reached = run.reachedMs(jobs - extraJobs - Slack)
+      val next    = run.reachedMs(jobs - extraJobs + 1 + Slack)
+      if (clock < next) { heldMs = None; clock.max(reached.min(clock + LeadMs)) }
       else {
-        val last = reached.max
-        run.marks.collect { case (step, at) if at > last && !started.contains(step) => at }.reduceOption(_ min _)
-      }
-    next.filter(clock > _) match {
-      case None => clock
-      case Some(at) =>
         val since = heldMs.getOrElse { heldMs = Some(atMs); atMs }
-        if (atMs - since > HoldMs) clock else at
+        // A job that never comes doesn't hold it up for long.
+        if (atMs - since > HoldMs) clock else next
+      }
     }
   }
+
+  private def waiting(atMs: Long): Boolean = heldMs.exists(atMs - _ <= HoldMs)
 }
 
 private[autoscaler] object Forecast {
   private val Recent     = 10
-  private val Offsets    = 3
+  private val Anchors    = 3
   private val Strange    = 3       // steps after which a run that shares none of them isn't the same pipeline
   private val UnmarkedMs = 180000L // a session that runs no known step for this long isn't a run of the pipeline
-  private val HoldMs     = 300000L
-  private val TrustMs    = 600000L
+  private val Slack        = 3 // jobs: Spark plans a query while it runs, so the same one can take a few more or less
+  private val HoldMs       = 300000L
+  private val LeadMs       = 300000L
+  private val TrustMs      = 600000L
+  private val SettledSlots = 60.0
+
+  private def middle(values: Seq[Long]): Long =
+    if (values.size < Anchors) values.last else values.sorted.apply(values.size / 2)
 }

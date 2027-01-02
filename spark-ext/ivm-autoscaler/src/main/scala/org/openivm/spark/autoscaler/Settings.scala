@@ -2,7 +2,9 @@ package org.openivm.spark.autoscaler
 
 import org.apache.spark.SparkConf
 
+import java.net.URI
 import scala.concurrent.duration._
+import scala.util.Try
 
 /** `spark.openivm.autoscaler.*`, read once when the application starts.
   *
@@ -11,6 +13,8 @@ import scala.concurrent.duration._
   * @param maximum   the most executors to hold; the configured `spark.dynamicAllocation.maxExecutors` still applies
   * @param history   the folder of the run records that the next run is predicted from, None to predict nothing
   * @param arrival   how long an executor takes from the order until it runs tasks
+  * @param comeback  how long it takes after the cluster has shrunk, which can be much longer
+  * @param deltaStates whether an executor may be retired that holds cached states of Delta tables and nothing else
   * @param tasksPerSecond tasks the driver starts and finishes in a second. More executors than that keeps busy only wait.
   */
 private[autoscaler] final case class Settings(
@@ -18,6 +22,8 @@ private[autoscaler] final case class Settings(
     maximum: Int,
     history: Option[String],
     arrival: FiniteDuration,
+    comeback: FiniteDuration,
+    deltaStates: Boolean,
     tasksPerSecond: Double,
     failAfter: Option[FiniteDuration] = None
 ) {
@@ -25,8 +31,13 @@ private[autoscaler] final case class Settings(
   /** A need that is over sooner isn't worth an order. */
   val lasting: FiniteDuration = arrival / 5
 
-  /** An executor that is needed again before a new one could come stays. */
+  /** How long before it's needed an executor is ordered. */
   val ahead: FiniteDuration = arrival + lasting * 2 / 3
+
+  /** How long an executor stays after it was last needed. What was needed once is often needed again, in this run more
+    * than in the one it's predicted from.
+    */
+  val after: FiniteDuration = comeback * 2
 
   /** The time one entry of a run record covers. */
   val step: FiniteDuration = lasting / 3
@@ -44,6 +55,8 @@ private[autoscaler] object Settings {
   val MaximumKey: String   = Prefix + "maxExecutors"
   val HistoryKey: String   = Prefix + "historyUri"
   val ArrivalKey: String   = Prefix + "arrivalTime"
+  val ComebackKey: String  = Prefix + "comebackTime"
+  val StatesKey: String    = Prefix + "retireDeltaStates.enabled"
   val TaskRateKey: String  = Prefix + "tasksPerSecond"
   val FailAfterKey: String = Prefix + "test.failAfter"
 
@@ -52,15 +65,22 @@ private[autoscaler] object Settings {
 
   def enabled(conf: SparkConf): Boolean = conf.getBoolean(EnabledKey, defaultValue = false)
 
-  def of(conf: SparkConf): Settings = {
+  /** @param defaultFs the application's default file system */
+  def of(conf: SparkConf, defaultFs: String): Settings = {
     def text(key: String) = conf.getOption(key).map(_.trim).filter(_.nonEmpty)
+    val besideState = text(StateKey).map(_.stripSuffix("/")).collect {
+      case state if state.lastIndexOf('/') > 0 => s"${state.take(state.lastIndexOf('/'))}/$Folder"
+    }
+    // OpenIVM then keeps its state in the lakehouse of the views. On OneLake, a relative path is in the session's own.
+    def inLakehouse =
+      if (Try(new URI(defaultFs).getHost.contains("onelake")).getOrElse(false)) Some(s"Files/$Folder") else None
     Settings(
       minimum = conf.getInt(MinimumKey, 1).max(0),
       maximum = conf.getInt(MaximumKey, Int.MaxValue).max(1),
-      history = text(HistoryKey).orElse(text(StateKey).map(_.stripSuffix("/")).collect {
-        case state if state.lastIndexOf('/') > 0 => s"${state.take(state.lastIndexOf('/'))}/$Folder"
-      }),
+      history = text(HistoryKey).orElse(besideState).orElse(inLakehouse),
       arrival = conf.getTimeAsSeconds(ArrivalKey, "150s").max(1L).seconds,
+      comeback = conf.getTimeAsSeconds(ComebackKey, "10m").max(1L).seconds,
+      deltaStates = conf.getBoolean(StatesKey, defaultValue = false),
       tasksPerSecond = conf.getDouble(TaskRateKey, 2000).max(1),
       failAfter = text(FailAfterKey).map(_ => conf.getTimeAsSeconds(FailAfterKey).seconds)
     )

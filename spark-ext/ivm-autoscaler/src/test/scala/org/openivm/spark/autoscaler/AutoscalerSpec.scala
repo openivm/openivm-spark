@@ -1,5 +1,6 @@
 package org.openivm.spark.autoscaler
 
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.sql.SparkSession
 import org.scalatest.concurrent.Eventually
 import org.scalatest.funspec.AnyFunSpec
@@ -61,16 +62,30 @@ class AutoscalerSpec extends AnyFunSpec with Matchers with Eventually {
     ready
   }
 
-  private def records(folder: Path): Seq[RunRecord] =
-    new RunHistory(folder.toString, new org.apache.hadoop.conf.Configuration()).latest()
+  private def records(folder: Path): Seq[JsonNode] =
+    Option(folder.resolve("runs").toFile.listFiles()).toSeq.flatten
+      .filter(_.getName.endsWith(".json"))
+      .sortBy(_.getName)
+      .map(new ObjectMapper().readTree(_))
 
   it("has the executors ready before a step that needed them in the last run") {
     val folder = Files.createTempDirectory("autoscaler")
     val on = Seq("spark.openivm.autoscaler.enabled" -> "true", "spark.openivm.autoscaler.historyUri" -> folder.toString)
     application(on: _*)(pipeline) shouldBe 1
-    records(folder).map(_.marks.keySet) shouldBe Seq(Set("model.project.quiet", "model.project.large"))
+    val first = records(folder)
+    first should have size 1
+    first.head.path("finished").asBoolean() shouldBe true
+    first.head.path("marks_ms").size() shouldBe 2
+    first.head.path("core_hours").path("tasks_ran").asDouble() should be > 0.0
     application(on: _*)(pipeline) shouldBe 4
     records(folder) should have size 2
+  }
+
+  it("doesn't predict from a run with another setup") {
+    val folder = Files.createTempDirectory("autoscaler")
+    val on = Seq("spark.openivm.autoscaler.enabled" -> "true", "spark.openivm.autoscaler.historyUri" -> folder.toString)
+    application(on: _*)(pipeline) shouldBe 1
+    application(on :+ ("spark.default.parallelism" -> "7"): _*)(pipeline) shouldBe 1
   }
 
   it("hands over to Spark's own allocation when it fails") {
