@@ -4861,13 +4861,20 @@ private[commands] object MvCommandHelper {
       entries.getOrElseUpdate(name, MvCatalog.catalogEntry(spark, name))
     private def leaf(name: String): Option[String] =
       Try(spark.sessionState.sqlParser.parseMultipartIdentifier(name).last).toOption
+    private def sameTable(source: String): Boolean = Try {
+      val Seq(one, other) = Seq(source, target).map { name =>
+        MvCatalog.qualifiedName(spark, spark.sessionState.sqlParser.parseTableIdentifier(name))
+      }
+      MvCatalog.sameTable(spark, one, other)
+    }.getOrElse(false)
 
     /** The table name `target` spells. */
     lazy val table: Option[String] = leaf(target)
 
     override def apply(source: String): Boolean =
       qualifiedSourceKey(spark, source) == key ||
-        (leaf(source).exists(name => table.exists(resolver(_, name))) && entry(target).exists(entry(source).contains))
+        (leaf(source).exists(name => table.exists(resolver(_, name))) &&
+          (sameTable(source) || entry(target).exists(entry(source).contains)))
   }
 
   /** The registered views of the `sources` that [[upstreamMvsByQualifiedSource]] left unbound because their stored
