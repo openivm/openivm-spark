@@ -4,7 +4,7 @@ import java.io.File
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, DomainMetadata, RemoveFile, SetTransaction}
+import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, DomainMetadata, Protocol, RemoveFile, SetTransaction}
 import org.openivm.spark.common.{DeltaCommitClassifier, DeltaSourceChanges, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
@@ -182,6 +182,41 @@ class ClusteringMaintenanceCdfSpec extends IvmParitySpecBase("clustering-mainten
         DeltaSourceChanges.preservesSnapshot(before.metadata, actions) shouldBe true
         Seq(before.metadata, before.protocol, DomainMetadata("unrecognized.test.domain", "{}", removed = false))
           .foreach(extra => DeltaSourceChanges.preservesSnapshot(before.metadata, actions :+ extra) shouldBe false)
+      }
+    }
+  }
+
+  it("refreshes skip-listed and path inputs after enabling source clustering for the first time") {
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")) {
+      val src = "cluster_first_enable_src"
+      spark.sql(
+        s"CREATE TABLE $src (k INT, v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"
+      ).collect()
+      sql(s"INSERT INTO $src VALUES (1,10),(1,10),(2,30)")
+      val location = sql(s"DESCRIBE DETAIL $src").head().getAs[String]("location")
+      val inputs = Seq(
+        "cluster_first_enable_skip"  -> s"$src WITH ('changeFeedMode'='log','skipChangeCommits'='true')",
+        "cluster_first_enable_path"  -> s"delta.`$location`"
+      )
+      val hash = "0123456789abcdef0123456789abcdef"
+      inputs.foreach { case (view, input) =>
+        sql(
+          s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+            s"REFRESH POLICY INCREMENTAL STRICT AS SELECT k,v FROM $input"
+        )
+      }
+      val log = DeltaLog.forTable(spark, location)
+      val before = log.update()
+      spark.sql(s"ALTER TABLE $src CLUSTER BY (k)").collect()
+      val (version, actions) = log.getChanges(before.version + 1L, failOnDataLoss = true).next()
+      version shouldBe before.version + 1L
+      actions.exists(_.isInstanceOf[Protocol]) shouldBe true
+      DeltaSourceChanges.clusteringOnly(actions) shouldBe false
+      sql(s"INSERT INTO $src VALUES (3,40)")
+      inputs.foreach { case (view, _) =>
+        val outcome = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+        outcome.getAs[String]("outcome") shouldBe "incremental_executed"
+        assertMvCorrect(view, s"SELECT k,v FROM $src")
       }
     }
   }

@@ -934,6 +934,7 @@ object DeltaSourceChanges {
   private val WriteOnlyFeatures = Set("allowColumnDefaults", "checkConstraints")
   private val ReadNeutralFeatures = Set(
     "columnMapping",
+    "clustering",
     "deletionVectors",
     "v2Checkpoint",
     "rowTracking",
@@ -1233,13 +1234,14 @@ object DeltaSourceChanges {
   }
 
   private val RowTrackingDomain = RowId.RowTrackingMetadataDomain(0L).toDomainMetadata.domain
+  private val ClusteringDomain  = "delta.clustering"
 
   private[spark] def clusteringOnly(actions: Seq[Action]): Boolean =
     actions.size == 2 && actions.exists {
       case info: CommitInfo => info.operation == "CLUSTER BY"
       case _                => false
     } && actions.exists {
-      case d: DomainMetadata => d.domain == "delta.clustering" && !d.removed
+      case d: DomainMetadata => d.domain == ClusteringDomain && !d.removed
       case _                 => false
     }
 
@@ -1353,10 +1355,7 @@ object DeltaSourceChanges {
       require(preservesSnapshot(previous, actions), s"Unverified Delta OPTIMIZE at $version")
       return
     }
-    if (actions.exists { case i: CommitInfo => i.operation == "CLUSTER BY"; case _ => false }) {
-      require(clusteringOnly(actions), s"Unverified Delta CLUSTER BY at $version")
-      return
-    }
+    if (clusteringOnly(actions)) return
     if (replacement) requireFits(log, previous, version, actions, readColumns)
     else {
       val changes = contractChangesFor(log, cdf, protocol, previous, actions, readColumns, version)
@@ -1366,6 +1365,10 @@ object DeltaSourceChanges {
       case _: Metadata | _: Protocol | _: AddFile | _: RemoveFile | _: AddCDCFile | _: SetTransaction | _: CommitInfo =>
         ()
       case domain: DomainMetadata if domain.domain == RowTrackingDomain =>
+        ()
+      case domain: DomainMetadata
+          if domain.domain == ClusteringDomain && !domain.removed &&
+            actions.exists { case info: CommitInfo => info.operation == "CLUSTER BY"; case _ => false } =>
         ()
       case _ => throw new IllegalStateException(s"Unsupported Delta log action at $version")
     }
