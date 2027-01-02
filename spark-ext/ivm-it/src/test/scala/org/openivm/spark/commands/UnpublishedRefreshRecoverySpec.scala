@@ -124,7 +124,7 @@ private[commands] object UnpublishedRefreshDriver {
       .config(FeatureGate.StateSyncWriterLeaseEnabledKey, (phase == "crash" || c.lease).toString)
       .config(RefreshCommitEvidence.SealOnlyKey, c.seal.toString)
       .config(FeatureGate.ProfileRefreshKey, c.limited.nonEmpty.toString)
-      .config(FeatureGate.RepairLimitMinMsKey, if (c.limited.nonEmpty) "0" else "10000")
+      .config(FeatureGate.RepairLimitMinMsKey, if (c.limited.nonEmpty) "0" else Long.MaxValue.toString)
       // A window stopped between two writes needs the native delete and insert, which change feed mode otherwise
       // replaces with one overwrite.
       .config(FeatureGate.WindowSinglePassReplaceEnabledKey, (!(c.window && c.cut == "k0")).toString)

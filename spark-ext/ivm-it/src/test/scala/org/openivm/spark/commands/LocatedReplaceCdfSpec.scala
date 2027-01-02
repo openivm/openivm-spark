@@ -50,6 +50,13 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
     b.exceptAll(a).count() shouldBe 0L
   }
 
+  /** The suites disable the limit, whose decisions depend on how long a load took. */
+  private def withRepairLimit(minMs: String)(body: => Unit): Unit = {
+    spark.conf.set(FeatureGate.RepairLimitMinMsKey, minMs)
+    try body
+    finally spark.conf.unset(FeatureGate.RepairLimitMinMsKey)
+  }
+
   private def log(view: String) = DeltaLog.forTable(spark, mvDataLocation(view))
 
   /** Refreshes `view`, and checks its rows against a recompute and its feed against its rows before and after. */
@@ -313,8 +320,7 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
     }
     val before = Seq("insert", "update_postimage")
     val after  = Seq("delete", "update_preimage")
-    spark.conf.set(FeatureGate.RepairLimitMinMsKey, "0")
-    try
+    withRepairLimit("0") {
       Seq(
         // A duplicated row, an owner without a path, one that loses its match and one that arrives.
         Seq(
@@ -353,134 +359,139 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
           }
         }
       }
-    finally spark.conf.unset(FeatureGate.RepairLimitMinMsKey)
+    }
   }
 
   it("computes a small view first and writes only the rows that differ, whichever writer a repair would use") {
-    sql("CREATE TABLE lrf_offers (sku STRING, zone STRING, region STRING, seen INT, cores INT) USING DELTA")
-    sql("CREATE TABLE lrf_regions (region STRING, label STRING) USING DELTA")
-    // 4,000 rows name 70 zones, one of them NULL, and every row occurs twice.
-    sql(
-      "INSERT INTO lrf_offers SELECT concat('s', id % 50), IF(id % 70 = 9, NULL, concat('z', id % 70)), " +
-        "concat('r', id % 7), CAST(id % 10000 AS INT), CAST(id % 8 AS INT) FROM range(4000)"
-    )
-    sql("INSERT INTO lrf_offers SELECT * FROM lrf_offers WHERE seen < 100")
-    sql("INSERT INTO lrf_regions SELECT concat('r', id), concat('R', id) FROM range(6)")
-    val ranked = "SELECT zone, region, seen, cores, ROW_NUMBER() OVER (PARTITION BY zone ORDER BY seen DESC, region, " +
-      "cores, sku) AS rn FROM lrf_offers"
-    val shapes = Seq(
-      "lrf_zones" -> s"SELECT zone, region, seen, cores FROM ($ranked) WHERE rn = 1",
-      "lrf_labels" -> (s"SELECT r.zone, r.region, r.cores, l.label FROM ($ranked) r LEFT JOIN lrf_regions l " +
-        "ON r.region = l.region WHERE r.rn = 1"),
-      "lrf_kinds" -> (s"SELECT region, label, cores FROM (SELECT o.region, l.label, o.cores, ROW_NUMBER() OVER (" +
-        "PARTITION BY o.region ORDER BY o.seen DESC, o.zone, o.cores, o.sku, l.label) AS rn FROM lrf_offers o " +
-        "LEFT JOIN lrf_regions l ON o.region = l.region) WHERE rn = 1")
-    )
-    shapes.foreach { case (view, body) =>
-      Seq(view -> "20000", s"${view}_free" -> "3600000").foreach { case (name, load) =>
-        sql(s"CREATE MATERIALIZED VIEW $name $strict AS $body")
-        val meta = MvCatalog.lookup(spark, TableIdentifier(name)).get
-        MvCatalog.upsert(spark, meta.copy(properties = meta.properties + (RecomputeDiff.LoadMsProperty -> load)))
-      }
-    }
-    Seq(
-      Seq(
-        "INSERT INTO lrf_offers VALUES ('s1', 'z1', 'r6', 20000, 4), ('s1', 'z1', 'r6', 20000, 4), ('s2', NULL, 'r2', 1, 1)",
-        "DELETE FROM lrf_offers WHERE zone = 'z3'",
-        "INSERT INTO lrf_regions VALUES ('r6', 'R6')"
-      ),
-      Seq("UPDATE lrf_offers SET cores = 9 WHERE zone IS NULL", "DELETE FROM lrf_regions WHERE region = 'r1'")
-    ).zipWithIndex.foreach { case (changes, batch) =>
-      changes.foreach(sql(_))
+    withRepairLimit("10000") {
+      sql("CREATE TABLE lrf_offers (sku STRING, zone STRING, region STRING, seen INT, cores INT) USING DELTA")
+      sql("CREATE TABLE lrf_regions (region STRING, label STRING) USING DELTA")
+      // 4,000 rows name 70 zones, one of them NULL, and every row occurs twice.
+      sql(
+        "INSERT INTO lrf_offers SELECT concat('s', id % 50), IF(id % 70 = 9, NULL, concat('z', id % 70)), " +
+          "concat('r', id % 7), CAST(id % 10000 AS INT), CAST(id % 8 AS INT) FROM range(4000)"
+      )
+      sql("INSERT INTO lrf_offers SELECT * FROM lrf_offers WHERE seen < 100")
+      sql("INSERT INTO lrf_regions SELECT concat('r', id), concat('R', id) FROM range(6)")
+      val ranked =
+        "SELECT zone, region, seen, cores, ROW_NUMBER() OVER (PARTITION BY zone ORDER BY seen DESC, region, " +
+          "cores, sku) AS rn FROM lrf_offers"
+      val shapes = Seq(
+        "lrf_zones" -> s"SELECT zone, region, seen, cores FROM ($ranked) WHERE rn = 1",
+        "lrf_labels" -> (s"SELECT r.zone, r.region, r.cores, l.label FROM ($ranked) r LEFT JOIN lrf_regions l " +
+          "ON r.region = l.region WHERE r.rn = 1"),
+        "lrf_kinds" -> (s"SELECT region, label, cores FROM (SELECT o.region, l.label, o.cores, ROW_NUMBER() OVER (" +
+          "PARTITION BY o.region ORDER BY o.seen DESC, o.zone, o.cores, o.sku, l.label) AS rn FROM lrf_offers o " +
+          "LEFT JOIN lrf_regions l ON o.region = l.region) WHERE rn = 1")
+      )
       shapes.foreach { case (view, body) =>
-        withClue(s"$view, batch $batch: ") {
-          val first = refresh(view, body)
-          val free  = refresh(s"${view}_free", body)
-          if (first.ran("_repair_limit"))
-            first.step("window_repair_limit") shouldBe "decision=compute_first;load_ms=20000"
-          free.ran("recompute_diff") shouldBe false
-          if (batch == 0) first.ran("recompute_diff") shouldBe true
-          if (first.after > first.before)
-            spark.read
-              .format("delta")
-              .option("readChangeFeed", "true")
-              .option("startingVersion", first.after)
-              .load(mvDataLocation(view))
-              .count() should be < spark.table(view).count()
+        Seq(view -> "20000", s"${view}_free" -> "3600000").foreach { case (name, load) =>
+          sql(s"CREATE MATERIALIZED VIEW $name $strict AS $body")
+          val meta = MvCatalog.lookup(spark, TableIdentifier(name)).get
+          MvCatalog.upsert(spark, meta.copy(properties = meta.properties + (RecomputeDiff.LoadMsProperty -> load)))
+        }
+      }
+      Seq(
+        Seq(
+          "INSERT INTO lrf_offers VALUES ('s1', 'z1', 'r6', 20000, 4), ('s1', 'z1', 'r6', 20000, 4), ('s2', NULL, 'r2', 1, 1)",
+          "DELETE FROM lrf_offers WHERE zone = 'z3'",
+          "INSERT INTO lrf_regions VALUES ('r6', 'R6')"
+        ),
+        Seq("UPDATE lrf_offers SET cores = 9 WHERE zone IS NULL", "DELETE FROM lrf_regions WHERE region = 'r1'")
+      ).zipWithIndex.foreach { case (changes, batch) =>
+        changes.foreach(sql(_))
+        shapes.foreach { case (view, body) =>
+          withClue(s"$view, batch $batch: ") {
+            val first = refresh(view, body)
+            val free  = refresh(s"${view}_free", body)
+            if (first.ran("_repair_limit"))
+              first.step("window_repair_limit") shouldBe "decision=compute_first;load_ms=20000"
+            free.ran("recompute_diff") shouldBe false
+            if (batch == 0) first.ran("recompute_diff") shouldBe true
+            if (first.after > first.before)
+              spark.read
+                .format("delta")
+                .option("readChangeFeed", "true")
+                .option("startingVersion", first.after)
+                .load(mvDataLocation(view))
+                .count() should be < spark.table(view).count()
+          }
         }
       }
     }
   }
 
   it("computes a calendar view first where its stored rows would need a proof, with the changes of a repair") {
-    sql("CREATE TABLE lrd_offers (area STRING, day DATE, sku STRING, cores INT, seen DATE) USING DELTA")
-    sql("CREATE TABLE lrd_areas (area STRING, label STRING) USING DELTA")
-    sql(
-      "INSERT INTO lrd_offers SELECT IF(id % 9 = 4, NULL, concat('a', id % 9)), DATE'2026-02-01' + CAST(id % 5 AS INT), " +
-        "concat('s', id % 20), CAST(id % 8 AS INT), IF(id % 11 = 3, NULL, DATE'2026-02-01' + CAST(id % 5 AS INT)) " +
-        "FROM range(900)"
-    )
-    sql("INSERT INTO lrd_areas SELECT concat('a', id), concat('A', id) FROM range(8)")
-    val body =
-      """WITH grouped AS (
+    withRepairLimit("10000") {
+      sql("CREATE TABLE lrd_offers (area STRING, day DATE, sku STRING, cores INT, seen DATE) USING DELTA")
+      sql("CREATE TABLE lrd_areas (area STRING, label STRING) USING DELTA")
+      sql(
+        "INSERT INTO lrd_offers SELECT IF(id % 9 = 4, NULL, concat('a', id % 9)), DATE'2026-02-01' + CAST(id % 5 AS INT), " +
+          "concat('s', id % 20), CAST(id % 8 AS INT), IF(id % 11 = 3, NULL, DATE'2026-02-01' + CAST(id % 5 AS INT)) " +
+          "FROM range(900)"
+      )
+      sql("INSERT INTO lrd_areas SELECT concat('a', id), concat('A', id) FROM range(8)")
+      val body =
+        """WITH grouped AS (
         |SELECT o.area, o.day, o.sku, MAX(o.cores) AS cores, MAX(o.seen) AS seen,
         |CONCAT_WS(',', SORT_ARRAY(COLLECT_SET(r.label))) AS labels
         |FROM lrd_offers o LEFT JOIN lrd_areas r ON o.area = r.area GROUP BY o.area, o.day, o.sku
         |), flagged AS (SELECT *, COALESCE(DATEDIFF(CURRENT_DATE(), seen) > 2, TRUE) AS stale FROM grouped)
         |SELECT *, ROW_NUMBER() OVER (PARTITION BY area, day ORDER BY stale, cores DESC, sku) AS pos
         |FROM flagged""".stripMargin
-    def at(day: Int) = java.time.Instant.parse(s"2026-02-0${day}T12:00:00Z")
-    Seq("lrd_first" -> "20000", "lrd_repair" -> "0").foreach { case (name, load) =>
-      EvaluationClock.withFixedClock(at(5))(sql(s"CREATE MATERIALIZED VIEW $name $strict AS $body"))
-      val meta = MvCatalog.lookup(spark, TableIdentifier(name)).get
-      MvCatalog.upsert(
-        spark,
-        meta.copy(properties =
-          meta.properties - ExactTextCdf.ClockedGroupRowsProperty + (RecomputeDiff.LoadMsProperty -> load)
+      def at(day: Int) = java.time.Instant.parse(s"2026-02-0${day}T12:00:00Z")
+      Seq("lrd_first" -> "20000", "lrd_repair" -> "0").foreach { case (name, load) =>
+        EvaluationClock.withFixedClock(at(5))(sql(s"CREATE MATERIALIZED VIEW $name $strict AS $body"))
+        val meta = MvCatalog.lookup(spark, TableIdentifier(name)).get
+        MvCatalog.upsert(
+          spark,
+          meta.copy(properties =
+            meta.properties - ExactTextCdf.ClockedGroupRowsProperty + (RecomputeDiff.LoadMsProperty -> load)
+          )
         )
-      )
-    }
-    // As after a change of the engine, no proof of the stored rows is left.
-    ExactTextCdf.forgetProofsForTesting()
-    Seq(
-      // Late rows, a new group, a NULL key and a removed group on the same day, then a clock that moves by two days
-      // together with a lookup change, and by one day alone.
-      5 -> Seq(
-        "INSERT INTO lrd_offers VALUES ('a1', DATE'2026-02-01', 's1', 50, NULL), (NULL, DATE'2026-02-05', 'new', 9, " +
-          "DATE'2026-02-05')",
-        "DELETE FROM lrd_offers WHERE area = 'a2' AND sku = 's2'"
-      ),
-      7 -> Seq("UPDATE lrd_areas SET label = 'renamed' WHERE area = 'a3'"),
-      8 -> Nil
-    ).foreach { case (day, changes) =>
-      withClue(s"day $day: ") {
-        changes.foreach(sql(_))
-        val today = body.replace("CURRENT_DATE()", s"DATE'2026-02-0$day'")
-        val Seq((first, a), (repair, b)) = Seq("lrd_first", "lrd_repair").map { view =>
-          val done = EvaluationClock.withFixedClock(at(day))(refresh(view, today))
-          done -> spark.read
-            .format("delta")
-            .option("readChangeFeed", "true")
-            .option("startingVersion", done.after)
-            .load(mvDataLocation(view))
-            .selectExpr(
-              "area",
-              "day",
-              "sku",
-              "cores",
-              "seen",
-              "labels",
-              "stale",
-              "pos",
-              "left(_change_type, 6) AS kind"
-            )
+      }
+      // As after a change of the engine, no proof of the stored rows is left.
+      ExactTextCdf.forgetProofsForTesting()
+      Seq(
+        // Late rows, a new group, a NULL key and a removed group on the same day, then a clock that moves by two days
+        // together with a lookup change, and by one day alone.
+        5 -> Seq(
+          "INSERT INTO lrd_offers VALUES ('a1', DATE'2026-02-01', 's1', 50, NULL), (NULL, DATE'2026-02-05', 'new', 9, " +
+            "DATE'2026-02-05')",
+          "DELETE FROM lrd_offers WHERE area = 'a2' AND sku = 's2'"
+        ),
+        7 -> Seq("UPDATE lrd_areas SET label = 'renamed' WHERE area = 'a3'"),
+        8 -> Nil
+      ).foreach { case (day, changes) =>
+        withClue(s"day $day: ") {
+          changes.foreach(sql(_))
+          val today = body.replace("CURRENT_DATE()", s"DATE'2026-02-0$day'")
+          val Seq((first, a), (repair, b)) = Seq("lrd_first", "lrd_repair").map { view =>
+            val done = EvaluationClock.withFixedClock(at(day))(refresh(view, today))
+            done -> spark.read
+              .format("delta")
+              .option("readChangeFeed", "true")
+              .option("startingVersion", done.after)
+              .load(mvDataLocation(view))
+              .selectExpr(
+                "area",
+                "day",
+                "sku",
+                "cores",
+                "seen",
+                "labels",
+                "stale",
+                "pos",
+                "left(_change_type, 6) AS kind"
+              )
+          }
+          first.step("window_repair_limit") shouldBe "decision=compute_first;load_ms=20000;proof=replaced"
+          first.ran("stored_rows_proof") shouldBe false
+          repair.ran("calendar_flag_repair") shouldBe true
+          first.after shouldBe first.before + 1
+          same(a, b)
+          a.count() should (be > 0L and be < 2 * spark.table("lrd_first").count())
         }
-        first.step("window_repair_limit") shouldBe "decision=compute_first;load_ms=20000;proof=replaced"
-        first.ran("stored_rows_proof") shouldBe false
-        repair.ran("calendar_flag_repair") shouldBe true
-        first.after shouldBe first.before + 1
-        same(a, b)
-        a.count() should (be > 0L and be < 2 * spark.table("lrd_first").count())
       }
     }
   }
