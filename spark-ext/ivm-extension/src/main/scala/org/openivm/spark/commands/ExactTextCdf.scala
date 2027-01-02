@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, DateFormatClass, Expression, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Cast, DateFormatClass, Expression, Literal}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
@@ -27,6 +27,7 @@ import org.apache.spark.sql.types.{
   DataType,
   DateType,
   DecimalType,
+  DoubleType,
   IntegerType,
   LongType,
   MapType,
@@ -274,10 +275,10 @@ private[commands] object ExactTextCdf {
     def rebases(key: String) =
       spark.conf.getOption(s"spark.sql.parquet.${key}RebaseModeInWrite").exists(_.equalsIgnoreCase("LEGACY"))
     val encoding = spark.sessionState.conf.parquetOutputTimestampType.toString
-    def field(f: StructField): Boolean =
+    def field(f: StructField, integralDouble: Boolean = false): Boolean =
       CharVarcharUtils.getRawType(f.metadata).isEmpty &&
         !f.metadata.contains("delta.generationExpression") && !f.metadata.contains("delta.identity.start") &&
-        lossless(f.dataType)
+        (integralDouble || lossless(f.dataType))
     def lossless(dataType: DataType): Boolean = dataType match {
       case DateType | TimestampNTZType => !rebases("datetime")
       case TimestampType =>
@@ -288,7 +289,7 @@ private[commands] object ExactTextCdf {
         }
       case ArrayType(element, _) if nested  => lossless(element)
       case MapType(key, value, _) if nested => lossless(key) && lossless(value)
-      case s: StructType if nested          => s.fields.forall(field)
+      case s: StructType if nested          => s.fields.forall(field(_))
       case other                            => CdfNetChangeGrouping.lossless(other)
     }
     val stored    = target.metadata.schema
@@ -297,8 +298,18 @@ private[commands] object ExactTextCdf {
     !RepairLimit.addsFloatingValues(plan) && stored.size == plan.output.size && stored.fields.forall { output =>
       byName.get(output.name).exists {
         case Seq(input) =>
+          val exactDouble = input.dataType == DoubleType && CdfNetChangeGrouping.valueDetermined(plan) && (root match {
+            case Project(columns, _) =>
+              columns.exists {
+                case a @ Alias(c: Cast, _) if a.exprId == input.exprId && c.deterministic =>
+                  Seq[DataType](ByteType, ShortType, IntegerType, LongType).contains(c.child.dataType)
+                case _ => false
+              }
+            case _ => false
+          })
           DataType.equalsIgnoreNullability(input.dataType, output.dataType) &&
-          field(StructField(input.name, input.dataType, input.nullable, input.metadata)) && field(output)
+          field(StructField(input.name, input.dataType, input.nullable, input.metadata), exactDouble) &&
+          field(output, exactDouble)
         case _ => false
       }
     } && target.metadata.partitionSchema.fields.forall { partition =>

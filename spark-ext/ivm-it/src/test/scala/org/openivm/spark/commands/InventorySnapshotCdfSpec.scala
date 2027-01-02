@@ -175,6 +175,7 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     ("partition", "STRING", "''", "PARTITIONED BY (tag)"),
     ("padded", "CHAR(5)", "'a'", ""),
     ("signed_zero", "DOUBLE", "-0.0D", ""),
+    ("integral_double", "BIGINT", "9007199254740993L", ""),
     ("millis", "TIMESTAMP", "TIMESTAMP '2024-02-01 00:00:00.123456'", ""),
     ("nested", "ARRAY<DOUBLE>", "array(-0.0D)", "")
   ).foreach { case (kind, dataType, value, layout) =>
@@ -182,7 +183,10 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
       val prefix = s"inv_${kind}_"
       val mv     = prefix + "days"
       val start  = Instant.parse("2024-02-05T12:00:00Z")
-      val body   = query.replace("inventory_", prefix)
+      val tag =
+        if (kind == "integral_double") "CAST(CASE WHEN x.n > 0 THEN COALESCE(o.tag, 0L) END AS DOUBLE) AS tag"
+        else "o.tag"
+      val body = query.replace("o.tag", tag).replace("inventory_", prefix)
       sql(s"CREATE TABLE ${prefix}events(id STRING,n INT,occurred TIMESTAMP,deleted BOOLEAN,owner STRING) USING DELTA")
       sql(s"CREATE TABLE ${prefix}owners(id STRING,tag $dataType) USING DELTA")
       sql(s"INSERT INTO ${prefix}events VALUES ('a',1,TIMESTAMP '2024-02-01',false,'one')")
@@ -196,16 +200,18 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
         }
         val meta          = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
         val preciseWriter = kind == "millis"
-        if (preciseWriter) {
+        val createProof   = preciseWriter || kind == "integral_double"
+        if (preciseWriter)
           sql(s"SELECT unix_micros(tag) % 1000000L FROM $mv LIMIT 1").head().getLong(0) shouldBe 123456L
+        if (createProof)
           meta.properties(ExactTextCdf.ClockedGroupRowsProperty) should startWith("create:")
-        } else meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe false
+        else meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe false
         ExactTextCdf.forgetProofsForTesting()
         val at      = start.plusSeconds(3600)
         val refresh = scala.util.Try(EvaluationClock.withFixedClock(at) { refreshMv(mv) })
         val steps   = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(mv)).map(_.stepName)
-        steps.count(_ == "stored_rows_proof") shouldBe (if (preciseWriter) 0 else 1)
-        if (preciseWriter) {
+        steps.count(_ == "stored_rows_proof") shouldBe (if (createProof) 0 else 1)
+        if (createProof) {
           refresh.get
           steps.count(_ == "stored_rows_create_proof") shouldBe 1
           assertMvCorrect(mv, body.replace("current_timestamp()", s"timestamp_seconds(${at.getEpochSecond})"))
