@@ -153,9 +153,9 @@ private[commands] object PublishedChanges {
       if (explicitCdf) body else RefreshProfile.timeObservedActiveStep(step)(body)
     def write(data: DataFrame): Seq[Action] =
       if (explicitCdf) txn.writeFiles(data) else PublishedTable.write(txn, data)
-    val budget = math.max(0L, spark.sessionState.conf.autoBroadcastJoinThreshold)
+    val budget       = math.max(0L, spark.sessionState.conf.autoBroadcastJoinThreshold)
     var readComplete = false
-    try WindowRankOne.withStagedChanges(NetProjection.consolidated(signed), budget) { net =>
+    def staged: Seq[Action] = WindowRankOne.withStagedChanges(NetProjection.consolidated(signed), budget) { net =>
       val stats = observed("publish_read") {
         val sign = col(SignColumn)
         net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
@@ -259,7 +259,9 @@ private[commands] object PublishedChanges {
           }
         }
       }
-    } catch {
+    }
+    try staged
+    catch {
       case NonFatal(error) if !readComplete && retry.nonEmpty && CdfChangeAvailability.isChangeDataUnavailable(error) =>
         retry.get()
     }
