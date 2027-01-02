@@ -46,7 +46,7 @@ private[commands] final case class AnyRowsLimit(frozen: LogicalPlan, unlimited: 
     lazy val feed = input.read(input.batches.head)
     def image(first: String, second: String): DataFrame = {
       val raw = feed.where(col("_change_type").isin(first, second)).drop("_change_type")
-      input.pinned.withInput(source, () => raw).initialRows(spark, unlimited)
+      input.asStored(input.pinned.withInput(source, () => raw).initialRows(spark, unlimited))
     }
     Some(
       ClockedCdf.Update(
@@ -74,7 +74,7 @@ private[commands] final case class AnyRowsLimit(frozen: LogicalPlan, unlimited: 
               AnyRowsSample.transition(limit, old, input.insertOnly, measuredRefillReads = () => refill.read)(
                 image("delete", "update_preimage"),
                 image("insert", "update_postimage"),
-                refill.rows
+                input.asStored(refill.rows)
               )(stage)
             AnyRowsLimit.report(input.profile, limit, sample.heldRows, sample.preRefillDeficit, sample.refillRowsRead)
             if (limit != 0 && !(sample.candidate eq old)) {
