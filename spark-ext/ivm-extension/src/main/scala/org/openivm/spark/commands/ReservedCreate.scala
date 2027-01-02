@@ -50,7 +50,7 @@ private[commands] object ReservedCreate {
     val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
     // A completed file inventory may have reached commit. Do not treat missing history as a precommit stop.
     fs.exists(marker) && !fs.listStatus(marker.getParent).exists(_.getPath.getName.endsWith(".files")) &&
-    firstCommitTemps(spark, new Path(path), allowManagedConversion = false, allowStagedData = true).contains(0)
+    emptyTarget(spark, new Path(path))
   }
 
   private def seal(
@@ -181,9 +181,10 @@ private[commands] object ReservedCreate {
       binding: String,
       witnessBinding: String,
       proof: Option[CreateRecoveryProof],
+      staged: Option[Path],
       allowRetry: Boolean
   ): DataFrame = {
-    val log  = DeltaLog.forTable(spark, new Path(path))
+    val log  = DeltaLog.forTable(spark, staged.getOrElse(new Path(path)))
     val base = log.update()
     require(base.version == -1L, "Reserved CREATE target already has committed Delta history")
     requireInitialTarget(spark, path, binding, allowRetry)

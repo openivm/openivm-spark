@@ -2774,9 +2774,19 @@ If a recorded CREATE attempt has lost its Delta history, its surviving files are
 kept and the retry refuses rather than treating them as an uncommitted load.
 For a skipped-input CREATE outside a managed Tables root, a reservation written
 before any data identifies the exact `CREATE IF NOT EXISTS` that may retry
-before the first Delta commit. The retry writes a fresh load without using or
-deleting any abandoned Parquet. Unmarked data, unexpected files, or evidence
-that the prior attempt reached commit preparation still cause refusal.
+before the first Delta commit. On supported same-filesystem destinations a
+fresh load into an absent path writes its Parquet privately, then atomically
+renames the verified Delta generation without overwriting a destination.
+An interrupted private part is neither reused nor deleted by a retry.
+
+A legacy attempt or a destination without private staging can leave uncommitted
+parts at the public path. A reservation and Spark-looking filenames do not
+prove who owns them. Stop all writers; only after independently confirming
+that no relation claims the location and no committed history was lost,
+move the **entire** uncommitted directory aside intact and retry the original
+CREATE. If either fact is uncertain, leave the files and reservation untouched
+and use a fresh view name and location. Evidence that the attempt reached
+commit preparation still prevents a precommit retry.
 Retiring a known Delta generation during DROP or replacement also retires its
 CREATE proofs while its identity remains readable. An empty proof directory
 left by that retirement is not evidence of a new interrupted CREATE.

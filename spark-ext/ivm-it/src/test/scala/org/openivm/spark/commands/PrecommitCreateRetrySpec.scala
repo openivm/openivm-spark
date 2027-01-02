@@ -20,8 +20,6 @@ import org.openivm.spark.common.{
 import org.openivm.spark.common.rocksdb.{OpenIvmStateSync, StateSyncWriterLeaseSpec}
 import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingPathFault, StreamingTableDefinition}
 
-import scala.jdk.CollectionConverters._
-
 private[commands] object PrecommitCreateStop {
   val source        = "default.pc781_source"
   val aggregate     = TableIdentifier("pc781_sum", Some("default"))
@@ -76,10 +74,20 @@ private[commands] object PrecommitCreateStop {
   def main(args: Array[String]): Unit = {
     val root   = Paths.get(args(0))
     val rename = args.lift(1).contains("v0-rename")
-    val epoch  = if (rename) args(2).toInt else 0
+    val second = args.lift(1).contains("skip-after-data")
+    val epoch  = if (rename) args(2).toInt else if (second) 1 else 0
     if (rename)
       System.setProperty("spark.hadoop.fs.AbstractFileSystem.file.impl", classOf[FirstCommitStopFs].getName)
     val spark = ColdCreateProof.start(root, epoch)
+    if (second) {
+      spark.conf.set(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey, skipDb)
+      CommandConcurrencyInjection.withAfterCreateDataWrite {
+        val version = DeltaTableVersion.requireSnapshot(spark, skipLocation(spark)).version
+        require(version == 0L && !spark.catalog.tableExists(skipView))
+        Runtime.getRuntime.halt(73)
+      }(spark.sql(skipDdl).collect())
+      throw new IllegalStateException("Skipped-input CREATE did not reach its committed data")
+    }
     if (args.lift(1).contains("skip")) {
       spark.conf.set(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey, skipDb)
       spark.sql(s"CREATE DATABASE $skipDb")
@@ -90,7 +98,12 @@ private[commands] object PrecommitCreateStop {
       OpenIvmStateSync.backupNow(spark)
       val target = new HadoopPath(skipLocation(spark))
       val fs     = target.getFileSystem(spark.sessionState.newHadoopConf()).asInstanceOf[CreateProofPublicationLocalFs]
-      CreateProofPublication.haltOnParquetBelow = Some(fs.pathToFile(target).toPath.toAbsolutePath.normalize())
+      val privateRoot = new HadoopPath(LakehouseRoots.workRoot(spark), "_ivm/create-staging")
+      CreateProofPublication.haltOnParquetBelow = Some(
+        Seq(target, privateRoot).map(p => fs.pathToFile(p).toPath.toAbsolutePath.normalize()) -> root.resolve(
+          "closed-part"
+        )
+      )
       spark.sql(skipDdl).collect()
       throw new IllegalStateException("Skipped-input CREATE did not reach Parquet close")
     }
@@ -125,17 +138,9 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
       val target = new HadoopPath(skipLocation(spark))
       val fs     = target.getFileSystem(spark.sessionState.newHadoopConf()).asInstanceOf[CreateProofPublicationLocalFs]
       val path   = fs.pathToFile(target).toPath
-      val stream = Files.list(path)
-      val old =
-        try {
-          stream
-            .iterator()
-            .asScala
-            .filter(_.getFileName.toString.endsWith(".parquet"))
-            .map(file => file -> Files.readAllBytes(file).toSeq)
-            .toMap
-        } finally stream.close()
-      old.valuesIterator.exists(_.nonEmpty) shouldBe true
+      val part   = Paths.get(Files.readString(directory.resolve("closed-part")))
+      val old    = Files.readAllBytes(part).toSeq
+      old should not be empty
       Files.exists(path.resolve("_delta_log/00000000000000000000.json")) shouldBe false
       spark
         .sql(s"SHOW OPENIVM REFRESH ELIGIBILITY $skipView EXPECT QUERY HASH '$skipHash'")
@@ -144,22 +149,45 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
       intercept[IllegalArgumentException](
         spark.sql(skipDdl.replace("WHERE ok", "WHERE NOT ok")).collect()
       ).getMessage should include("does not match an unfinished precommit declaration")
-      val foreign = Files.createFile(path.resolve("foreign.txt"))
-      try
-        intercept[IllegalArgumentException](spark.sql(skipDdl).collect()).getMessage should include(
-          "Unmarked skipped-input CREATE location"
-        )
-      finally Files.delete(foreign)
+      Files.createDirectories(path)
+      Seq("foreign.txt", s"part-00000-${UUID.randomUUID()}-c000.snappy.parquet").foreach { name =>
+        val foreign = Files.copy(part, path.resolve(name))
+        try
+          intercept[IllegalArgumentException](spark.sql(skipDdl).collect()).getMessage should include(
+            "Unmarked skipped-input CREATE location"
+          )
+        finally {
+          Files.readAllBytes(foreign).toSeq shouldBe old
+          Files.delete(foreign)
+        }
+      }
       spark.catalog.tableExists(skipView) shouldBe false
       spark.sql(skipDdl).collect()
       val committed = DeltaTableVersion.requireSnapshot(spark, target.toString)
       committed.version shouldBe 0L
-      committed.allFiles.collect().map(_.path).toSet.intersect(old.keySet.map(_.getFileName.toString)) shouldBe empty
-      old.foreach { case (file, bytes) => Files.readAllBytes(file).toSeq shouldBe bytes }
+      committed.allFiles.collect().map(_.path).toSet should not contain part.getFileName.toString
+      Files.readAllBytes(part).toSeq shouldBe old
       sameBag(spark.table(skipView), spark.sql(skipQuery))
       spark.sql(s"INSERT INTO $skipInput VALUES (9,true)")
       spark.sql(s"REFRESH MATERIALIZED VIEW $skipView").collect()
       sameBag(spark.table(skipView), spark.sql(skipQuery))
+    }
+  }
+
+  it("rebuilds skipped input after two stopped writers without touching the first closed part") {
+    val directory = root("skip-twice")
+    stopDriver(directory, "org.openivm.spark.commands.PrecommitCreateStop", "skip")
+    val first = Paths.get(Files.readString(directory.resolve("closed-part")))
+    val bytes = Files.readAllBytes(first).toSeq
+    bytes should not be empty
+    StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
+    stopDriver(directory, "org.openivm.spark.commands.PrecommitCreateStop", "skip-after-data")
+    StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
+    session(directory, 2) { spark =>
+      spark.conf.set(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey, skipDb)
+      spark.sql(skipDdl).collect()
+      sameBag(spark.table(skipView), spark.sql(skipQuery))
+      Files.readAllBytes(first).toSeq shouldBe bytes
     }
   }
 
