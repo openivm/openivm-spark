@@ -23,6 +23,7 @@ class FabricLogListingCdfSpec extends IvmParitySpecBase("fabric-log-listing") wi
 
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.LookupCacheEnabledKey    -> "false",
     "spark.openivm.managedTablesRoot"    -> tables,
     FeatureGate.StateSyncUriKey          -> new File(warehouseDir, "remote").toURI.toString
   ) ++ DeltaLogListings.SparkConf + (s"spark.sql.catalog.$lakehouse" -> classOf[LakehouseNamespaceCatalog].getName)

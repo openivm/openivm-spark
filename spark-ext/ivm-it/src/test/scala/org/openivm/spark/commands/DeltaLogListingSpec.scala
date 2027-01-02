@@ -17,11 +17,13 @@ import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
 
 /** A statement looks for new commits of each Delta input once before it takes its locks and once after, not once per
-  * step that reads the input. Each look lists the input's `_delta_log`, which [[DeltaLogListings]] counts.
+  * step that reads the input. Each look lists the input's `_delta_log`, which [[DeltaLogListings]] counts. The counts
+  * are those without the lookup cache, except in the case that turns it on.
   */
 class DeltaLogListingSpec extends IvmParitySpecBase("delta-log-listing") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncAsyncEnabledKey                 -> "false",
+    FeatureGate.LookupCacheEnabledKey                    -> "false",
     FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey -> "dll_landing",
     "spark.sql.session.timeZone"                         -> "UTC"
   ) ++ DeltaLogListings.SparkConf
@@ -181,7 +183,7 @@ class DeltaLogListingSpec extends IvmParitySpecBase("delta-log-listing") with Cd
       listings {
         EvaluationClock.withFixedClock(later)(sql("REFRESH MATERIALIZED VIEW dll_cached").collect())
       } shouldBe Seq.fill(Inputs.size)(3) :+ 2
-    finally spark.conf.unset(FeatureGate.LookupCacheEnabledKey)
+    finally spark.conf.set(FeatureGate.LookupCacheEnabledKey, "false")
     assertMvCorrect("dll_cached", frozen(later))
   }
 
