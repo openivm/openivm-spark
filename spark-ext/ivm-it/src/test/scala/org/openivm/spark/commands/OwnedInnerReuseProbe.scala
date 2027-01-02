@@ -20,12 +20,27 @@ class OwnedInnerReuseProbe extends IvmParitySpecBase("owned-inner-reuse-probe") 
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(analyzed)
     val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, analyzed)
     val split                    = OwnedInnerAggregate.analyze(spark, text, analyzed, cut).get
-    sql(s"CREATE MATERIALIZED VIEW oir_plan__ivm_data REFRESH POLICY INCREMENTAL STRICT AS ${split.innerSql}")
+    val child                    = TableIdentifier("oir_plan__ivm_data", Some("default"))
+    spark.sessionState.catalog.tableExists(child) shouldBe false
+    split.admitsOuter(spark, child) shouldBe true
+    spark.sessionState.catalog.tableExists(child) shouldBe false
+    val properties = split.childProperties
+      .map { case (key, value) =>
+        s"'${key.replace("'", "''")}'='${value.replace("'", "''")}'"
+      }
+      .mkString("TBLPROPERTIES (", ", ", ")")
+    sql(
+      s"CREATE MATERIALIZED VIEW oir_plan__ivm_data $properties REFRESH POLICY INCREMENTAL STRICT AS ${split.innerSql}"
+    )
     val rebound  = split.bind(spark, spark.table("oir_plan__ivm_data"))
     val expected = spark.sql(text)
     rebound.queryExecution.analyzed.output shouldBe analyzed.output
     rebound.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(rebound).count() shouldBe 0L
+    val rewritten = spark.sql(split.outerSql(child))
+    rewritten.schema shouldBe expected.schema
+    rewritten.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(rewritten).count() shouldBe 0L
   }
 
   it("uses the ordinary grouped writer on an internal backing table without a public view") {

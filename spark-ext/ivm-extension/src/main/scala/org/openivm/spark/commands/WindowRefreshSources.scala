@@ -15,6 +15,7 @@ private[commands] object WindowRefreshSources {
     * [[PathInputs]].
     */
   def identifier(plan: LogicalPlan): Option[TableIdentifier] = plan match {
+    case input: OwnedInnerInput                              => Some(input.identifier)
     case alias: SubqueryAlias                                => identifier(alias.child)
     case view: View if MvProjectionSource.isProjection(view) => Some(view.desc.identifier)
     case PathInputs.Scan(_)                                  => PathInputs.identifier(plan)
