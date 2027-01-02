@@ -80,6 +80,7 @@ object OpenIvmInsightsBroker {
       val requestMetrics: OpenIvmRequestMetricsCollector
   ) {
     val captures: mutable.Map[String, Capture] = mutable.HashMap.empty
+    val draining: mutable.Set[String]          = mutable.HashSet.empty
     var retainedEvents: Long                   = 0L
     var retainedBytes: Long                    = 0L
   }
@@ -98,7 +99,6 @@ object OpenIvmInsightsBroker {
     var executing: Boolean                               = false
     var requestStatus: Option[String]                    = None
     var endingStatus: Option[String]                     = None
-    var released: Boolean                                = false
     var degradation: Option[Degradation]                 = None
     var mvQueryHashDecision: Option[MvQueryHashDecision] = None
     var managedOperationOwned: Boolean                   = false
@@ -143,7 +143,7 @@ object OpenIvmInsightsBroker {
     val previous = if (detached) None else Some(savedProperties(context))
     val capture = app.synchronized {
       requireCondition(
-        !app.captures.contains(requestId),
+        !app.captures.contains(requestId) && !app.draining.contains(requestId),
         FailureCode.CaptureExists,
         s"request '$requestId' is already reserved"
       )
@@ -277,7 +277,8 @@ object OpenIvmInsightsBroker {
       endedAt: Long
   ): Unit =
     app.synchronized {
-      if (app.captures.get(capture.requestId).contains(capture)) {
+      if (app.draining.remove(capture.requestId)) app.requestMetrics.discard(capture.requestId)
+      else if (app.captures.get(capture.requestId).contains(capture)) {
         val requestId           = capture.requestId
         val requestedStatus     = if (succeeded) RequestStatus.Succeeded else RequestStatus.Failed
         val collectRegularSpark = !capture.managedOperationOwned
@@ -332,7 +333,6 @@ object OpenIvmInsightsBroker {
             terminal = Some(true)
           )
         )
-        if (capture.released) drop(app, capture)
       }
     }
 
@@ -390,8 +390,8 @@ object OpenIvmInsightsBroker {
             s"request '$requestId' must be ended before release"
           )
           // Events of a request that is still ending carry only its ID, so the ID stays taken until they arrived.
-          if (capture.requestStatus.isEmpty) capture.released = true
-          else drop(app, capture)
+          if (capture.requestStatus.isEmpty) app.draining += requestId
+          drop(app, capture)
         }
       }
     }
@@ -401,6 +401,8 @@ object OpenIvmInsightsBroker {
     app.captures.remove(capture.requestId)
     app.retainedEvents -= capture.events.size.toLong
     app.retainedBytes -= capture.retainedBytes
+    capture.events.clear()
+    capture.operationParents.clear()
   }
 
   def page(
@@ -424,7 +426,7 @@ object OpenIvmInsightsBroker {
     Option(Applications.get(spark.sparkContext.applicationId))
       .flatMap { app =>
         app.synchronized {
-          app.captures.get(requestId).filterNot(_.released).map { capture =>
+          app.captures.get(requestId).map { capture =>
             val remaining = capture.events.iterator.filter(_.sequence > afterSequence).toVector
             val events    = remaining.take(maxEvents)
             val next      = events.lastOption.map(_.sequence).getOrElse(afterSequence)
