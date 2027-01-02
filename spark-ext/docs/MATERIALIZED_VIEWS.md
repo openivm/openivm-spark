@@ -4471,6 +4471,18 @@ The probe requires one exact registered CDF range per changed source and a
 matching, unambiguous schema. If it cannot prove the public row bag is
 unchanged, the normal refresh continues. Terminal windows do not run the probe.
 
+## Skewed existence joins
+
+With OpenIVM and Spark adaptive execution enabled, standard sort-merge and shuffled-hash
+`ExistenceJoin` operators can split skewed left shuffle partitions. This includes the
+`EXISTS` expressions used to resolve dimension keys without multiplying fact rows.
+Each split reads the complete matching right partition, preserving duplicate left rows,
+NULL-key results and the existence flag. Spark's skew thresholds and
+`spark.sql.adaptive.forceOptimizeSkewedJoin` policy still apply; AQE validates the
+surrounding and requested output distributions. There is no additional OpenIVM setting.
+Unrecognized physical operators, local shuffle reads and the execution-time shuffle
+fallback of `BudgetedHashJoinExec` are not changed.
+
 ## Refresh file sizing
 
 When a driver has no Delta auto-compaction counts for a view, refresh seeds
