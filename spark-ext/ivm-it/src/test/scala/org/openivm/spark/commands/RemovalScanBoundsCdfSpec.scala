@@ -332,6 +332,31 @@ class RemovalScanBoundsCdfSpec extends IvmParitySpecBase("removal-scan-bounds") 
     )
   }
 
+  it("keeps a published date delete exact when the bound omits the key") {
+    val table = "rsb_date_copy"
+    val owner = "rsb_date_owner"
+    val query = "SELECT d,v FROM rsb_date_input"
+    val near  = "DATE '1970-01-01'"
+    val far   = "DATE '2041-01-01'"
+    sql("CREATE TABLE rsb_date_input (id INT,d DATE,v STRING) USING DELTA")
+    sql(s"INSERT INTO rsb_date_input VALUES (1,$near,'keep'),(2,$far,'copy'),(3,$far,'copy')")
+    sql(
+      s"CREATE TABLE $table (d DATE,v STRING) USING DELTA TBLPROPERTIES " +
+        "('delta.enableDeletionVectors'='true','delta.enableChangeDataFeed'='true')"
+    )
+    sql(s"INSERT INTO $table SELECT d,v FROM rsb_date_input WHERE id=1")
+    sql(s"INSERT INTO $table SELECT d,v FROM rsb_date_input WHERE id>1")
+    adopt(owner, table, query)
+    registered(table).numOfFiles should be > 1L
+    sql("DELETE FROM rsb_date_input WHERE id=2")
+    SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+      isolated.udf.register("unix_date", (_: java.sql.Date) => 0)
+      isolated.sql(s"REFRESH MATERIALIZED VIEW $owner").collect()
+    }
+    bag(spark.table(table), sql(query))
+    bag(feed(registered(table)).select("d", "v", "_change_type"), sql(s"SELECT $far, 'copy', 'delete'"))
+  }
+
   it("reads one published data file rather than all 32 files to delete one row") {
     val query = "SELECT k, payload FROM rsb_cost_source"
     sql("CREATE TABLE rsb_cost_source(k BIGINT, payload STRING) USING DELTA")
