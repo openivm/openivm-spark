@@ -1,15 +1,20 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.expressions.{InSet, Literal}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.openivm.spark.common.{FeatureGate, MvCatalog}
+import org.apache.spark.sql.execution.QueryExecution
+import org.apache.spark.sql.util.QueryExecutionListener
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.io.{File, FileNotFoundException}
 import java.net.URI
 import java.nio.file.Files
+import java.util.concurrent.ConcurrentLinkedQueue
 import scala.jdk.CollectionConverters._
 
 class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscription") with CdfMode {
@@ -33,6 +38,42 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
 
   private def guarded(view: String) =
     sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+
+  it("refreshes many changed files without putting their paths in the Spark plan") {
+    val src  = "dsu_many_files"
+    val view = "dsu_many_files_mv"
+    sql(s"CREATE TABLE $src (v INT, id INT) USING DELTA PARTITIONED BY (id) " +
+      "TBLPROPERTIES ('delta.enableChangeDataFeed'='false','delta.enableDeletionVectors'='false')")
+    sql(s"INSERT INTO $src SELECT 1, CAST(id AS INT) FROM range(65)")
+    create(view, s"SELECT id,v FROM $src $exact")
+    val files = DeltaTableVersion.deltaLogFor(spark, src).update().allFiles.collect()
+    val paths = files.iterator.map(_.path).toSet
+    paths.size should be >= 65
+    sql(s"UPDATE $src SET v = 2 WHERE id < 64")
+
+    val scans = new ConcurrentLinkedQueue[Boolean]()
+    val listener = new QueryExecutionListener {
+      override def onSuccess(name: String, qe: QueryExecution, durationNs: Long): Unit = {
+        val plan = qe.optimizedPlan
+        if (name == "collect" && Set("path", "partitionValues", "dataChange").subsetOf(plan.output.map(_.name).toSet))
+          scans.add(plan.exists(_.expressions.exists(_.exists {
+            case InSet(_, values) => values.exists(v => v != null && paths(v.toString))
+            case Literal(v, _)   => v != null && paths(v.toString)
+            case _               => false
+          })))
+      }
+      override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
+    }
+    OpenIvmCostCountBus.drain(spark.sparkContext)
+    spark.listenerManager.register(listener)
+    try {
+      guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
+      OpenIvmCostCountBus.drain(spark.sparkContext)
+    } finally spark.listenerManager.unregister(listener)
+    scans.asScala.toSeq should not be empty
+    scans.asScala.toSeq should not contain true
+    assertMvCorrect(view, s"SELECT id,v FROM $src")
+  }
 
   it("keeps a strict CDF consumer incremental across AvailableNow snapshot and empty replacements") {
     val source = "dsu_snapshot"
