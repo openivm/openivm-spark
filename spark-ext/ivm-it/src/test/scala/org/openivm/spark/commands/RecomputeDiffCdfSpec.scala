@@ -81,6 +81,122 @@ class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfM
     sources.foreach { case (name, _) => refreshMv(s"${p}_$name") }
   }
 
+  Seq("shrink", "append", "mixed").foreach { mode =>
+    it(s"does not replay a $mode diff in another SUM order after losing the staged blocks") {
+      val path     = new java.io.File(warehouseDir, s"diff_loss_$mode").getAbsolutePath
+      val previous = if (mode == "append") "SELECT 'A' k,0D v" else "SELECT * FROM VALUES ('A',0D),('B',2D) t(k,v)"
+      val expected = if (mode == "shrink") "SELECT 'A' k,0D v" else "SELECT * FROM VALUES ('A',0D),('C',3D) t(k,v)"
+      def result(query: String) =
+        if (mode == "mixed") sql(query).selectExpr("k", "v > 0 AS v") else sql(query)
+      val prior = result(previous)
+      prior.write.format("delta").save(path)
+      val log     = org.apache.spark.sql.delta.DeltaLog.forTable(spark, path)
+      val version = log.update().version
+      val sc      = spark.sparkContext
+      val key     = "openivm.test.replayDiff"
+      val before  = sc.getPersistentRDDs.keySet
+      // Model the final reducer: the same three values arrive in a different order on replay.
+      val rows = sc.parallelize(Seq(mode), 1).flatMap { branch =>
+        val replay = org.apache.spark.TaskContext.get().getLocalProperty(key) == "true"
+        val values = if (replay) Seq(1e16, -1e16, 1d) else Seq(1e16, 1d, -1e16)
+        val sum    = values.foldLeft(0d)(_ + _)
+        def row(k: String, v: Double, fresh: Long, old: Long) =
+          org.apache.spark.sql.Row(k, v, fresh, old)
+        (if (sum == 0d) Nil else List(row("A", 0d, 0L, 1L), row("A", sum, 1L, 0L))) ++
+          (if (branch == "append") Nil else List(row("B", 2d, 0L, 1L))) ++
+          (if (branch == "shrink") Nil else List(row("C", 3d, 1L, 0L)))
+      }
+      // A mixed view derives its BOOLEAN from the sum, as a query over a floating-point sum does.
+      val shape = RecomputeDiff.changes(prior, prior, prior.schema).schema
+      val sums = spark.createDataFrame(
+        rows,
+        org.apache.spark.sql.types.StructType(shape.map { f =>
+          if (f.name == "v") f.copy(dataType = org.apache.spark.sql.types.DoubleType) else f
+        })
+      )
+      val diff = if (mode == "mixed") sums.withColumn("v", sums("v") > 0) else sums
+      var lost = false
+      val timed = new RecomputeDiff.Timed {
+        def apply[A](step: String)(body: => A): A = {
+          val value = body
+          if (step == RecomputeDiff.ChangedRowsStep) {
+            sc.setLocalProperty(key, "true")
+            val staged = sc.getPersistentRDDs.filterNot { case (id, _) => before(id) }
+            staged.nonEmpty shouldBe true
+            staged.values.foreach(_.unpersist(blocking = true))
+            lost = true
+          }
+          value
+        }
+      }
+      val attempt =
+        try {
+          scala.util.Try {
+            WindowRankOne.withStagedChanges(diff) { changed =>
+              RecomputeDiff.write(
+                spark,
+                path,
+                changed,
+                prior.schema,
+                timed = timed,
+                targetScope = Some("v.k IS NOT NULL")
+              )
+            }
+          }
+        } finally sc.setLocalProperty(key, null)
+      lost shouldBe true
+      val wanted = attempt.failed.toOption match {
+        case Some(error) =>
+          log.update().version shouldBe version
+          withClue(error) {
+            Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).exists { cause =>
+              val message = String.valueOf(cause.getMessage).toLowerCase(java.util.Locale.ROOT)
+              message.contains("checkpoint") && message.contains("block")
+            } shouldBe true
+          }
+          prior
+        case None =>
+          log.update().version shouldBe version + 1L
+          result(expected)
+      }
+      val actual = spark.read.format("delta").load(path)
+      actual.exceptAll(wanted).count() shouldBe 0L
+      wanted.exceptAll(actual).count() shouldBe 0L
+    }
+  }
+
+  it("computes the staged rows of a diff without floating-point sums again after losing their blocks") {
+    val path    = new java.io.File(warehouseDir, "diff_loss_exact").getAbsolutePath
+    val prior   = sql("SELECT * FROM VALUES ('A', 0L), ('B', 2L) t(k, v)")
+    val current = sql("SELECT * FROM VALUES ('A', 0L), ('C', 3L) t(k, v)")
+    prior.write.format("delta").save(path)
+    val log     = org.apache.spark.sql.delta.DeltaLog.forTable(spark, path)
+    val version = log.update().version
+    val sc      = spark.sparkContext
+    val before  = sc.getPersistentRDDs.keySet
+    var lost    = false
+    val timed = new RecomputeDiff.Timed {
+      def apply[A](step: String)(body: => A): A = {
+        val value = body
+        if (step == RecomputeDiff.ChangedRowsStep) {
+          val staged = sc.getPersistentRDDs.filterNot { case (id, _) => before(id) }
+          staged.nonEmpty shouldBe true
+          staged.values.foreach(_.unpersist(blocking = true))
+          lost = true
+        }
+        value
+      }
+    }
+    WindowRankOne.withStagedChanges(RecomputeDiff.changes(current, prior, prior.schema)) { changed =>
+      RecomputeDiff.write(spark, path, changed, prior.schema, timed = timed, targetScope = Some("v.k IS NOT NULL"))
+    }
+    lost shouldBe true
+    log.update().version shouldBe version + 1L
+    val actual = spark.read.format("delta").load(path)
+    actual.exceptAll(current).count() shouldBe 0L
+    current.exceptAll(actual).count() shouldBe 0L
+  }
+
   it("keeps changed tuples and their day bounds when Dataset grouping columns are omitted") {
     MvCommandHelper.withSessionConf(spark, Map("spark.sql.retainGroupColumns" -> "false")) {
       val prior = sql("SELECT * FROM VALUES (1,'a'),(1,'a'),(2,NULL) AS t(k,v)")
