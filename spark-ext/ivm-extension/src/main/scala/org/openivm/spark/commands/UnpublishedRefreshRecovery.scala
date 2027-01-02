@@ -386,7 +386,7 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
   ): Option[Stopped] = {
     val tableId = meta.properties.get(MvMetadata.TargetDeltaTableIdKey).filter(_.nonEmpty)
     if (tableId.isEmpty || meta.lastVersion < 0L || meta.properties.contains(DeltaSourcePolicy.Property)) return None
-    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    val head = DeltaTableVersion.requireSnapshot(spark, meta.location, statement = true)
     val log  = head.deltaLog
     if (head.version <= meta.lastVersion || head.metadata.id != tableId.get) return None
     val unpublished =
@@ -555,7 +555,7 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
   private def unpublishedRows(spark: SparkSession, upstream: MvMetadata): Option[String] = {
     val tableId = upstream.properties.get(MvMetadata.TargetDeltaTableIdKey).filter(_.nonEmpty)
     if (tableId.isEmpty || upstream.lastVersion < 0L) return None
-    val head = DeltaTableVersion.requireSnapshot(spark, upstream.location)
+    val head = DeltaTableVersion.requireSnapshot(spark, upstream.location, statement = true)
     if (head.version <= upstream.lastVersion) return None
     val log = head.deltaLog
     val own =

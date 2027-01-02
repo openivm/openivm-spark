@@ -1682,6 +1682,7 @@ object MvCatalog {
     Try(spark.sessionState.sqlParser.parseMultipartIdentifier(sqlName)).toOption
       .flatMap(SessionCatalogLookup.sessionIdentifier(spark, _)) match {
       case Some(id) => spark.sessionState.catalog.isTempView(id) || SessionCatalogLookup.tableExists(spark, id)
+      case None if StatementRelations.registered(spark, Seq(sqlName)).nonEmpty => true
       case None =>
         try spark.catalog.tableExists(sqlName)
         catch { case _: AnalysisException if sessionRegistered(spark, sqlName) => true }

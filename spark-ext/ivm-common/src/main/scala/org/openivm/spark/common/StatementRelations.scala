@@ -33,16 +33,19 @@ private[spark] object StatementRelations {
   def table(spark: SparkSession, name: String): DataFrame = tables(spark, Seq(name))(name)
 
   /** Each of `names` as `spark.table` reads it now, over one reading of the catalog entries of the kept ones. A name
-    * that is not kept is analyzed when it is asked for, and fails there as `spark.table` does.
+    * that is not kept is analyzed when it is asked for, and fails there as `spark.table` does. Without `live`, a
+    * table is read at the version the statement last saw of it (see [[StatementSnapshots.latest]]).
     */
-  def tables(spark: SparkSession, names: Seq[String]): String => DataFrame = {
-    val asked   = System.currentTimeMillis()
-    val current = registered(spark, names).filter { case (_, plan) => atHead(plan, asked) }
+  def tables(spark: SparkSession, names: Seq[String], live: Boolean = true): String => DataFrame = {
+    val asked = System.currentTimeMillis()
+    def look(log: DeltaLog): Snapshot =
+      if (live) log.update(checkIfUpdatedSinceTs = Some(asked)) else StatementSnapshots.latest(log)
+    val current = registered(spark, names).filter { case (_, plan) => atHead(plan, look) }
     name =>
       current.get(name) match {
         case Some(plan) => StreamingDatasetAccess.ofRows(spark, plan)
         case None =>
-          val rows = spark.table(name)
+          val rows = StatementSnapshots.resolved(spark, name)
           val plan = rows.queryExecution.analyzed
           for (kept <- StatementSnapshots.relations(spark); id <- identifier(spark, name))
             if (entries(plan).exists(_.headOption.exists(isEntry(spark, _, id)))) kept(id) = plan else kept -= id
@@ -88,18 +91,35 @@ private[spark] object StatementRelations {
   private def identifier(spark: SparkSession, name: String): Option[TableIdentifier] = {
     val catalog = spark.sessionState.catalog
     Try(spark.sessionState.sqlParser.parseMultipartIdentifier(name)).toOption
-      .flatMap(SessionCatalogLookup.sessionIdentifier(spark, _))
+      .flatMap(parts => SessionCatalogLookup.sessionIdentifier(spark, parts).orElse(lakehouse(spark, parts)))
       .filterNot(id => id.database.isEmpty && catalog.isTempView(id))
       .map { id =>
         val database = id.database.getOrElse(catalog.getCurrentDatabase)
-        if (spark.sessionState.conf.caseSensitiveAnalysis) TableIdentifier(id.table, Some(database))
-        else TableIdentifier(id.table.toLowerCase(Locale.ROOT), Some(database.toLowerCase(Locale.ROOT)))
+        if (spark.sessionState.conf.caseSensitiveAnalysis) id.copy(database = Some(database))
+        else
+          TableIdentifier(
+            id.table.toLowerCase(Locale.ROOT),
+            Some(database.toLowerCase(Locale.ROOT)),
+            id.catalog.map(_.toLowerCase(Locale.ROOT))
+          )
       }
+  }
+
+  /** `<lakehouse>.<schema>.<table>`, which a schema-enabled lakehouse resolves in a current catalog that calls itself
+    * the session catalog. Another name of the same shape doesn't resolve there at all.
+    */
+  private def lakehouse(spark: SparkSession, parts: Seq[String]): Option[TableIdentifier] = parts match {
+    case Seq(name, schema, table)
+        if spark.catalog.currentCatalog().equalsIgnoreCase("spark_catalog") &&
+          !spark.sessionState.catalogManager.isCatalogRegistered(name) =>
+      Some(TableIdentifier(table, Some(schema), Some(name)))
+    case _ => None
   }
 
   private def isEntry(spark: SparkSession, entry: CatalogTable, id: TableIdentifier): Boolean =
     entry.identifier.table.equalsIgnoreCase(id.table) &&
-      (entry.identifier.database.exists(database => id.database.exists(_.equalsIgnoreCase(database))) ||
+      (id.catalog.exists(!_.equalsIgnoreCase("spark_catalog")) ||
+        entry.identifier.database.exists(database => id.database.exists(_.equalsIgnoreCase(database))) ||
         Try(SessionCatalogLookup.tableMetadata(spark, id)).toOption.flatten
           .exists(table => local(table.identifier) == local(entry.identifier)))
 
@@ -144,10 +164,10 @@ private[spark] object StatementRelations {
     case _ => None
   }
 
-  /** Whether every Delta table `plan` reads is still at the version the analysis read, looked at after `asked`. */
-  private def atHead(plan: LogicalPlan, asked: Long): Boolean =
+  /** Whether every Delta table `plan` reads is still at the version the analysis read. */
+  private def atHead(plan: LogicalPlan, latest: DeltaLog => Snapshot): Boolean =
     readsTables(plan)(
-      _.update(checkIfUpdatedSinceTs = Some(asked)),
+      latest,
       (head, read) => head.version == read.version && head.metadata.id == read.metadata.id
     )
 

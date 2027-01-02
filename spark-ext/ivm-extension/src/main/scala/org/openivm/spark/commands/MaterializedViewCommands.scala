@@ -1534,9 +1534,8 @@ private[commands] object MvStateLag {
       throw new IllegalStateException(
         s"[openivm-mv] refresh view='$name' target changed from ${base.version} to ${head.version}"
       )
-    val commits = log
-      .getChanges(base.version + 1L, failOnDataLoss = true)
-      .takeWhile(_._1 <= head.version)
+    val commits = InlineDeletionVectors
+      .commits(log, base.version, head.version, failOnDataLoss = true)
       .map { case (version, actions) =>
         version -> actions.exists {
           case info: CommitInfo => info.txnId.exists(own.contains)
@@ -2478,7 +2477,7 @@ private[commands] object MvCommandHelper {
     OpenIvmMetrics.time("catalog.mv_backing_identity.lookup") {
       try {
         val log      = DeltaLog.forTable(spark, new Path(mv.location))
-        val snapshot = log.update()
+        val snapshot = StatementSnapshots.latest(log)
         if (snapshot.version < 0L) None else Some(normalizeDeltaPath(log.dataPath) -> snapshot)
       } catch { case NonFatal(_) => None }
     }
@@ -10438,7 +10437,7 @@ case class RefreshMaterializedViewCommand(
       // Interrupted apply and unacknowledged refresh recovery can both write to the registered path.
       val registeredTarget =
         try {
-          val snapshot = DeltaLog.forTable(spark, new Path(loadedMeta.location)).update()
+          val snapshot = StatementSnapshots.latest(DeltaLog.forTable(spark, new Path(loadedMeta.location)))
           MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, loadedMeta, snapshot)
           snapshot
         } catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
@@ -10558,7 +10557,7 @@ case class RefreshMaterializedViewCommand(
       }
       // A stopped refresh that marked its final commit is published rather than restored (#389): readers may have
       // read its rows. This refresh then starts from the published state, so its commits carry that state's binding.
-      lazy val admissionTarget = DeltaTableVersion.requireSnapshot(spark, loadedMeta.location)
+      lazy val admissionTarget = DeltaTableVersion.requireSnapshot(spark, loadedMeta.location, statement = true)
       if (recoverableCdf && registeredTarget.version > loadedMeta.lastVersion)
         acknowledgedCursors
           .find { case (source, version) =>
@@ -11136,7 +11135,7 @@ case class RefreshMaterializedViewCommand(
 
       // A restarted driver restores the newest published state snapshot, which can predate a
       // refresh that already committed MV data; incremental apply would then replay its deltas.
-      lazy val initialTarget = DeltaTableVersion.requireSnapshot(spark, meta.location)
+      lazy val initialTarget = DeltaTableVersion.requireSnapshot(spark, meta.location, statement = true)
       def checkStateLag(): Option[MvStateLag] =
         profile.timeObservedStep("state_lag_check") {
           if (preparedSourceAdvance.nonEmpty) None
@@ -11328,7 +11327,7 @@ case class RefreshMaterializedViewCommand(
       val collectClocked = canBindCdf && !forcedFull && clocked
       val collectCut     = collectInputs || collectClocked
       lazy val resolvedCdf = if (canBindCdf && lockedUpstreams.nonEmpty && (!forcedFull || plainFull)) {
-        val read = StatementRelations.tables(spark, changeFeedSources)
+        val read = StatementRelations.tables(spark, changeFeedSources, live = false)
         changeFeedSources.distinct.flatMap { source =>
           lockedUpstreamOf(source).flatMap { dep =>
             Try {
@@ -24406,7 +24405,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
   ): LiveOwnership = {
     import MvCommandHelper._
 
-    val snapshot    = DeltaLog.forTable(spark, new Path(meta.location)).update()
+    val snapshot    = StatementSnapshots.latest(DeltaLog.forTable(spark, new Path(meta.location)))
     val dataPresent = snapshot.version >= 0L
     val dataOwned = dataPresent &&
       snapshot.metadata.configuration.get(CreateRecoveryWatermarksMarker).exists(_.equalsIgnoreCase("true"))
@@ -24432,7 +24431,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       path.getFileSystem(hadoopConf).makeQualified(path).toUri.normalize()
     val registeredData = qualified(new Path(meta.location))
     lazy val analyzed =
-      try Some(spark.table(ident).queryExecution.analyzed)
+      try Some(StatementRelations.analysis(spark, ident))
       catch { case _: AnalysisException => None }
     val publicExists = directDelta.isDefined ||
       (reuseResolution && dataOwned && meta.usesBackingDataTable && analyzed.isDefined) ||
@@ -24440,13 +24439,21 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     val publicOwned = dataOwned && publicExists && {
       directDelta match {
         case Some(table) => qualified(table.deltaLog.dataPath) == registeredData
-        case None =>
-          analyzed match {
-            case Some(plan) =>
-              plan.exists(_.isInstanceOf[View]) == meta.usesBackingDataTable &&
-              DeltaTableVersion.deltaLogFromPlan(plan).exists(log => qualified(log.dataPath) == registeredData)
-            case None => pinnedWrapper(spark, name, meta)
-          }
+        case None        =>
+          // The catalog entry of a view's own table names the table without an analysis, which would list its log.
+          val table = if (meta.usesBackingDataTable) None else DeltaTableVersion.catalogTable(spark, ident)
+          if (
+            table
+              .flatMap(DeltaTableVersion.registeredLog(spark, _))
+              .exists(l => qualified(l.dataPath) == registeredData)
+          ) true
+          else
+            analyzed match {
+              case Some(plan) =>
+                plan.exists(_.isInstanceOf[View]) == meta.usesBackingDataTable &&
+                DeltaTableVersion.deltaLogFromPlan(plan).exists(log => qualified(log.dataPath) == registeredData)
+              case None => pinnedWrapper(spark, name, meta)
+            }
       }
     }
     // Never use properties from a child view or from the backing Delta table.
