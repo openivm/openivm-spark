@@ -7,7 +7,7 @@ import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 import org.apache.spark.sql.SaveMode
 import org.apache.spark.sql.delta.{DeltaOperations, OptimisticTransaction, Snapshot}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile}
+import org.apache.spark.sql.delta.actions.{CommitInfo, RemoveFile}
 import org.openivm.spark.common.{
   DeltaCommitClassifier,
   DeltaSourceChanges,
