@@ -178,6 +178,35 @@ private[commands] object StrictWindowOrder {
     Some((ordered ++ raw.flatten.flatten).mkString(", ") -> selected)
   }
 
+  // A scoped refresh must be able to renumber its stored rows. A proven exact key separates
+  // the rows without ordering by an unrelated measure (or its computed IEEE-bit suffix).
+  private def ordinalKey(w: Window, live: Set[ExprId], keys: UniqueKeys): Option[Seq[String]] = {
+    if (
+      w.partitionSpec.nonEmpty || !w.windowExpressions.forall {
+        case Alias(WindowExpression(_: RowNumber, _), _) => true
+        case _                                           => false
+      }
+    ) return None
+    val input = from(w.child)
+    if (!input.output.exists(a => live(a.exprId) && !UniqueKeys.exact(a.dataType))) return None
+    val named  = columnName(input)
+    val prefix = w.orderSpec.map(_.child)
+    keys
+      .outputKeyPositions(input)
+      .toSeq
+      .sortBy(k => (k.size, k.mkString(",")))
+      .flatMap { indices =>
+        val key   = indices.map(input.output)
+        val extra = key.filterNot(a => prefix.exists(_.semanticEquals(a)))
+        if (
+          extra.nonEmpty && key.forall(a => UniqueKeys.exact(a.dataType) && UniqueKeys.orderable(a.dataType)) &&
+          extra.forall(a => live(a.exprId))
+        ) Some(extra.map(named))
+        else None
+      }
+      .headOption
+  }
+
   // A CTE has one authored order even when inlining gives each reader its own ExprIds. A field read by
   // another consumer may extend this copy's order only if reading it forces no otherwise pruned computation.
   private def sharedTerms(
@@ -185,9 +214,17 @@ private[commands] object StrictWindowOrder {
       saved: Option[Seq[String]],
       live: Set[ExprId],
       legacy: Boolean,
-      keys: UniqueKeys
+      keys: UniqueKeys,
+      partitioned: => Boolean
   ): Option[(String, Seq[String])] = {
-    if (windows.size == 1) return terms(windows.head, saved, live, legacy)
+    if (windows.size == 1) {
+      val w = windows.head
+      val chosen =
+        if (saved.isEmpty && !legacy && w.partitionSpec.isEmpty && partitioned)
+          ordinalKey(w, live, keys).flatMap(names => terms(w, Some(names), live, legacy))
+        else None
+      return chosen.orElse(terms(w, saved, live, legacy))
+    }
     val inputs = windows.map(w => from(w.child))
     val schema = inputs.head.schema
     if (!inputs.forall(_.schema == schema)) return None
@@ -373,11 +410,12 @@ private[commands] object StrictWindowOrder {
     def parsed(text: String): LogicalPlan =
       spark.sessionState.analyzer.WindowsSubstitution(CTESubstitution(parser.parsePlan(text)))
     try {
-      val analyzed  = StatementSnapshots.analyzed(spark, sql)
-      val inlined   = TieOrder.inline(analyzed)
-      val memo      = new UniqueKeys.Memo(storedMapOrder = true)
-      val keys      = new UniqueKeys(spark, memo)
-      lazy val live = UsedAttributes(inlined)
+      val analyzed         = StatementSnapshots.analyzed(spark, sql)
+      val inlined          = TieOrder.inline(analyzed)
+      val memo             = new UniqueKeys.Memo(storedMapOrder = true)
+      val keys             = new UniqueKeys(spark, memo)
+      lazy val live        = UsedAttributes(inlined)
+      lazy val partitioned = WindowPartitionKeys.partitioned(inlined)
       keys.registerCtes(inlined)
       val targets = inlined
         .collectWithSubqueries { case w: Window =>
@@ -394,7 +432,8 @@ private[commands] object StrictWindowOrder {
         .groupBy(_._1)
         .flatMap { case (at, occurrences) =>
           if (occurrences.exists(_._2._2))
-            sharedTerms(occurrences.map(_._2._1), savedColumns.get(at.start), live, legacy, keys).map(at -> _)
+            sharedTerms(occurrences.map(_._2._1), savedColumns.get(at.start), live, legacy, keys, partitioned)
+              .map(at -> _)
           else None
         }
       if (targets.isEmpty) return unchanged
