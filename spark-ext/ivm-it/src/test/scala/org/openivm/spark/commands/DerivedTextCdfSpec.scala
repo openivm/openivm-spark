@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata}
+import org.openivm.spark.compiler.SparkExpressionPrepass
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class DerivedTextCdfSpec extends IvmParitySpecBase("derived-text-cdf") with CdfMode {
@@ -61,25 +62,44 @@ class DerivedTextCdfSpec extends IvmParitySpecBase("derived-text-cdf") with CdfM
     }
   }
 
-  it("refreshes derived text of a view registered without its table ID") {
-    sql("CREATE TABLE dtl_src (id INT, v STRING) USING DELTA")
+  it("refreshes derived text of a view that an earlier build registered without its records") {
+    sql("CREATE TABLE dtl_src (id INT, v STRING, m MAP<STRING,STRING>) USING DELTA")
     sql("CREATE TABLE dtl_peer (id INT, v STRING) USING DELTA")
-    for (t <- Seq("dtl_src", "dtl_peer")) sql(s"INSERT INTO $t VALUES (1,'a'),(2,NULL)")
-    val queries = Seq(
-      "join"  -> "SELECT upper(s.v) AS u FROM dtl_src s JOIN dtl_peer d ON s.id = d.id",
-      "union" -> "SELECT v FROM dtl_src WHERE id<2 UNION ALL SELECT v FROM dtl_src WHERE id>=2"
-    )
-    for ((kind, query) <- queries; policy <- Seq("AUTO", "INCREMENTAL STRICT")) {
-      val mv = s"dtl_${kind}_${policy.takeRight(6).toLowerCase}"
+    sql("INSERT INTO dtl_src VALUES (1,'a',map('k','x')),(2,NULL,NULL)")
+    sql("INSERT INTO dtl_peer VALUES (1,'a'),(2,NULL)")
+    val join       = "join"  -> "SELECT upper(s.v) AS u FROM dtl_src s JOIN dtl_peer d ON s.id = d.id"
+    val group      = "group" -> "SELECT COUNT(*) AS n FROM dtl_src GROUP BY element_at(m,'k')"
+    val union      = "union" -> "SELECT v FROM dtl_src WHERE id<2 UNION ALL SELECT v FROM dtl_src WHERE id>=2"
+    val map        = "map"   -> "SELECT id, element_at(m,'k') AS k FROM dtl_src"
+    val identities = Set(MvMetadata.TargetDeltaTableIdKey, CdfCreateSnapshots.Property)
+    val load       = identities + SparkExpressionPrepass.RestoredInitialLoadProperty
+    val all        = load ++ WindowPartitionKeys.SettingsKeys
+    val cases =
+      Seq(join, group, union, map).flatMap(q =>
+        Seq("AUTO", "INCREMENTAL STRICT").map(policy => (q, policy, identities, false))
+      ) ++ Seq((group, "AUTO", load, false), (group, "INCREMENTAL STRICT", load, true)) ++
+        Seq(join, group).flatMap(q =>
+          Seq("AUTO" -> false, "INCREMENTAL" -> false, "INCREMENTAL STRICT" -> true).map { case (policy, refused) =>
+            (q, policy, all, refused)
+          }
+        )
+    val views = cases.zipWithIndex.map { case (((kind, query), policy, absent, refused), i) =>
+      val mv = s"dtl_${kind}_$i"
       sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY $policy AS $query")
       val meta = MvCatalog.lookup(spark, TableIdentifier(mv)).get
-      MvCatalog.upsert(spark, meta.copy(properties = meta.properties - MvMetadata.TargetDeltaTableIdKey))
+      MvCatalog.upsert(spark, meta.copy(properties = meta.properties -- absent))
+      (mv, query, s"$mv ($policy, without ${absent.size} records)", refused)
     }
-    sql("INSERT INTO dtl_src VALUES (1,'b'),(3,'c')")
+    sql("INSERT INTO dtl_src VALUES (1,'b',map('k','y')),(3,'c',NULL)")
     ExactTextCdf.forgetProofsForTesting()
-    for ((kind, query) <- queries; policy <- Seq("auto", "strict")) withClue(s"$kind/$policy: ") {
-      refreshMv(s"dtl_${kind}_$policy")
-      assertMvCorrect(s"dtl_${kind}_$policy", query)
+    views.foreach { case (mv, query, clue, refused) =>
+      withClue(s"$clue: ") {
+        if (refused) {
+          intercept[Exception](refreshMv(mv)).getMessage should include("INCREMENTAL STRICT")
+          sql(s"REFRESH MATERIALIZED VIEW $mv FULL")
+        } else refreshMv(mv)
+        assertMvCorrect(mv, query)
+      }
     }
   }
 }

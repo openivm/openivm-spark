@@ -12465,8 +12465,10 @@ case class RefreshMaterializedViewCommand(
             source -> (if (rewrittenHistory.contains(source)) "source_identity_changed (source_history_changed)"
                        else s"source_identity_changed (${identityChange(source)})")
           }
-      // A view that rebuilds from current snapshots needs no proof of its rows at a cut whose history is gone (#413).
-      if ((provesTextCut || exactDecimals && provesCut) && lostHistory.isEmpty) proveTextCut(cdfChangeBatches)
+      // A view that rebuilds from current snapshots, as one without recorded settings does, needs no proof of its rows
+      // at the cut it leaves, whose history can be gone (#413).
+      if ((provesTextCut && !sqlSettingsChanged || exactDecimals && provesCut) && lostHistory.isEmpty)
+        proveTextCut(cdfChangeBatches)
       val cdfRebaselineReasons: Map[String, String] = storedRowsChanged ++ unreadableCut ++ lostHistory
       def refuseLostHistory(input: String, error: Throwable): Nothing = {
         decisionReason = Some("cdf_rebaseline")
