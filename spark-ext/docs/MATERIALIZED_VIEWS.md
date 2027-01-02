@@ -1585,6 +1585,10 @@ recovery decisions rather than bypassing those proofs. Change images and
 their intercept cascades retain the original bytes. Retained appends keep
 their existing decoder.
 
+Changing the clustering keys of an already clustered input or backing table
+does not interrupt incremental refresh when the Delta commit only records the
+new keys. This does not cover a commit that also upgrades the Delta protocol.
+
 For a deterministic projection over one non-skipping, unmanaged Delta input,
 refresh can replace the view in one commit when changed-file actions retire
 all of the previous snapshot or at least 90% by file bytes. It evaluates the
