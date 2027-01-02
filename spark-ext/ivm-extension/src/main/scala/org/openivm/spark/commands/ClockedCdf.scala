@@ -551,6 +551,16 @@ private[commands] object ClockedCdf {
       require(changed.size == batches.size && changed.keySet.subsetOf(inputs.keySet))
       require(appends.isEmpty || appends.keySet == changed.keySet)
       val watermarks = meta.changeWatermarks
+      def refuse(rejected: WindowPartitionKeys.Unproven): Nothing =
+        if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict)
+          throw Incrementalization.refusedRefresh(
+            MvCommandHelper.sqlIdent(meta.name),
+            meta.refreshType,
+            changed.keys.toSeq.sorted,
+            rejected.reason,
+            rejected
+          )
+        else throw rejected
       // A change to a column the plan does not read, or a comment, keeps every value it reads (#297).
       lazy val read = SourceReadColumns.of(plan.frozen)
       inputs.foreach { case (name, s) =>
@@ -764,7 +774,7 @@ private[commands] object ClockedCdf {
                   searchMs = None
                   wholeRows.fold(update.write())(writeWhole)
                 case refused: WindowPartitionKeys.Unproven =>
-                  writeWhole(computed(refused.reason).getOrElse(throw refused))
+                  writeWhole(computed(refused.reason).getOrElse(refuse(refused)))
                   refusal = Some(refused.reason)
               }
           )
@@ -929,7 +939,7 @@ private[commands] object ClockedCdf {
           computed(refusal.fold("no_repair")(_.reason)) match {
             case Some(rows) =>
               Some(certified(Update(WholeStep, () => writeWhole(rows), refused = () => refusal.map(_.reason))))
-            case None => refusal.fold(Option.empty[Result])(throw _)
+            case None => refusal.fold(Option.empty[Result])(refuse)
           }
       }
     }

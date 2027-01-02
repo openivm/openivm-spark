@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.apache.spark.sql.AnalysisException
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** The first refresh computes a view that loads quickly. That the second, which tries the repair, cannot build it must
@@ -61,6 +62,40 @@ class RepairRefusalCdfSpec extends IvmParitySpecBase("repair-refusal") with CdfM
   }
 
   private def identifier(view: String) = spark.sessionState.sqlParser.parseTableIdentifier(view)
+
+  it("names a late STRICT clock refusal without publishing rows or source versions") {
+    val view = "rrf_late_reason"
+    val body =
+      "SELECT k, d, v FROM (SELECT k, d, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY d DESC, v DESC) AS rn " +
+        "FROM rrf_late_input WHERE d >= DATE_SUB(CURRENT_DATE(), 7)) WHERE rn = 1"
+    def on(day: Int)(statement: String) =
+      EvaluationClock.withFixedClock(java.time.Instant.parse(s"2026-02-0${day}T12:00:00Z"))(sql(statement).collect())
+    sql("CREATE TABLE rrf_late_input (k INT, d DATE, v INT) USING DELTA")
+    sql("INSERT INTO rrf_late_input VALUES (1, DATE'2026-02-01', 10), (2, DATE'2026-02-02', 20)")
+    on(5)(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
+    val stored  = MvCatalog.lookup(spark, identifier(view)).get
+    val version = DeltaTableVersion.requireLatest(spark, stored.location)
+    val before  = sql(s"SELECT k, d, v FROM $view").localCheckpoint(eager = true)
+    sql("INSERT INTO rrf_late_input VALUES (1, DATE'2026-02-06', 30)")
+    spark.conf.unset(FeatureGate.RepairLimitMinMsKey)
+    spark.conf.set(RepairLimit.TestRefusalKey, "tested")
+    try {
+      val refused = intercept[AnalysisException](on(7)(s"REFRESH MATERIALIZED VIEW $view"))
+      Seq(view, "tested", "SET REFRESH POLICY AUTO", "SET REFRESH POLICY FULL").foreach(refused.getMessage should include(_))
+      refused.getCause shouldBe a[WindowPartitionKeys.Unproven]
+      val after = MvCatalog.lookup(spark, identifier(view)).get
+      after.lastVersion shouldBe stored.lastVersion
+      after.changeWatermarks shouldBe stored.changeWatermarks
+      DeltaTableVersion.requireLatest(spark, stored.location) shouldBe version
+      val current = sql(s"SELECT k, d, v FROM $view")
+      before.exceptAll(current).count() shouldBe 0L
+      current.exceptAll(before).count() shouldBe 0L
+    } finally {
+      spark.conf.unset(RepairLimit.TestRefusalKey)
+      spark.conf.set(FeatureGate.RepairLimitMinMsKey, "1")
+      before.unpersist(blocking = true)
+    }
+  }
 
   it("computes a view whose repair refuses and tries the repair again only under another build") {
     sql("CREATE TABLE rrf_os (machine STRING, started BIGINT, ingested BIGINT, os STRING) USING DELTA")
