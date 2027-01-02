@@ -15,7 +15,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
 import org.apache.spark.sql.catalyst.expressions.RuntimeReplaceableAggregate
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.types.{DataType, DoubleType, FloatType}
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvMetadata}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata, SqlSettingsDigestInput}
 
 import scala.util.control.ControlThrowable
 
@@ -27,6 +27,11 @@ private[commands] final class RepairLimit(val limitMs: Long) {
   def elapsedMs: Long   = (System.nanoTime() - start) / 1000000L
   def exceeded: Boolean = elapsedMs >= limitMs
 }
+
+/** A repair refused, before anything was written, a refresh that may compute the view: the statement runs again and
+  * finds the refusal [[RepairLimit.refuse]] recorded.
+  */
+private[commands] final class ComputeInstead(val reason: String) extends ControlThrowable
 
 private[commands] object RepairLimit {
 
@@ -107,6 +112,28 @@ private[commands] object RepairLimit {
 
   def recorded(ms: Long, cluster: String): String = s"$ms;$cluster"
 
+  /** Why the view's keys cannot be repaired, as `<identity>;<reason>`. Refreshes compute the view without trying the
+    * repair again until its definition, the engine or an SQL setting changes.
+    */
+  val RefusedProperty = "_ivm_repair_refused"
+
+  private def identity(spark: SparkSession, meta: MvMetadata): String =
+    MaintenanceBuild.sha256(
+      MaintenanceBuild.fingerprint(spark).getOrElse("") +: meta.querySql +:
+        SqlSettingsDigestInput.semantic(spark).toSeq.sorted.flatMap { case (key, value) => Seq(key, value) }
+    )
+
+  def refusal(spark: SparkSession, meta: MvMetadata, reason: String): (String, String) =
+    RefusedProperty -> s"${identity(spark, meta)};$reason"
+
+  def refuse(spark: SparkSession, meta: MvMetadata, reason: String): Unit =
+    MvCatalog.lookup(spark, meta.name).foreach { stored =>
+      MvCatalog.updateProperties(spark, stored.name, stored.properties + refusal(spark, meta, reason))
+    }
+
+  /** Test-only session setting: why the repair of a view that reads the clock refuses. */
+  private[commands] val TestRefusalKey = "spark.openivm.test.clockedRepairRefusal"
+
   /** What writing the view since `started` cost, for the choice the next refresh makes. Each computation takes a
     * twentieth off the recorded repair, so that a later refresh tries the repair again: what it costs depends on what
     * changed.
@@ -149,6 +176,19 @@ private[commands] object RepairLimit {
     private val computed = last(ComputeMsProperty)
     private val compute  = computed.orElse(loadMs(spark, meta))
 
+    /** Why this build cannot repair the view. */
+    lazy val refused: Option[String] = meta.properties
+      .get(RefusedProperty)
+      .map(_.split(";", 2))
+      .collect { case Array(by, reason) if by == identity(spark, meta) => reason }
+
+    /** Whether a refresh may compute the view where its repair refuses: as an earlier one did, or as the first may. The
+      * caller checks what else a computation needs, such as rows no tie decides and a view within
+      * [[MaxComparedBytes]]. A larger one still refuses.
+      */
+    def computable: Boolean =
+      enabled && refused.isEmpty && (meta.properties.contains(ComputeMsProperty) || load.exists(_ >= minMs))
+
     /** What computing the view took where no refresh has repaired it since, so that a repair is the first to be measured. */
     def trial: Option[Long] = computed.filter(_ >= minMs && repair.isEmpty)
 
@@ -166,10 +206,10 @@ private[commands] object RepairLimit {
       * could measure either, computing it takes at most `unknownMs`. The next refresh tries the repair, whose search
       * for keys ends after [[limitMs]], and from then on the cheaper of the two runs.
       */
-    def computeFirst(unknownMs: Long): Boolean = enabled && (repair match {
+    def computeFirst(unknownMs: Long): Boolean = enabled && (refused.nonEmpty || (repair match {
       case Some(ms) => ms >= minMs && expected.exists(c => ms > c + c / 4)
       case None     => computed.isEmpty && compute.exists(c => c >= minMs && c <= unknownMs)
-    })
+    }))
 
     /** Whether computing the view costs no more than proving its stored rows, which computes it as well. */
     def replacesProof: Boolean = compute.exists(_ >= minMs)
@@ -178,7 +218,8 @@ private[commands] object RepairLimit {
       def text(ms: Option[Long]) = ms.fold("none")(_.toString)
       // The estimate reads every input's log, so it is only made where the decision needs it.
       val shown = if (repair.exists(_ >= minMs)) expected else compute.orElse(load)
-      s"load_ms=${text(load)};compute_ms=${text(shown)};repair_ms=${text(repair)}"
+      s"load_ms=${text(load)};compute_ms=${text(shown)};repair_ms=${text(repair)}" +
+        refused.fold("")(reason => s";repair_refused=$reason")
     }
   }
 

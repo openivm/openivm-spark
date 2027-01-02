@@ -9233,7 +9233,18 @@ case class RefreshMaterializedViewCommand(
       org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext) {
         MvCommandHelper.withPreciseTimestampWrites(spark) { writer =>
           recoveredPublication = false
-          val rows = runRefresh(writer, approval, discovery)
+          val rows =
+            try runRefresh(writer, approval, discovery)
+            catch {
+              case _: ComputeInstead =>
+                try runRefresh(writer, approval)
+                catch {
+                  case refused: ComputeInstead =>
+                    throw new IllegalStateException(
+                      s"INCREMENTAL STRICT refuses to refresh ${MvCommandHelper.sqlIdent(name)}: ${refused.reason}"
+                    )
+                }
+            }
           // A refresh that published a refresh whose state publication was lost stopped at that refresh's cut. The same
           // statement then applies the source commits after it, from the state it published (#516).
           if (!recoveredPublication) rows
@@ -10297,7 +10308,18 @@ case class RefreshMaterializedViewCommand(
     var evidenceQuery   = Option.empty[LogicalPlan]
     var evaluationClock = EvaluationClock.NotEvaluated
 
+    // Records why the view's repair refuses, if this refresh may compute the view and has written nothing.
+    var computeInstead = Option.empty[String => Boolean]
+    var repairRefusal  = Option.empty[String]
+
     def emitEnd(outcome: String, refreshTypeName: String, pendingDeltas: Int): Unit = {
+      if (!endEmitted && outcome == "incremental_strict_rejected") {
+        val reason = repairRefusal.orElse(decisionReason).getOrElse("no_repair")
+        if (computeInstead.exists(_(reason))) {
+          emitEnd("superseded_by_recompute", refreshTypeName, pendingDeltas)
+          throw new ComputeInstead(reason)
+        }
+      }
       if (!endEmitted) {
         endEmitted = true
         queryLogOutcome = outcome
@@ -15335,7 +15357,8 @@ case class RefreshMaterializedViewCommand(
               update.step,
               program.state ++ (
                 if (program.plan.publishesWhole)
-                  RepairLimit.measured(spark, meta, update.step == ClockedCdf.WholeStep, started, profile)
+                  RepairLimit.measured(spark, meta, update.step == ClockedCdf.WholeStep, started, profile) ++
+                    update.refused().map(RepairLimit.refusal(spark, meta, _))
                 else Map.empty
               ),
               repaired = update.repaired()
@@ -15892,7 +15915,7 @@ case class RefreshMaterializedViewCommand(
         cdfRebaselineReasons.isEmpty && meta.refreshType != RefreshTypeCode.FullRefresh
       lazy val floatSums = RepairLimit.returnsFloatSums(signedPlan)
       // Computed once and compared, whichever writer the repair would have used.
-      def computeFirst: Option[(String, DataFrame, StructType)] =
+      def computed(costs: => Option[String]): Option[(String, DataFrame, StructType)] =
         if (
           !((keyRepaired && requireCommittedCut) || compiledProgram) ||
           (meta.usesBackingDataTable && !(partitionedWindow && repairInitialLoad.nonEmpty) &&
@@ -15910,19 +15933,16 @@ case class RefreshMaterializedViewCommand(
         ) None
         else
           for {
-            costs <- RepairLimit.computeFirst(
-              spark,
-              meta,
-              compiledProgram,
-              DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().sizeInBytes)
-            )
+            detail <- costs
             if RepairLimit.determined(meta, signedPlan)
             if !floatSums ||
               (!meta.properties.contains(RepairLimit.RoundingProperty) && refreshPinnedIdentities.isEmpty)
             if Try(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery)).isSuccess
-            (rows, target) <- recomputeDiffPlan(costs)
-          } yield (costs, rows, target)
-      computeFirst match {
+            (rows, target) <- recomputeDiffPlan(detail)
+          } yield (detail, rows, target)
+      def storedBytes: Option[Long] =
+        DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().sizeInBytes)
+      computed(RepairLimit.computeFirst(spark, meta, compiledProgram, storedBytes)) match {
         case Some((costs, rows, target)) =>
           profile.appendStep(
             s"${WindowPartitionKeys.kind(meta.refreshType)}_repair_limit",
@@ -15933,7 +15953,8 @@ case class RefreshMaterializedViewCommand(
           try
             return applyBoundedCdf(
               cdfChangeBatches,
-              s"${WindowPartitionKeys.kind(meta.refreshType)}_recompute_diff",
+              WindowPartitionKeys.kind(meta.refreshType) +
+                (if (new RepairLimit.Costs(spark, meta).refused.nonEmpty) "_repair_refused" else "_recompute_diff"),
               RepairLimit.measured(spark, meta, whole = true, started, profile)
             ) {
               withSessionConf(
@@ -15962,7 +15983,16 @@ case class RefreshMaterializedViewCommand(
           }
         case None => ()
       }
-      if (keyRepaired || compiledProgram) repairStarted = Some(System.nanoTime())
+      if (keyRepaired || compiledProgram) {
+        repairStarted = Some(System.nanoTime())
+        val started = refreshStartHeads.head(meta.location).version
+        computeInstead = Some { reason =>
+          val costs = new RepairLimit.Costs(spark, meta)
+          costs.computable && storedBytes.exists(_ <= RepairLimit.MaxComparedBytes) &&
+          DeltaTableVersion.requireLatest(spark, meta.location) == started &&
+          computed(Some(s"repair_refused=$reason")).nonEmpty && Try(RepairLimit.refuse(spark, meta, reason)).isSuccess
+        }
+      }
 
       // A composite lookup cannot use the native single-key repair. With
       // complete physical feeds we can consume the same verified cut here,
@@ -16087,6 +16117,7 @@ case class RefreshMaterializedViewCommand(
             throw new RecomputeInstead(MvCommandHelper.GroupedLookupReason)
           // Such as a view an earlier release created before CREATE refused its shape: typed, with the remedy (#460).
           case e: WindowPartitionKeys.Unproven =>
+            repairRefusal = Some(e.reason)
             decisionReason = Some(s"${kind}_scope_unproven")
             emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
             throw Incrementalization.refusedRefresh(
@@ -16098,6 +16129,7 @@ case class RefreshMaterializedViewCommand(
             )
           // AUTO reads the same commit through the ordinary change feed checks, or recomputes the view.
           case e: WindowPartitionKeys.UnverifiedInput =>
+            computeInstead = None
             decisionReason = Some(WindowPartitionKeys.UnverifiedInputReason)
             emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
             throw new IllegalStateException(
@@ -21775,6 +21807,7 @@ case class RefreshMaterializedViewCommand(
                     .getOrElse(false) =>
               discardViewDelta(overflow)
               profile.appendStep("decimal_sum_overflow", s"policy=${meta.refreshPolicy}", 0L)
+              repairRefusal = Some("decimal_sum_overflow")
               if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict && !initializingPolicy) {
                 emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
                 throw DecimalSumOverflow.refusal(sqlIdent(name), overflow)
@@ -21911,6 +21944,8 @@ case class RefreshMaterializedViewCommand(
     } catch {
       case t: OpenIvmTelemetryExportException =>
         throw t
+      case instead: ComputeInstead =>
+        throw instead
       case t: Throwable =>
         preparedSourceAdvance match {
           case Some(advance) if advance.isCommitted =>
