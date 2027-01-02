@@ -338,11 +338,11 @@ private[commands] object PublishedTable {
       val prior = old match {
         case Some(view) =>
           require(!changesDestination(view, props), "Replacement changes publication destination")
-          verify(view, head)
+          verify(view, head, publicationVersion(head))
           Some(generation(view))
         case None if props.contains(Previous) =>
           require(owner.exists(o => props(Previous) == s"$o@$id@${head.version}"), "Publisher handoff guard differs")
-          continuous(head)
+          continuous(publicationVersion(head))
           owner
         case None =>
           if (!replaces(props))
