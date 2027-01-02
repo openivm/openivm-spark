@@ -65,7 +65,7 @@ class BudgetedHashJoinBalanceSpec extends IvmParitySpecBase("budgeted-join-balan
     case stage: ShuffleQueryStageExec    => Seq(stage)
     case adaptive: AdaptiveSparkPlanExec => shuffleStages(adaptive.executedPlan)
     case stage: QueryStageExec           => shuffleStages(stage.plan)
-    case other                          => other.children.flatMap(shuffleStages)
+    case other                           => other.children.flatMap(shuffleStages)
   }
 
   private def materializedStage(count: Long): ShuffleQueryStageExec = {
@@ -110,14 +110,17 @@ class BudgetedHashJoinBalanceSpec extends IvmParitySpecBase("budgeted-join-balan
   }
 
   private def partitionCounts(rows: RDD[InternalRow]): Seq[Long] =
-    rows.mapPartitions { input =>
-      var count = 0L
-      while (input.hasNext) {
-        input.next()
-        count += 1L
+    rows
+      .mapPartitions { input =>
+        var count = 0L
+        while (input.hasNext) {
+          input.next()
+          count += 1L
+        }
+        Iterator.single(count)
       }
-      Iterator.single(count)
-    }.collect().toSeq
+      .collect()
+      .toSeq
 
   private def check(
       probe: SparkPlan,
@@ -133,12 +136,13 @@ class BudgetedHashJoinBalanceSpec extends IvmParitySpecBase("budgeted-join-balan
       BroadcastBoundedSides.BudgetKey   -> (if (fallback) "1" else budget.toString)
     ) ++ settings
   ) {
-    val build = sql("""SELECT * FROM VALUES
-      (1, 2), (1, 2), (1, 4), (2, 1), (4, 9), (NULL, 8), (1, NULL) AS t(build_key, build_value)""")
-      .queryExecution.executedPlan
+    val build = sql(
+      """SELECT * FROM VALUES
+      (1, 2), (1, 2), (1, 4), (2, 1), (4, 9), (NULL, 8), (1, NULL) AS t(build_key, build_value)"""
+    ).queryExecution.executedPlan
     build shouldBe a[LocalTableScanExec]
     val (left, right) = if (side == BuildLeft) (build, probe) else (probe, build)
-    val residual     = LessThanOrEqual(probe.output(1), build.output(1))
+    val residual      = LessThanOrEqual(probe.output(1), build.output(1))
     val condition =
       if (deterministic) residual
       else And(residual, GreaterThanOrEqual(Rand(Literal(7L)), Literal(0.0d)))
@@ -243,7 +247,7 @@ class BudgetedHashJoinBalanceSpec extends IvmParitySpecBase("budgeted-join-balan
   it("leaves ordinary, disabled, nondeterministic and unmeasured probes on their original reader tasks") {
     Seq(
       Map(FeatureGate.TextScanGuardScopeKey -> "false"),
-      Map(FeatureGate.EnabledKey -> "false")
+      Map(FeatureGate.EnabledKey            -> "false")
     ).foreach { settings =>
       withClue(s"$settings: ") { check(reader(largeStage), balanced = false, settings = settings) }
     }

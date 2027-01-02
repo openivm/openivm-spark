@@ -52,9 +52,9 @@ case class BudgetedHashJoinExec(
   private def shuffled                = SortMergeJoinExec(leftKeys, rightKeys, joinType, condition, left, right)
   override def output: Seq[Attribute] = shuffled.output
   override lazy val metrics: Map[String, SQLMetric] = Map(
-    "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"),
-    "dataSize"      -> SQLMetrics.createSizeMetric(sparkContext, "built relation bytes broadcast"),
-    "fallback"      -> SQLMetrics.createMetric(sparkContext, "shuffle fallbacks"),
+    "numOutputRows"   -> SQLMetrics.createMetric(sparkContext, "number of output rows"),
+    "dataSize"        -> SQLMetrics.createSizeMetric(sparkContext, "built relation bytes broadcast"),
+    "fallback"        -> SQLMetrics.createMetric(sparkContext, "shuffle fallbacks"),
     "probePartitions" -> SQLMetrics.createMetric(sparkContext, "row-balanced probe partitions")
   )
 
@@ -122,7 +122,7 @@ case class BudgetedHashJoinExec(
         // Runtime joins need their own codegen pass, without revisiting already prepared child pipelines.
         case Some(table) =>
           return broadcast(buildSide, BudgetedBroadcastInput(build.output, table), balancedProbe(probe, probeRows))
-        case None        =>
+        case None =>
           // Every join type here keeps only the build rows that match. Of a large lookup probed by a few changed rows
           // these can fit, and finding them doesn't shuffle the lookup.
           for {
@@ -160,11 +160,11 @@ case class BudgetedHashJoinExec(
 
   private def probeShuffle(plan: SparkPlan): Option[AQEShuffleReadExec] = plan match {
     case read: AQEShuffleReadExec if read.getClass == classOf[AQEShuffleReadExec] => Some(read)
-    case project: ProjectExec if project.expressions.forall(_.deterministic)   => probeShuffle(project.child)
-    case rows: ColumnarToRowExec                                              => probeShuffle(rows.child)
-    case adapter: InputAdapter                                               => probeShuffle(adapter.child)
-    case generated: WholeStageCodegenExec                                     => probeShuffle(generated.child)
-    case _                                                                   => None
+    case project: ProjectExec if project.expressions.forall(_.deterministic)      => probeShuffle(project.child)
+    case rows: ColumnarToRowExec                                                  => probeShuffle(rows.child)
+    case adapter: InputAdapter                                                    => probeShuffle(adapter.child)
+    case generated: WholeStageCodegenExec                                         => probeShuffle(generated.child)
+    case _                                                                        => None
   }
 
   /** Use completed shuffle statistics, never another evaluation of an upstream join or aggregate. */
@@ -178,7 +178,7 @@ case class BudgetedHashJoinExec(
         case stage: ShuffleQueryStageExec
             if stage.isMaterialized && read.partitionSpecs.forall(_.isInstanceOf[CoalescedPartitionSpec]) =>
           for {
-            rows <- stage.getRuntimeStatistics.rowCount if rows >= BalancedJoinInputExec.MinRows
+            rows  <- stage.getRuntimeStatistics.rowCount if rows >= BalancedJoinInputExec.MinRows
             stats <- stage.mapStats
           } yield {
             val bytes = read.partitionSpecs.collect { case spec: CoalescedPartitionSpec =>
