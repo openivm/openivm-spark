@@ -13253,11 +13253,40 @@ case class RefreshMaterializedViewCommand(
         }
       }
 
+      def carriedGroupProof: Option[(String, String)] =
+        if (!meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty)) None
+        else
+          try
+            ClockedCdf
+              .prepare(spark, meta.querySql, originalAnalyzed, meta.sourceTables, registered = Some(meta))
+              .flatMap(
+                _.carriedProof(
+                  spark,
+                  meta,
+                  meta.sourceTables.map { source =>
+                    source -> projectionRows
+                      .get(source)
+                      .orElse(resolvedCdf.get(source).map(_.rows))
+                      .getOrElse(StatementSnapshots.table(spark, source))
+                      .schema
+                  }.toMap,
+                  cdfChangeBatches,
+                  resolvedCdf,
+                  clockedCut -- resolvedCdf.keySet
+                )
+              )
+          catch {
+            case NonFatal(e) =>
+              logWarning(s"[openivm-mv] refresh view='${sqlIdent(name)}' stored_rows_record_failed: $e")
+              None
+          }
+
       def skipUnchanged(): Seq[Row] = {
         val outcome = noWriteOutcome.get
+        val carried = if (clocked) carriedGroupProof else None
         verifySkippedCut()
         consumeFrozenSourceDeltas()
-        publishSkippedCut(meta.properties)
+        publishSkippedCut(meta.properties ++ carried)
         propagation.markConsumed(spark, viewNameStr, changeBatches)
         val recorded = acknowledgeQuietMaintenance().getOrElse(meta.lastVersion)
         rememberText(recorded)
