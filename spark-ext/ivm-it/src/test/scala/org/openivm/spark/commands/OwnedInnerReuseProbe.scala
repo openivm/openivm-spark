@@ -6,23 +6,44 @@ import org.openivm.spark.common.{DeltaSourcePolicy, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class OwnedInnerReuseProbe extends IvmParitySpecBase("owned-inner-reuse-probe") with CdfMode {
-  it("uses the ordinary grouped writer after its public catalog relation is removed") {
+  it("replaces the analyzed inner aggregate while preserving the outer bag and attributes") {
+    sql(
+      "CREATE TABLE oir_plan_src (k INT NOT NULL, v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    sql("CREATE TABLE oir_plan_dim (k INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("INSERT INTO oir_plan_src VALUES (1, 2), (1, 7), (2, 4)")
+    sql("INSERT INTO oir_plan_dim VALUES (1), (1), (2)")
+    val text = """WITH daily AS (
+      |SELECT k, MIN(v) AS lo, MAX(v) AS hi FROM oir_plan_src GROUP BY k)
+      |SELECT d.k, SUM(d.hi) AS total FROM daily d JOIN oir_plan_dim r ON d.k = r.k GROUP BY d.k""".stripMargin
+    val analyzed                 = spark.sql(text).queryExecution.analyzed
+    val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(analyzed)
+    val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, analyzed)
+    val split                    = OwnedInnerAggregate.analyze(spark, text, analyzed, cut).get
+    sql(s"CREATE MATERIALIZED VIEW oir_plan__ivm_data REFRESH POLICY INCREMENTAL STRICT AS ${split.innerSql}")
+    val rebound  = split.bind(spark, spark.table("oir_plan__ivm_data"))
+    val expected = spark.sql(text)
+    rebound.queryExecution.analyzed.output shouldBe analyzed.output
+    rebound.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(rebound).count() shouldBe 0L
+  }
+
+  it("uses the ordinary grouped writer on an internal backing table without a public view") {
     sql("CREATE TABLE oir_src (k INT, v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     sql("INSERT INTO oir_src VALUES (1, 2), (1, 7), (2, 4)")
-    sql("""CREATE MATERIALIZED VIEW oir_child REFRESH POLICY INCREMENTAL STRICT AS
+    sql("""CREATE MATERIALIZED VIEW oir_parent__ivm_inner__ivm_data REFRESH POLICY INCREMENTAL STRICT AS
           |SELECT k, MIN(v) AS lo, MAX(v) AS hi FROM oir_src
           |WITH ('skipChangeCommits'='false') GROUP BY k""".stripMargin)
-    val name = TableIdentifier("oir_child")
+    val name = TableIdentifier("oir_parent__ivm_inner__ivm_data")
     val meta = MvCatalog.lookup(spark, name).get
     meta.properties should contain key DeltaSourcePolicy.Property
     val catalog = spark.sessionState.catalog
     catalog.getTableMetadata(name).tableType shouldBe CatalogTableType.EXTERNAL
-    catalog.dropTable(name, ignoreIfNotExists = false, purge = false)
-    catalog.tableExists(name) shouldBe false
+    catalog.tableExists(TableIdentifier("oir_parent")) shouldBe false
     sql("DELETE FROM oir_src WHERE k = 1 AND v = 7")
     sql("INSERT INTO oir_src VALUES (2, 9), (3, 6)")
-    val query = spark.sql(meta.querySql).queryExecution.analyzed
-    val profile = RefreshProfile.start(spark, "oir_child", RefreshProfile.Mode.Refresh)
+    val query   = spark.sql(meta.querySql).queryExecution.analyzed
+    val profile = RefreshProfile.start(spark, name.table, RefreshProfile.Mode.Refresh)
     val staging = new AgedCdf
     try {
       val result = DeltaInputRefresh.run(
@@ -38,12 +59,12 @@ class OwnedInnerReuseProbe extends IvmParitySpecBase("owned-inner-reuse-probe") 
         schemaDrift = (verdict, hint) => new IllegalStateException(s"$verdict $hint"),
         reviewed = None
       )
-      val actual = spark.read.format("delta").option("versionAsOf", result.meta.lastVersion).load(meta.location)
+      val actual   = spark.read.format("delta").option("versionAsOf", result.meta.lastVersion).load(meta.location)
       val expected = sql("SELECT k, MIN(v) AS lo, MAX(v) AS hi FROM oir_src GROUP BY k")
       actual.select("k", "lo", "hi").exceptAll(expected).count() shouldBe 0L
       expected.exceptAll(actual.select("k", "lo", "hi")).count() shouldBe 0L
       result.meta.lastVersion should be > meta.lastVersion
-      catalog.tableExists(name) shouldBe false
+      catalog.tableExists(TableIdentifier("oir_parent")) shouldBe false
     } finally {
       staging.release()
       profile.flush()
