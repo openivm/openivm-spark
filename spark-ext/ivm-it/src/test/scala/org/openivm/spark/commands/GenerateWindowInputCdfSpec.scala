@@ -129,15 +129,20 @@ class GenerateWindowInputCdfSpec extends IvmParitySpecBase("generate-window-inpu
                  | ON z.sku=q.sku AND z.day=q.day AND q.n=1),
                  | ranked AS (SELECT *, row_number() OVER (PARTITION BY k ORDER BY seen DESC, struct(*)) AS n
                  | FROM joined) SELECT k, sku, zone, day, seen, v FROM ranked WHERE n=1 SORT BY day""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-      s"REFRESH POLICY INCREMENTAL STRICT AS $body")
+    sql(
+      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $body"
+    )
     def check(): Unit = {
       refresh(view)
       assertMvCorrect(view, body)
     }
-    def appends: Int = RefreshProfileCatalog.scanAll(spark).count(r =>
-      r.viewName.endsWith(view) && r.stepName == "window_execution_scope" &&
-        r.detail.contains("scope=disjoint_input_slice"))
+    def appends: Int = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r =>
+        r.viewName.endsWith(view) && r.stepName == "window_execution_scope" &&
+          r.detail.contains("scope=disjoint_input_slice")
+      )
     sql("INSERT INTO gwi_cut_l VALUES ('fresh','x,x,y','new',1), ('fresh','x','new',2), (NULL,'y','new',3)")
     sql("INSERT INTO gwi_cut_r VALUES ('fresh','new',5), ('fresh','new',6), (NULL,'new',9)")
     check()

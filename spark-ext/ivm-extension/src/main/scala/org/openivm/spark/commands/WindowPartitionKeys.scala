@@ -4669,13 +4669,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     def repeatable(meta: MvMetadata): Boolean = RepairLimit.repeatable(meta, root)
 
     def disjointAppend: Option[(DataFrame, Seq[String])] = {
-      if (dry || feeds.size != 2 || sources.size() != 2 || extrema.nonEmpty ||
-          !before.readsOnlySnapshots || !cut.readsOnlySnapshots) return None
+      if (
+        dry || feeds.size != 2 || sources.size() != 2 || extrema.nonEmpty ||
+        !before.readsOnlySnapshots || !cut.readsOnlySnapshots
+      ) return None
       val unsorted = root.transformDown { case s: Sort if !s.global => s.child }
       def join(n: LogicalPlan): Option[Join] = n match {
         case j: Join if j.joinType == LeftOuter || j.joinType == Inner => Some(j)
-        case _: Project | _: Filter | _: SubqueryAlias => join(n.children.head)
-        case _ => None
+        case _: Project | _: Filter | _: SubqueryAlias                 => join(n.children.head)
+        case _                                                         => None
       }
       // A join operand must pass unchanged through every lower rank as a partition column.
       def origin(n: LogicalPlan, a: Attribute): Option[(String, String)] =
@@ -4684,24 +4686,29 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           def physical(p: LogicalPlan, v: Attribute): Option[String] = p match {
             case project: Project => WindowRankOne.atWindow(v, List(project)).flatMap(physical(project.child, _))
             case s: SubqueryAlias => physical(s.child, v)
-            case l: org.apache.spark.sql.execution.datasources.LogicalRelation if l.outputSet.contains(v) => Some(v.name)
+            case l: org.apache.spark.sql.execution.datasources.LogicalRelation if l.outputSet.contains(v) =>
+              Some(v.name)
             case _ => None
           }
           physical(n, a).map(sources.get(n) -> _)
-        } else n match {
-          case p: Project => WindowRankOne.atWindow(a, List(p)).flatMap(origin(p.child, _))
-          case w: Window if w.partitionSpec.exists(_.semanticEquals(a)) => origin(w.child, a)
-          case _: Generate | _: Filter | _: SubqueryAlias | _: Sort => origin(n.children.head, a)
-          case _ => None
-        }
+        } else
+          n match {
+            case p: Project => WindowRankOne.atWindow(a, List(p)).flatMap(origin(p.child, _))
+            case w: Window if w.partitionSpec.exists(_.semanticEquals(a)) => origin(w.child, a)
+            case _: Generate | _: Filter | _: SubqueryAlias | _: Sort     => origin(n.children.head, a)
+            case _                                                        => None
+          }
       for {
         ranked <- WindowRankOne.exposedOwners(unsorted)
         (w, keys) = ranked
         j <- join(w.child)
-        pairs = UnionRepairKeys.equalities(j, j.right).collect {
-          case (l: Attribute, r: Attribute, _) if j.left.outputSet.contains(l) =>
-            for (a <- origin(j.left, l); b <- origin(j.right, r) if a._1 != b._1) yield a -> b
-        }.flatten
+        pairs = UnionRepairKeys
+          .equalities(j, j.right)
+          .collect {
+            case (l: Attribute, r: Attribute, _) if j.left.outputSet.contains(l) =>
+              for (a <- origin(j.left, l); b <- origin(j.right, r) if a._1 != b._1) yield a -> b
+          }
+          .flatten
         if pairs.nonEmpty
         _ = validateRoot
         slice <- WindowAppendCut.select(spark, before, cut, pairs)
@@ -5399,22 +5406,33 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case None => ()
         }
       }
-      if (window && digestInserts && ordinal.isEmpty && !DeltaInputs.recordedPolicies(meta).values.exists(_.skip) &&
-          planner.repeatable(meta)) {
+      if (
+        window && digestInserts && ordinal.isEmpty && !DeltaInputs.recordedPolicies(meta).values.exists(_.skip) &&
+        planner.repeatable(meta)
+      ) {
         val appended = planner.disjointAppend.exists { case (slice, keys) =>
           val fresh = planner.stage(slice, "window_append_candidates", forWrite = true, measure = true)
-          val cols = keys.map(k => fresh.rows.col(DistinctPresence.quote(k)))
+          val cols  = keys.map(k => fresh.rows.col(DistinctPresence.quote(k)))
           val small = storedRows(head).exists(n => fresh.size < n * LeftJoinKeyedRepairGuard.MaxAffectedFraction)
-          if (!small || !UnionRepairKeys.matches(spark.emptyDataFrame, fresh.rows, table.schema) ||
-              !profile.timeStep("window_prior_key_probe") {
-                UnionRepairKeys.restrict(stored.select(keys.map(k => stored.col(DistinctPresence.quote(k))): _*),
-                  fresh.rows.select(cols: _*)).isEmpty
-              }) false
+          if (
+            !small || !UnionRepairKeys.matches(spark.emptyDataFrame, fresh.rows, table.schema) ||
+            !profile.timeStep("window_prior_key_probe") {
+              UnionRepairKeys
+                .restrict(
+                  stored.select(keys.map(k => stored.col(DistinctPresence.quote(k))): _*),
+                  fresh.rows.select(cols: _*)
+                )
+                .isEmpty
+            }
+          ) false
           else {
             verifyTarget()
             if (fresh.size > 0) CompactCdfWrite.appendSlice(sized(fresh.rows, fresh.bytes), meta)
-            profile.appendStep("window_execution_scope",
-              s"scope=disjoint_input_slice;changed_keys=${fresh.size};selected_rows=${fresh.size}", 0L)
+            profile.appendStep(
+              "window_execution_scope",
+              s"scope=disjoint_input_slice;changed_keys=${fresh.size};selected_rows=${fresh.size}",
+              0L
+            )
             true
           }
         }

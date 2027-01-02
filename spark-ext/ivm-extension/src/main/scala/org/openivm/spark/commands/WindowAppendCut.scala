@@ -15,12 +15,15 @@ private[commands] object WindowAppendCut {
     val paths = fresh.iterator.map(_.path).toSet
 
     def column(name: String): Option[Attribute] =
-      head.schema.fields.find(f => f.name == name && CharVarcharUtils.getRawType(f.metadata).isEmpty)
+      head.schema.fields
+        .find(f => f.name == name && CharVarcharUtils.getRawType(f.metadata).isEmpty)
         .map(f => AttributeReference(f.name, f.dataType)())
 
     private lazy val stats = SparkDeltaStatsService.fileStat(fresh.head)
     def hint(name: String): Option[String] =
-      fresh.head.partitionValues.get(name).filter(_ != null)
+      fresh.head.partitionValues
+        .get(name)
+        .filter(_ != null)
         .orElse(stats.minValues.get(name).filter(v => stats.maxValues.get(name).contains(v)))
         .filter(_.length <= 128)
 
@@ -29,14 +32,14 @@ private[commands] object WindowAppendCut {
     def separated(a: Attribute, v: Literal): Boolean = {
       def files(p: Expression) = head.filesForScan(Seq(p)).files.iterator.map(_.path)
       files(EqualTo(a, v)).forall(paths) &&
-        !files(Or(IsNull(a), Or(LessThan(a, v), GreaterThan(a, v)))).exists(paths)
+      !files(Or(IsNull(a), Or(LessThan(a, v), GreaterThan(a, v)))).exists(paths)
     }
   }
 
   private def literal(text: String, typ: DataType): Option[Literal] = typ match {
-    case StringType => Some(Literal(text))
+    case StringType  => Some(Literal(text))
     case IntegerType => scala.util.Try(Literal(text.toInt)).toOption
-    case LongType => scala.util.Try(Literal(text.toLong)).toOption
+    case LongType    => scala.util.Try(Literal(text.toLong)).toOption
     case DateType =>
       scala.util.Try(Literal(Math.toIntExact(java.time.LocalDate.parse(text).toEpochDay), DateType)).toOption
     case _ => None
@@ -48,33 +51,42 @@ private[commands] object WindowAppendCut {
       cut: CdfCreateSnapshots.Captured,
       pairs: Seq[(Field, Field)]
   ): Option[CdfCreateSnapshots.Captured] = {
-    if (cut.sources.size != 2 || cut.sources.map(_.dataPath).distinct.size != 2 ||
-        before.identities != cut.identities) return None
+    if (
+      cut.sources.size != 2 || cut.sources.map(_.dataPath).distinct.size != 2 ||
+      before.identities != cut.identities
+    ) return None
     def files(head: Snapshot): Option[Seq[AddFile]] =
-      head.checksumOpt.flatMap(c => c.allFiles.filter(_.size == c.numFiles)).orElse {
-        LockedDeltaScan.committedFiles(head, spark.sessionState.conf, whole = true)
-      }.orElse {
-        val read = head.allFiles.take(MaxFiles + 1)
-        if (read.length <= MaxFiles) Some(read.toIndexedSeq) else None
-      }
+      head.checksumOpt
+        .flatMap(c => c.allFiles.filter(_.size == c.numFiles))
+        .orElse {
+          LockedDeltaScan.committedFiles(head, spark.sessionState.conf, whole = true)
+        }
+        .orElse {
+          val read = head.allFiles.take(MaxFiles + 1)
+          if (read.length <= MaxFiles) Some(read.toIndexedSeq) else None
+        }
     val sides = cut.sources.map { source =>
-      val log = cut.verifiedLog(spark, source)
-      val head = StatementSnapshots.at(log, source.version)
+      val log   = cut.verifiedLog(spark, source)
+      val head  = StatementSnapshots.at(log, source.version)
       val prior = StatementSnapshots.at(log, before.versions(source.name))
-      if (head.version != source.version || prior.version != before.versions(source.name) ||
-          prior.metadata != head.metadata || head.metadata.id != source.tableId || prior.protocol != head.protocol ||
-          head.numOfFiles > MaxFiles || head.numOfFiles <= prior.numOfFiles ||
-          head.metadata.configuration.getOrElse("delta.columnMapping.mode", "none") != "none") return None
-      val old = files(prior).getOrElse(return None).toSet
+      if (
+        head.version != source.version || prior.version != before.versions(source.name) ||
+        prior.metadata != head.metadata || head.metadata.id != source.tableId || prior.protocol != head.protocol ||
+        head.numOfFiles > MaxFiles || head.numOfFiles <= prior.numOfFiles ||
+        head.metadata.configuration.getOrElse("delta.columnMapping.mode", "none") != "none"
+      ) return None
+      val old     = files(prior).getOrElse(return None).toSet
       val current = files(head).getOrElse(return None)
-      val fresh = current.filterNot(old)
-      if (old.isEmpty || fresh.isEmpty || !old.subsetOf(current.toSet) ||
-          current.map(_.path).distinct.size != current.size || current.exists(_.deletionVector != null) ||
-          fresh.iterator.map(f => BigInt(f.size)).sum * 2 >= head.sizeInBytes) return None
+      val fresh   = current.filterNot(old)
+      if (
+        old.isEmpty || fresh.isEmpty || !old.subsetOf(current.toSet) ||
+        current.map(_.path).distinct.size != current.size || current.exists(_.deletionVector != null) ||
+        fresh.iterator.map(f => BigInt(f.size)).sum * 2 >= head.sizeInBytes
+      ) return None
       source.name -> Side(head, fresh)
     }.toMap
     val found = pairs.exists { case ((l, ln), (r, rn)) =>
-      val left = sides(l)
+      val left  = sides(l)
       val right = sides(r)
       (for {
         a <- left.column(ln)
@@ -84,8 +96,9 @@ private[commands] object WindowAppendCut {
       } yield left.separated(a, v) && right.separated(b, v)).contains(true)
     }
     if (!found) None
-    else Some(cut.withInputs(sides.map { case (name, side) =>
-      name -> (() => side.head.deltaLog.createDataFrame(side.head, side.fresh.toList, isStreaming = false))
-    }))
+    else
+      Some(cut.withInputs(sides.map { case (name, side) =>
+        name -> (() => side.head.deltaLog.createDataFrame(side.head, side.fresh.toList, isStreaming = false))
+      }))
   }
 }
