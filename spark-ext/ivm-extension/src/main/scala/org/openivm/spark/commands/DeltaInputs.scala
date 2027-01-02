@@ -3688,7 +3688,9 @@ private[commands] object DeltaInputs extends Logging {
       retracting = retracting,
       appendFiles =
         if (
-          recomputes && !resume && !sampleFull && !rewriteProjection &&
+          (recomputes || (program.plan.refreshType == RefreshTypeCode.WindowPartition &&
+            old.size == 1 && old.values.forall(p => !p.rule.policy.skip))) &&
+          !resume && !sampleFull && !rewriteProjection &&
           changes.values.forall(_.onlyNewFiles)
         ) Some(changes)
         else None,

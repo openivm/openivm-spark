@@ -121,6 +121,26 @@ class AppendStateRecoverySpec extends StrictRefreshLagSpecBase("append-state-rec
     recovered(feed, "ranked", recorded)
   }
 
+  it("replays an ordinary rank append after losing its target publication") {
+    val input = "asro_ev"
+    val view  = "asro_mv"
+    sql(s"CREATE TABLE $input (k STRING, seq INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $input VALUES ('a', 1, 1), ('b', 1, 2)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS ${ranked(s"$input WITH ('changeFeedMode'='log')")}"
+    )
+    val recorded = meta(view).lastVersion
+    sql(s"INSERT INTO $input VALUES ('a', 2, 3), ('c', 1, 4)")
+    losePublication(view)
+    commits(view, recorded).map(_._1).headOption shouldBe Some("MERGE")
+    crashStart()
+    sql(s"INSERT INTO $input VALUES ('a', 1, 9), ('c', 2, 5)")
+    refreshMv(view)
+    assertMvCorrect(view, ranked(input))
+    meta(view).lastVersion shouldBe mvDataVersion(view)
+  }
+
   it("recovers a lost refresh of per-key MAX_BY kept as summaries") {
     val feed     = new Feed("asrs", summarized)
     val recorded = lose(feed, "summarized")

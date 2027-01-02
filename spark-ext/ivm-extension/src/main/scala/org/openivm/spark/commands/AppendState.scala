@@ -68,14 +68,15 @@ import org.apache.spark.sql.functions.{
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{BinaryType, ByteType, IntegerType, LongType, ShortType, StringType}
 import org.apache.spark.storage.StorageLevel
-import org.openivm.spark.common.{FeatureGate, RefreshTypeCode, TempViewSql}
+import org.openivm.spark.common.{FeatureGate, FloatingPointBits, MvProjectionSource, RefreshTypeCode, TempViewSql}
 
 import java.util.UUID
 import scala.util.Try
 
-/** Refreshes a view whose every input skips change commits from the view's own rows or kept state (#522).
+/** Refreshes a view from its own rows or kept state. Inputs that skip change commits can use this path (#522);
+  * so can a rank-one view over a single ordinary Delta input with a proven file-only append cut.
   *
-  * Between resets such an input only grows: a refresh's accepted rows are those its view last read plus the rows its
+  * In either case the ready input only grew: the refresh's accepted rows are those its view last read plus the rows its
   * feed appended. When the view keeps the first row of each partition of a `ROW_NUMBER`, or groups counts, integral
   * sums and extremes, over projections, filters and `UNION ALL` of those inputs, each key the appends reach takes its
   * new row from its stored row and the appended rows alone. One `MERGE` inserts a new key,
@@ -110,6 +111,7 @@ private[commands] object AppendState extends Logging {
   private sealed trait Term
   private final case class Stored(column: String)              extends Term
   private final case class Struct(fields: Seq[(String, Term)]) extends Term
+  private final case class RawBits(value: Term)                extends Term
 
   /** A view this path maintains, and the stored columns that identify a key. */
   private sealed trait Shape {
@@ -158,14 +160,15 @@ private[commands] object AppendState extends Logging {
     * `plan`'s.
     */
   def changes(plan: Plan, definition: LogicalPlan, input: Inputs, target: Snapshot): Option[Update] = {
-    val sources = input.meta.sourceTables
+    val sources  = input.meta.sourceTables
+    val skipping = sources.forall(s => input.policies.get(s).exists(_.skip))
+    val ordinary = plan.refreshType == RefreshTypeCode.WindowPartition && sources.size == 1 &&
+      sources.exists(s => input.policies.get(s).exists(p => !p.skip)) &&
+      input.regional && input.rowsProven && input.appended.nonEmpty
     // Clock windows keep their own state of skipping inputs, and other plans read no input whole.
     val keyed =
       plan.refreshType == RefreshTypeCode.WindowPartition || plan.refreshType == RefreshTypeCode.GroupRecompute
-    if (
-      !keyed || input.batches.isEmpty || sources.isEmpty ||
-      !sources.forall(s => input.policies.get(s).exists(_.skip))
-    ) return None
+    if (!keyed || input.batches.isEmpty || sources.isEmpty || !(skipping || ordinary)) return None
     val spark = input.spark
     val chosen = for {
       _ <- check(FeatureGate.appendStateEnabled(spark), "disabled")
@@ -179,15 +182,19 @@ private[commands] object AppendState extends Logging {
         .toRight("plan")
       clocked    = EvaluationClock.dependsOn(query)
       maintained = if (clocked) plan.frozen else query
+      _        <- check(skipping || !clocked, "clock")
       _        <- check(!EvaluationClock.dependsOn(maintained), "clock")
       _        <- check(tieFree(input, query), "tie_dependent")
       sourceOf <- WindowRefreshSources.resolve(spark, sources).toRight("ambiguous_inputs")
-      shape    <- shaped(spark, maintained, sourceOf, FeatureGate.appendStateSummariesEnabled(spark))
+      shape <-
+        if (skipping) shaped(spark, maintained, sourceOf, FeatureGate.appendStateSummariesEnabled(spark))
+        else analyze(maintained, sourceOf)
+      _ <- check(skipping || shape.isInstanceOf[Ranked], "not_ranked")
       _ <- check(!clocked || (shape.isInstanceOf[Ranked] && CalendarRanking.winnersSurvive(plan, input)), "clock")
       // A retained copy already supports keyed repair; a cold summary would aggregate its entire history instead.
       _     <- check(!shape.isInstanceOf[Summarized] || !input.policies.values.exists(_.retainedCopy), "retained_copy")
       write <- prepared(input, shape, sourceOf, target)
-    } yield (shape, write, !clocked && shape.isInstanceOf[Kept])
+    } yield (shape, write, skipping && !clocked && shape.isInstanceOf[Kept])
     chosen match {
       case Left(reason) =>
         record(input, mapper.createObjectNode().put("applied", false).put("reason", reason))
@@ -416,7 +423,7 @@ private[commands] object AppendState extends Logging {
         val fields = s.valExprs.flatMap(term(_, stored, derived))
         if (names.size == s.nameExprs.size && fields.size == s.valExprs.size) Some(Struct(names.zip(fields)))
         else None
-      case _ => None
+      case other => FloatingPointBits.input(other).flatMap(term(_, stored, derived)).map(RawBits)
     }
 
   private def ranked(
@@ -607,13 +614,23 @@ private[commands] object AppendState extends Logging {
   ): Either[String, LogicalPlan] = {
     val resolver = input.spark.sessionState.conf.resolver
     val feeds = input.batches.groupBy(_.baseTable).map { case (name, batches) =>
-      val rows = batches.map(input.read).reduce(_.unionByName(_))
-      val appends = rows
-        .where(
-          when(NetProjection.changeWeight === 1, lit(true))
-            .otherwise(raise_error(lit(s"A change of append-only input $name is not an append")))
-        )
-        .drop("_change_type")
+      val appends = input.appended.filter(_ => input.policies.get(name).exists(p => !p.skip)) match {
+        case Some(read) =>
+          val rows = batches.map(read).reduce(_.unionByName(_))
+          val source = input.pinned.sources.find(_.name == name).getOrElse {
+            throw new IllegalStateException(s"No captured source for append-only input $name")
+          }
+          MvProjectionSource.project(rows, source.schema, names = MvProjectionSource.outputNames(input.spark, name))
+        case None =>
+          batches
+            .map(input.read)
+            .reduce(_.unionByName(_))
+            .where(
+              when(NetProjection.changeWeight === 1, lit(true))
+                .otherwise(raise_error(lit(s"A change of append-only input $name is not an append")))
+            )
+            .drop("_change_type")
+      }
       name -> appends.queryExecution.analyzed
     }
     val rebound = AppendOnlyProjection.rewriteInputs(plan, allowUnion = true) { leaf =>
@@ -646,7 +663,8 @@ private[commands] object AppendState extends Logging {
   private def column(side: String, name: String): String = s"$side.${quote(name)}"
 
   private def rendered(term: Term, side: String): String = term match {
-    case Stored(name) => column(side, name)
+    case Stored(name)   => column(side, name)
+    case RawBits(value) => s"${FloatingPointBits.FunctionName}(${rendered(value, side)})"
     case Struct(fields) =>
       fields
         .map { case (name, value) => s"${Literal(name).sql}, ${rendered(value, side)}" }
