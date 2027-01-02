@@ -234,6 +234,52 @@ class ClockWindowClockDeltaSkippedSpec extends IvmParitySpecBase("clock-window-c
     regional(refreshBoth(hours(5)))
   }
 
+  it("expires rows by a column the view shows while a bound on one it hides moves as well") {
+    val tables = Seq("cwcdk_hid_a", "cwcdk_hid_b")
+    tables.foreach(t => sql(s"CREATE TABLE $t (id STRING, logged_at TIMESTAMP, taken_at TIMESTAMP) USING DELTA"))
+    def add(table: String)(rows: (String, Double, Double)*): Unit = {
+      def at(h: Double) = s"TIMESTAMP '${instant.format(hours(h))}'"
+      sql(s"INSERT INTO $table VALUES ${rows.map { case (id, l, t) => s"('$id', ${at(l)}, ${at(t)})" }.mkString(", ")}")
+    }
+    val inputs = tables.map { t =>
+      s"SELECT id, logged_at FROM $t WHERE taken_at >= DATE_TRUNC('HOUR', CURRENT_TIMESTAMP()) - INTERVAL 96 HOURS"
+    }
+    // The second input keeps fewer hours of the shown column than the view, whose floor must not become its own.
+    val body =
+      s"""SELECT id, logged_at FROM (
+         |  ${inputs.head} UNION ALL
+         |  ${inputs.last} AND logged_at >= DATE_TRUNC('HOUR', CURRENT_TIMESTAMP()) - INTERVAL 10 HOURS
+         |) r
+         |WHERE logged_at >= DATE_TRUNC('HOUR', CURRENT_TIMESTAMP()) - INTERVAL 72 HOURS
+         |  AND logged_at <= CURRENT_TIMESTAMP()""".stripMargin
+    // A row is taken in after it is logged, unless the clock of what logged it runs ahead.
+    add(tables.head)(("old", -72, -71), ("mate", -10, -9.9), ("ahead", -10, -95), ("ahead", -10, -95))
+    add(tables.head)(("alone", -12, -95), ("later", 1.5, -2))
+    add(tables.last)(("mate", -10, -9), ("fresh", -1, -0.9))
+    EvaluationClock.withFixedClock(T0) {
+      sql(
+        s"CREATE MATERIALIZED VIEW cwcdk_hid_v TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS $body"
+      ).collect()
+    }
+    def expire(n: Double): String = {
+      val id = EvaluationClock.withFixedClock(hours(n)) {
+        sql(s"REFRESH MATERIALIZED VIEW cwcdk_hid_v EXPECT QUERY HASH '$hash' IF EXISTS").head().getString(4)
+      }
+      assertMvCorrect("cwcdk_hid_v", frozen(body, hours(n)))
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(r => r.stepName -> r.detail).toMap
+      steps.getOrElse("clock_window_range_expiry", steps.getOrElse("clock_window_region_skipped", "none"))
+    }
+    add(tables.head)(("new", 0.5, 0.6))
+    // The second input's own floor passes its "mate", at a time that rows of the first input keep.
+    expire(1) should endWith("inputs=1;redecided=1")
+    // The hidden bound passes "alone" and both copies of "ahead", whose time the first "mate" shares.
+    add(tables.last)(("new", 1.2, 1.3))
+    add(tables.head)(("late", -12, 1.4))
+    expire(2) should endWith("redecided=2")
+    expire(3) should endWith("redecided=0")
+  }
+
   it("stays exact when the clock steps back less than a day, rewriting the rows the window admits again") {
     val feeds = new Feeds("cwcdk_back", 2)
     val view  = "cwcdk_back_v"
@@ -245,14 +291,14 @@ class ClockWindowClockDeltaSkippedSpec extends IvmParitySpecBase("clock-window-c
     regional(feeds.refresh(view, hours(40)))
   }
 
-  it("recomputes the view when its month bound moves, and rewrites regions inside a month") {
+  it("expires rows when a month bound moves with the hour window, and rewrites regions inside a month") {
     val TM    = Instant.parse("2026-03-31T22:30:00Z")
     val feeds = new Feeds("cwcdk_mon", 2, TM)
     val view  = "cwcdk_mon_v"
     feeds.seed()
     feeds.create(view, TM)
     regional(feeds.refresh(view, hours(1, TM)))
-    whole(feeds.refresh(view, hours(2, TM))) should include("decides no column")
+    feeds.refresh(view, hours(2, TM)).keySet should contain("clock_window_range_expiry")
     feeds.append(0, Seq(feeds.row(0, "april", hours(2.5, TM))))
     feeds.refresh(view, hours(3, TM)).keySet should contain("clock_window_range_expiry")
   }

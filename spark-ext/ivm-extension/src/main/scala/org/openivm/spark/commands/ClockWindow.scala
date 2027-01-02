@@ -1231,16 +1231,21 @@ private[commands] object ClockWindow extends PredicateHelper {
             // or a refresh of this build wrote; otherwise the whole view is compared, and the region tells the rows its
             // changes reach from stored rows that were wrong (#597). The whole-view write compares with the table's
             // head, so it stays exact after a region attempt that failed past its commit.
-            val written = area.filterOrElse(_ => input.rowsProven, Unproven).flatMap { bounded =>
-              try
-                if (ClockDelta.write(input.spark, input.meta, recomputed, bounded, input.profile))
-                  scala.util.Right(())
-                else scala.util.Left("the stored rows cannot be compared exactly")
-              catch {
-                case NonFatal(failure) =>
-                  scala.util.Left(s"the region write failed (${failure.getClass.getSimpleName})")
-              }
-            }
+            val written =
+              // A bound that moved on a column the view hides is in no region, but may leave the view's own floor to
+              // expire its rows.
+              if (area.isLeft && expired(input, from, freeze(spark, admission.plan, from))) scala.util.Right(())
+              else
+                area.filterOrElse(_ => input.rowsProven, Unproven).flatMap { bounded =>
+                  try
+                    if (ClockDelta.write(input.spark, input.meta, recomputed, bounded, input.profile))
+                      scala.util.Right(())
+                    else scala.util.Left("the stored rows cannot be compared exactly")
+                  catch {
+                    case NonFatal(failure) =>
+                      scala.util.Left(s"the region write failed (${failure.getClass.getSimpleName})")
+                  }
+                }
             written.left.foreach { reason =>
               input.profile.appendStep("clock_window_region_skipped", s"reason=$reason", 0L)
               val outside = area.toOption.filterNot(_ => input.rowsProven)
@@ -1261,10 +1266,15 @@ private[commands] object ClockWindow extends PredicateHelper {
       )
     }
 
+    private def clockDelta(input: ClockedCdf.Inputs): Boolean = FeatureGate.clockWindowClockDeltaEnabled(spark) &&
+      recordedZone(input.meta.properties).contains(spark.sessionState.conf.sessionLocalTimeZone)
+
+    private def expired(input: ClockedCdf.Inputs, from: Long, was: Option[LogicalPlan] = None): Boolean =
+      clockDelta(input) && admission.delta.toOption.exists(ClockDelta.expire(input, _, frozen, was, from, micros))
+
     private def signedOrCompare(input: ClockedCdf.Inputs)(compare: => Unit): () => Unit = () => {
-      val from = DateTimeUtils.instantToMicros(input.previous)
-      val enabled = FeatureGate.clockWindowClockDeltaEnabled(spark) &&
-        recordedZone(input.meta.properties).contains(spark.sessionState.conf.sessionLocalTimeZone)
+      val from    = DateTimeUtils.instantToMicros(input.previous)
+      val enabled = clockDelta(input)
       val signed =
         if (!enabled) None
         else
@@ -1281,9 +1291,9 @@ private[commands] object ClockWindow extends PredicateHelper {
           write(spark, input.meta, rows, input.profile)
           val change = if (input.batches.isEmpty) "unchanged_source" else "changed_source"
           input.profile.appendStep(step, change, 0L)
-        case None if enabled && admission.delta.toOption.exists(ClockDelta.expire(input, _, frozen, from, micros)) => ()
-        case None if enabled && slideProjection(input)                                                             => ()
-        case None => compare
+        case None if expired(input, from)              => ()
+        case None if enabled && slideProjection(input) => ()
+        case None                                      => compare
       }
     }
 

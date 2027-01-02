@@ -686,8 +686,18 @@ private[commands] object ClockDelta extends PredicateHelper {
   /** A moving floor on the stored timestamp removes every copy below it. A moving ceiling admits the
     * current cut above the old ceiling, including previously future rows. Only appended input rows
     * can contribute inside the overlap, so these two insert bags are disjoint.
+    *
+    * Another bound that moved, such as one on a column the view hides, rarely decides a row inside the overlap. Given
+    * `was`, the plan at `from`, the timestamps of the rows it does decide are replaced as a whole.
     */
-  def expire(input: ClockedCdf.Inputs, shape: Shape, frozen: LogicalPlan, from: Long, to: Long): Boolean = {
+  def expire(
+      input: ClockedCdf.Inputs,
+      shape: Shape,
+      frozen: LogicalPlan,
+      was: Option[LogicalPlan],
+      from: Long,
+      to: Long
+  ): Boolean = {
     val spark   = input.spark
     val appends = input.appended.getOrElse(return false)
     if (
@@ -698,7 +708,7 @@ private[commands] object ClockDelta extends PredicateHelper {
     ) return false
     val head = input.calendarFeedTarget.getOrElse(return false)
     if (head.version != input.meta.lastVersion || !ExactTextCdf.losslessGroupLoad(spark, frozen, head)) return false
-    val (key, lower, ceiling) = expiryBounds(spark, shape, from, to).getOrElse(return false)
+    val (key, lower, ceiling, others) = expiryBounds(spark, shape, from, to).getOrElse(return false)
     if (lower.isEmpty && input.batches.isEmpty) return false
     if (!frozen.output.exists(a => a.exprId == key.exprId && a.name == key.name)) return false
     val name    = quote(key.name)
@@ -707,18 +717,33 @@ private[commands] object ClockDelta extends PredicateHelper {
     if (active.size != input.batches.size || active.values.exists(!_.hasBaseline) || !active.keySet.subsetOf(drivers))
       return false
     val late = appendedRows(input, frozen, drivers, active, appends).getOrElse(return false)
+    val decided =
+      if (!others) Nil
+      else {
+        val overlap = (lower.map(v => s"$name >= $v") ++ ceiling.map(v => s"$name <= $v")).mkString(" AND ")
+        val rows    = was.flatMap(redecided(spark, frozen, _, key, lower, ceiling)).getOrElse(return false)
+        val times = rows.toSeq.flatMap { some =>
+          val found = input.pinned.initialRows(spark, some).where(overlap).select(name).distinct()
+          found.limit(MaxRedecided + 1).collect().map(r => sqlLiteral(Literal.create(r.get(0), TimestampType)))
+        }
+        if (times.size > MaxRedecided || times.exists(_.isEmpty)) return false
+        times.flatten
+      }
+    val within  = if (decided.isEmpty) "false" else s"$name IN (${decided.mkString(", ")})"
+    val current = input.pinned.initialRows(spark, frozen)
+    val arrived = if (decided.isEmpty) late else late.where(s"NOT ($within)").union(current.where(within))
     val inserts = ceiling match {
       case Some(old) =>
-        val fresh = input.pinned.initialRows(spark, frozen).where(s"$name > $old")
-        if (active.isEmpty) fresh else fresh.union(late.where(s"$name <= $old"))
-      case None => late
+        val fresh = current.where(s"$name > $old")
+        if (active.isEmpty && decided.isEmpty) fresh else fresh.union(arrived.where(s"$name <= $old"))
+      case None => arrived
     }
     require(
       DeltaTableVersion.requireLatest(spark, input.meta.location) == head.version,
       "Clock-window target changed after its rows were proven"
     )
     // Within an hour a truncated floor can stay fixed while the ceiling advances.
-    if (lower.isEmpty) {
+    if (lower.isEmpty && decided.isEmpty) {
       inserts.write
         .format("delta")
         .mode("append")
@@ -737,25 +762,106 @@ private[commands] object ClockDelta extends PredicateHelper {
       inserts.write
         .format("delta")
         .mode("overwrite")
-        .option("replaceWhere", s"$name < ${lower.get}")
+        .option("replaceWhere", (lower.map(v => s"$name < $v") ++ Some(within).filter(_ => decided.nonEmpty)).mkString(" OR "))
         .option("partitionOverwriteMode", "static")
         .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit))
         .save(input.meta.location)
     }
     input.profile.appendStep("clock_window_region", s"range_expiry=$name", 0L)
-    input.profile.appendStep("clock_window_range_expiry", s"column=$name;inputs=${active.size}", 0L)
+    input.profile.appendStep(
+      "clock_window_range_expiry",
+      s"column=$name;inputs=${active.size}" + (if (others) s";redecided=${decided.size}" else ""),
+      0L
+    )
     true
   }
 
+  private val MaxRedecided = 1000
+
+  /** The rows of `now`, this refresh's plan, that a clock value which moved since `was`, the last one's, decides
+    * differently in a filter, other than as the floor `lower` or the last `ceiling` of the view's column `key`. They may
+    * be more than such rows, never fewer. None where anything else differs, and Some(None) where no such value moved.
+    */
+  private def redecided(
+      spark: SparkSession,
+      now: LogicalPlan,
+      was: LogicalPlan,
+      key: Expression,
+      lower: Option[String],
+      ceiling: Option[String]
+  ): Option[Option[LogicalPlan]] = {
+    def below(a: LogicalPlan, b: LogicalPlan, k: Expression) = redecided(spark, a, b, k, lower, ceiling)
+    // The clock is bound, so a value computed from it alone is fixed.
+    def fixed(e: Expression) =
+      valueAt(spark, e, spark.sessionState.conf.sessionLocalTimeZone, 0L).filter(_ != null).map(Literal(_, e.dataType))
+    def onKey(a: Expression, b: Expression) = (a, b) match {
+      case (GreaterThanOrEqual(k, v), _: GreaterThanOrEqual) =>
+        k.semanticEquals(key) && lower.nonEmpty && fixed(v).flatMap(sqlLiteral) == lower
+      case (_: LessThanOrEqual, LessThanOrEqual(k, v)) =>
+        k.semanticEquals(key) && ceiling.nonEmpty && fixed(v).flatMap(sqlLiteral) == ceiling
+      case _ => false
+    }
+    // Both compare the same value, so neither is null for a row the other admits.
+    def flips(a: Expression, b: Expression): Option[Expression] = (a, b) match {
+      case (x: BinaryComparison, y: BinaryComparison)
+          if x.getClass == y.getClass && x.left.fastEquals(y.left) && x.left.deterministic &&
+            fixed(x.right).nonEmpty && fixed(y.right).nonEmpty =>
+        Some(Or(And(x, Not(y)), And(y, Not(x))))
+      case _ => None
+    }
+    (now, was) match {
+      case _ if now.fastEquals(was) => Some(None)
+      case (p: Project, q: Project) if p.projectList == q.projectList && key.references.subsetOf(p.outputSet) =>
+        below(p.child, q.child, UnionRepairKeys.through(key, p.output, p.projectList))
+          .map(_.map(rows => p.copy(child = rows)))
+      case (a: SubqueryAlias, b: SubqueryAlias) => below(a.child, b.child, key).map(_.map(c => a.copy(child = c)))
+      case (v: View, w: View)                   => below(v.child, w.child, key).map(_.map(c => v.copy(child = c)))
+      case (_: Filter, _: Filter) =>
+        // The bounds of the whole view are pushed beside those of each input.
+        def stack(node: LogicalPlan): (Seq[Expression], LogicalPlan) = node match {
+          case Filter(condition, child) => stack(child) match { case (more, rows) => (conjuncts(condition) ++ more, rows) }
+          case rows                     => (Nil, rows)
+        }
+        val ((mine, rows), (theirs, before)) = (stack(now), stack(was))
+        val (kept, moved) = mine.zip(theirs).partition { case (a, b) => a.fastEquals(b) || onKey(a, b) }
+        val flipped       = moved.map { case (a, b) => flips(a, b) }
+        if (mine.size != theirs.size || flipped.exists(_.isEmpty)) None
+        else
+          below(rows, before, key).flatMap {
+            case inner if moved.isEmpty => Some(inner.map(Filter(mine.reduce(And), _)))
+            case None => Some(Some(Filter((kept.map(_._1) :+ flipped.flatten.reduce(Or)).reduce(And), rows)))
+            case _    => None
+          }
+      case (u: Union, v: Union) if u.children.size == v.children.size =>
+        val parts =
+          u.children.zip(v.children).map { case (a, b) =>
+            below(a, b, UnionRepairKeys.through(key, u.output, a.output))
+          }
+        if (parts.exists(_.isEmpty)) None
+        else if (parts.flatten.forall(_.isEmpty)) Some(None)
+        else
+          Some(Some(u.copy(children = parts.flatten.zip(u.children).map { case (rows, child) =>
+            rows.getOrElse(LocalRelation(child.output))
+          })))
+      case (j: Join, k: Join)
+          if (j.joinType == LeftOuter || j.joinType == Inner) && j.copy(left = k.left).fastEquals(k) &&
+            key.references.subsetOf(j.left.outputSet) =>
+        below(j.left, k.left, key).map(_.map(rows => j.copy(left = rows)))
+      case _ => None
+    }
+  }
+
+  // The timestamp whose bounds moved, its new floor, its old ceiling, and whether any other clock value moved.
   private def expiryBounds(
       spark: SparkSession,
       shape: Shape,
       from: Long,
       to: Long
-  ): Option[(Attribute, Option[String], Option[String])] = {
+  ): Option[(Attribute, Option[String], Option[String], Boolean)] = {
     val zone    = spark.sessionState.conf.sessionLocalTimeZone
     var floor   = Option.empty[(Attribute, String)]
     var ceiling = Option.empty[(Attribute, String)]
+    var others  = false
     val sites   = shape.sites.iterator
     while (sites.hasNext) {
       val site   = sites.next()
@@ -763,23 +869,21 @@ private[commands] object ClockDelta extends PredicateHelper {
       val before = valueAt(spark, site.value, zone, from).getOrElse(return None)
       val after  = valueAt(spark, site.value, zone, to).getOrElse(return None)
       if (!Try(same(before, after, kind)).getOrElse(false)) {
-        if (
-          !site.fact || !site.spine || kind != TimestampType || before == null || after == null ||
-          LessThan(Literal(before, kind), Literal(after, kind)).eval() != true
-        ) return None
+        val rises = site.fact && site.spine && kind == TimestampType && before != null && after != null &&
+          LessThan(Literal(before, kind), Literal(after, kind)).eval() == true
         site.compared match {
-          case Some((Ge, a: Attribute)) if floor.isEmpty && a.dataType == TimestampType =>
+          case Some((Ge, a: Attribute)) if rises && floor.isEmpty && a.dataType == TimestampType =>
             floor = Some(a -> sqlLiteral(Literal(after, kind)).getOrElse(return None))
-          case Some((Le, a: Attribute)) if ceiling.isEmpty && a.dataType == TimestampType =>
+          case Some((Le, a: Attribute)) if rises && ceiling.isEmpty && a.dataType == TimestampType =>
             ceiling = Some(a -> sqlLiteral(Literal(before, kind)).getOrElse(return None))
-          case _ => return None
+          case _ => others = true
         }
       }
     }
     floor match {
       case Some((key, lower)) if ceiling.forall(_._1.exprId == key.exprId) =>
-        Some((key, Some(lower), ceiling.map(_._2)))
-      case None => ceiling.map { case (key, old) => (key, None, Some(old)) }
+        Some((key, Some(lower), ceiling.map(_._2), others))
+      case None => ceiling.map { case (key, old) => (key, None, Some(old), others) }
       case _    => None
     }
   }
