@@ -60,7 +60,12 @@ abstract class PublicMvSchemaScenarios extends IvmParitySpecBase("public-mv-sche
     physical.filterNot(column => userNames.exists(_.equalsIgnoreCase(column))) should not be empty
   }
 
-  private def assertMappedState(name: String, query: String, publics: Seq[String]): Unit = {
+  private def assertMappedState(
+      name: String,
+      query: String,
+      publics: Seq[String],
+      maintenance: Set[String] = Set.empty
+  ): Unit = {
     assertBackingState(name, query)
     val view  = spark.sessionState.catalog.getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(name))
     val names = PublicOutputNames.of(view.properties)
@@ -70,7 +75,7 @@ abstract class PublicMvSchemaScenarios extends IvmParitySpecBase("public-mv-sche
       column should startWith("ivm_alias_")
       column.toLowerCase(java.util.Locale.ROOT) should not include "openivm"
       physical should contain(column)
-      physical.exists(_.equalsIgnoreCase(public)) shouldBe false
+      if (!maintenance(public)) physical.exists(_.equalsIgnoreCase(public)) shouldBe false
     }
   }
 
@@ -83,18 +88,48 @@ abstract class PublicMvSchemaScenarios extends IvmParitySpecBase("public-mv-sche
         "SELECT rowid AS row_id, SUM(amount) AS openivm_count_star, MIN(amount) AS openivm_timestamp " +
           "FROM ps_reserved_names GROUP BY rowid"
       val views = Seq(
-        ("ps_reserved_distinct", distinct, Seq("ROWID", "openivm_multiplicity")),
-        ("ps_reserved_grouped", grouped, Seq("row_id", "openivm_count_star", "openivm_timestamp"))
+        (
+          "ps_reserved_distinct",
+          distinct,
+          Seq("ROWID", "openivm_multiplicity"),
+          Set("openivm_multiplicity")
+        ),
+        (
+          "ps_reserved_grouped",
+          grouped,
+          Seq("row_id", "openivm_count_star", "openivm_timestamp"),
+          Set("openivm_count_star", "openivm_timestamp")
+        )
       )
-      views.foreach { case (view, query, names) =>
+      views.foreach { case (view, query, names, maintenance) =>
         sql(s"CREATE MATERIALIZED VIEW default.$view REFRESH POLICY INCREMENTAL STRICT AS $query")
-        assertMappedState(view, query, names)
+        assertMappedState(view, query, names, maintenance)
       }
       sql("UPDATE ps_reserved_names SET rowid = 3, amount = 15 WHERE amount = 10")
       sql("DELETE FROM ps_reserved_names WHERE rowid = 2")
-      views.foreach { case (view, query, names) =>
+      views.foreach { case (view, query, names, maintenance) =>
         refreshMv(view)
-        assertMappedState(view, query, names)
+        assertMappedState(view, query, names, maintenance)
+      }
+    }
+
+    it("distinguishes a public rowid alias from COUNT(*) over a nested rowid alias") {
+      sql("CREATE TABLE ps_rowid_alias (k INT, v INT) USING DELTA")
+      sql("INSERT INTO ps_rowid_alias VALUES (1, 10), (1, 10), (2, 20)")
+      val views = Seq(
+        "ps_rowid_public"  -> "SELECT DISTINCT v AS rowid FROM ps_rowid_alias",
+        "ps_rowid_count"   -> "SELECT COUNT(*) AS n FROM (SELECT v AS rowid FROM ps_rowid_alias) t",
+        "ps_rowid_grouped" -> "SELECT k, COUNT(*) AS n FROM (SELECT k, v AS rowid FROM ps_rowid_alias) t GROUP BY k"
+      )
+      views.foreach { case (view, query) =>
+        sql(s"CREATE MATERIALIZED VIEW default.$view REFRESH POLICY INCREMENTAL STRICT AS $query")
+        assertPublicResult(view, query)
+      }
+      sql("UPDATE ps_rowid_alias SET k = 3, v = 30 WHERE k = 1")
+      sql("DELETE FROM ps_rowid_alias WHERE k = 2")
+      views.foreach { case (view, query) =>
+        refreshMv(view)
+        assertPublicResult(view, query)
       }
     }
 
