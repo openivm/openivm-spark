@@ -15920,15 +15920,16 @@ case class RefreshMaterializedViewCommand(
         }
       ) return applyBoundedCdf(cdfChangeBatches, "window_empty_input_skip") { () }
 
-      def recomputeDiffPlan(detail: String): Option[(DataFrame, StructType)] = {
+      def recomputeDiffPlan(detail: String, groupLoad: Option[String] = None): Option[(DataFrame, StructType)] = {
         val target = spark.read.format("delta").load(meta.location).schema
-        val physical =
+        val physical = groupLoad.getOrElse {
           if (
             target.fieldNames.contains("openivm_left_key") ||
             (meta.usesBackingDataTable && meta.refreshType == RefreshTypeCode.WindowPartition)
           )
             meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
           else meta.querySql
+        }
         profile
           .timeStep("recompute_diff_analysis", detail) {
             Try {
@@ -15938,6 +15939,8 @@ case class RefreshMaterializedViewCommand(
           }
           .filter { plan =>
             plan.output.map(a => a.name -> a.dataType) == target.fields.toSeq.map(f => f.name -> f.dataType) &&
+            (groupLoad.isEmpty || (CdfNetChangeGrouping.valueDetermined(plan) &&
+              Try(TieOrder.findings(spark, plan)).toOption.exists(_.isEmpty))) &&
             RecomputeDiff.supports(target) && MvDeterminism.varyingExpressions(plan).isEmpty &&
             !plan.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
           }
@@ -16045,10 +16048,15 @@ case class RefreshMaterializedViewCommand(
       def computed(
           costs: => Option[String],
           refused: => Boolean
-      ): Option[(String, DataFrame, StructType)] =
+      ): Option[(String, DataFrame, StructType)] = {
+        // A nullable SUM can store COUNT(input) beside the public columns. Replay CREATE's complete load.
+        lazy val groupLoad =
+          if (meta.usesBackingDataTable && strictGroup && refused && floatSums)
+            meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+          else None
         if (
           !((keyRepaired && requireCommittedCut) || compiledProgram) ||
-          (meta.usesBackingDataTable && !(partitionedWindow && repairInitialLoad.nonEmpty) &&
+          (meta.usesBackingDataTable && !(partitionedWindow && repairInitialLoad.nonEmpty) && groupLoad.isEmpty &&
             !spark.read.format("delta").load(meta.location).schema.fieldNames.contains("openivm_left_key")) ||
           filteredBackingCascade || policyChange.nonEmpty || preparedSourceAdvance.nonEmpty ||
           executionSnapshotPinsByQualified.nonEmpty || layoutBatches.nonEmpty || agedFeeds.nonEmpty ||
@@ -16068,8 +16076,9 @@ case class RefreshMaterializedViewCommand(
             if !floatSums || (refreshPinnedIdentities.isEmpty &&
               (refused || !meta.properties.contains(RepairLimit.RoundingProperty)))
             if Try(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery)).isSuccess
-            (rows, target) <- recomputeDiffPlan(detail)
+            (rows, target) <- recomputeDiffPlan(detail, groupLoad)
           } yield (detail, grid.fold(rows)(_.rows), target)
+      }
       def storedBytes: Option[Long] =
         DeltaTableVersion.deltaLogOption(spark, meta.location).map(log => SnapshotFacts.bytes(log.update()))
       // The repair of a grid is as compact as its load. A computation follows only one that took longer.
