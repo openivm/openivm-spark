@@ -140,6 +140,16 @@ Location checks include the target catalog's namespace and table inventory,
 even when it is not the current catalog. Overlapping locations and unreadable
 or location-opaque entries still prevent reservation or reclamation.
 
+### Delta snapshot replay
+
+Refresh execution keeps small Delta state replays at eight partitions. Larger
+replays scale from the existing checkpoint and log file sizes, targeting 8 MiB
+per partition and at most twice Spark's default parallelism (never below eight).
+This changes only the lazy Delta state-reconstruction exchange: version-only
+snapshot lookups do not trigger replay. An explicit session setting for
+`spark.databricks.delta.snapshotPartitions` takes precedence. The automatic
+setting is scoped to the refresh and is restored on failure as well as success.
+
 ### Delta source history after storage failover
 
 OpenIVM records the Delta commit fingerprint at each input cursor. If storage

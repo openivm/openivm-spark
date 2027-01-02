@@ -5,7 +5,7 @@ import org.openivm.spark.analyzer.SparkStrategyCompat
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.SparkPlan
-import org.openivm.spark.common.{ChangePropagationFactory, ExactDecimalAverage}
+import org.openivm.spark.common.{ChangePropagationFactory, ExactDecimalAverage, SnapshotReplayPartitions}
 
 /**
  * Entry point wired into Spark via `spark.sql.extensions`.
@@ -53,6 +53,7 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
         new NoOpRule
     }
     ext.injectOptimizerRule(session => new commands.RedundantWindowOrder(session))
+    ext.injectOptimizerRule(SnapshotReplayPartitions.rule)
     ext.injectOptimizerRule(session => new optimizer.RuntimeDeltaSizeRule(session))
     ext.injectOptimizerRule(session => new optimizer.DistinctJoinReductionRule(session))
     ext.injectOptimizerRule(session => new optimizer.DeltaFirstOuterJoinRule(session))
