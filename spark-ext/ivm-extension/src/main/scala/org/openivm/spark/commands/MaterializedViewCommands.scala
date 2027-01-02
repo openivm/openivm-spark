@@ -17081,6 +17081,7 @@ case class RefreshMaterializedViewCommand(
         materializedWindowAffectedView = None
       }
 
+      val registeredLogPresence = scala.collection.mutable.Map.empty[String, Boolean]
       val recomputed = CommandLocalState.withDmlBypassOrRecompute(reason => executeFull(reason)) {
         try {
           // Register a delta temp view for every source table.  Tables that have
@@ -17127,6 +17128,9 @@ case class RefreshMaterializedViewCommand(
                           val shared = sharedWindowChanges.collect {
                             case (batch, rows, _) if tableBatches == Seq(batch) => rows
                           }
+                          val exactRows = shared.orElse(
+                            tableBatches.collectFirst { case b: CdfChangeBatch => b }.flatMap(preparedChanges)
+                          )
                           val (_, coverage) = cdf.registerSourceDeltaWithCoverage(
                             spark,
                             qualTable,
@@ -17134,14 +17138,25 @@ case class RefreshMaterializedViewCommand(
                             tableBatches,
                             feedInput(qualTable),
                             inputCut.get(qualTable),
-                            shared.orElse(
-                              tableBatches.collectFirst { case b: CdfChangeBatch => b }.flatMap(preparedChanges)
-                            ),
+                            exactRows,
                             if (shared.isDefined) identity[DataFrame] else registeredNetImages(qualTable),
                             recordedRead.flatMap(_.get(qualTable))
                           )
                           if (partitionedWindow || strictGroup || projectedLayoutAllowed)
                             coverage.foreach(view => registeredCdfDeltaViews(view.batch) = view)
+                          if (
+                            exactRows.isEmpty && !upstreamBySource.contains(qualTable) &&
+                            !DeltaInputs.recordedPolicies(meta).values.exists(_.skip)
+                          )
+                            coverage.foreach { view =>
+                              val batch = view.batch
+                              for {
+                                proof <- checkedCdf.presence.get(batch)
+                                end   <- feedEnds.get(qualTable)
+                                if end.version == batch.endVersionInclusive && end.metadata.id == proof.tableId &&
+                                  end.deltaLog.dataPath.toString == proof.dataPath
+                              } registeredLogPresence(qualTable) = proof.hasRows
+                            }
                         case _ =>
                           val sql = propagation.registerSourceDeltaView(
                             spark,
@@ -17278,17 +17293,24 @@ case class RefreshMaterializedViewCommand(
                     false
                   )
               val unresolved = Vector.newBuilder[String]
-              val knownPresent = useStageStats && meta.sourceTables.exists { qualTable =>
-                StagingDeltaView.sourceHasRowsFromStats(spark, byTable.getOrElse(qualTable, Seq.empty)) match {
+              val knownPresent = meta.sourceTables.exists { qualTable =>
+                val fromLog = registeredLogPresence.get(qualTable)
+                val presence = fromLog.orElse {
+                  if (useStageStats)
+                    StagingDeltaView.sourceHasRowsFromStats(spark, byTable.getOrElse(qualTable, Seq.empty))
+                  else None
+                }
+                presence match {
                   case Some(hasRows) =>
-                    profile.appendStep("staged_delta_row_presence", s"source=$qualTable;has_rows=$hasRows", 0L)
+                    val step = if (fromLog.isDefined) "source_delta_log_presence" else "staged_delta_row_presence"
+                    profile.appendStep(step, s"source=$qualTable;has_rows=$hasRows", 0L)
                     hasRows
                   case None =>
                     unresolved += qualTable
                     false
                 }
               }
-              knownPresent || (if (useStageStats) unresolved.result() else meta.sourceTables).exists { qualTable =>
+              knownPresent || unresolved.result().exists { qualTable =>
                 profile.timeStep("source_delta_presence_scan", s"source=$qualTable") {
                   val deltaView = StagingDeltaView.deltaViewName(qualTable)
                   spark.sql(s"SELECT 1 FROM ${quoteCol(deltaView)} LIMIT 1").head(1).nonEmpty
