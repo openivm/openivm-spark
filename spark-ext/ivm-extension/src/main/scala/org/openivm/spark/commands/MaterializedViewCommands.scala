@@ -17670,12 +17670,15 @@ case class RefreshMaterializedViewCommand(
                                 .parse(spark, bound)
                                 .fold(TempViewSql.execute(spark, bound))(_.run(spark))
                             }
+                          // A statement that reads more than the session's shuffle partitions hold plans more of them.
+                          def sized() =
+                            ShuffleSizing.withSized(spark, ShuffleSizing.statementBytes(spark, bound))(execute())
                           val counted = CommandConcurrencyInjection.watchesLaterTargetWrites && writesTarget(sql)
                           if (counted && targetWritesExecuted > 0)
                             CommandConcurrencyInjection.maybePauseBeforeLaterTargetWrite()
                           val written =
-                            if (finalTargetWrite(stmtIdx, covers) && writesTarget(sql)) markFinal(execute())
-                            else execute()
+                            if (finalTargetWrite(stmtIdx, covers) && writesTarget(sql)) markFinal(sized())
+                            else sized()
                           if (counted) targetWritesExecuted += 1
                           written
                         }

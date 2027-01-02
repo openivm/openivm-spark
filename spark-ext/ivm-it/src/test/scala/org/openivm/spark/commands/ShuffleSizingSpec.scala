@@ -53,6 +53,8 @@ class ShuffleSizingSpec extends IvmParitySpecBase("shuffle-sizing") with CdfMode
     val planned = tasks(grouped("shs_large"))
     planned shouldBe 2
     sized("shs_large") should be > planned
+    val merge = "MERGE INTO shs_large t USING (SELECT k, v FROM shs_large) s ON t.k = s.k WHEN MATCHED THEN DELETE"
+    ShuffleSizing.conf(spark, ShuffleSizing.statementBytes(spark, merge)) should not be empty
   }
 
   it("keeps the plan of a statement whose input its shuffle partitions hold") {
