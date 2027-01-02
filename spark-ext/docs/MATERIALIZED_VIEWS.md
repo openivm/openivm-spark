@@ -4529,6 +4529,16 @@ including residual predicates. Already prepared inputs retain their execution
 boundaries; native codegen opt-outs still apply. Size limits, bounded collection
 and the shuffle fallback are unchanged.
 
+Inside engine batch statements, an admitted join can also spread a concentrated
+probe over the available cores. This uses completed adaptive-shuffle row and byte
+counts, including coalesced reader boundaries, rather than running an upstream
+join again to measure it. At least 1,048,576 rows and a reader larger than twice
+the target average are required; the target leaves about 65,536 rows per task.
+Only whole-reducer reads through deterministic projections are eligible. Local
+or already split shuffle reads, filters, unknown statistics and refused builds
+retain their existing execution. The `row-balanced probe partitions` metric
+reports when the extra round-robin shuffle is used.
+
 ## Concentrated range-join inputs
 
 A large Parquet row group can put nearly all rows in a few tasks even when Spark
