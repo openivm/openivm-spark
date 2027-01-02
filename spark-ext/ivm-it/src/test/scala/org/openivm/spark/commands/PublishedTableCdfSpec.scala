@@ -17,7 +17,7 @@ import org.openivm.spark.common.{
   MvMetadata,
   RefreshTypeCode
 }
-import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBRegistry, RocksDBCodec}
+import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBConf, OpenIvmRocksDBRegistry, RocksDBCodec}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with CdfMode {
@@ -840,9 +840,11 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     val unreadable = Paths.get(warehouseDir).resolve("_openivm/mvs/pub791_unreadable/rocksdb")
     Files.createDirectories(unreadable)
     try
-      intercept[IOException](sql(publish("pub791_unproven", right, body, replace))).getMessage should include(
-        "Cannot read MV registration"
-      )
+      MvCommandHelper
+        .withSessionConf(spark, Map(OpenIvmRocksDBConf.LockTimeoutKey -> "1s"))(
+          intercept[IOException](sql(publish("pub791_unproven", right, body, replace)))
+        )
+        .getMessage should include("Cannot read MV registration")
     finally { Files.delete(unreadable); Files.delete(unreadable.getParent) }
     head(right).version shouldBe beforeRight.version
 
