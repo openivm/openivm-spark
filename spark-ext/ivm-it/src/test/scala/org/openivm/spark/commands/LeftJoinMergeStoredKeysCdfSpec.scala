@@ -86,6 +86,13 @@ class LeftJoinMergeStoredKeysCdfSpec extends IvmParitySpecBase("left-join-merge-
     row.getAs[String]("outcome") shouldBe "incremental_executed"
     row.getAs[String]("reason") shouldBe "left_join_affected_keys"
     assertMvCorrect(view, body)
+    // With row positions a partitioned view is replaced without a MERGE.
+    val placed = MvCommandHelper.withSessionConf(
+      spark,
+      Map("spark.databricks.delta.deletionVectors.useMetadataRowIndex" -> "true")
+    )(sql(s"REFRESH MATERIALIZED VIEW ljm_placed EXPECT QUERY HASH '$hash' IF EXISTS").head())
+    placed.getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect("ljm_placed", body)
     val steps = RefreshProfileCatalog
       .scanAll(spark)
       .filter(_.refreshId == row.getAs[String]("refresh_id"))
@@ -108,7 +115,7 @@ class LeftJoinMergeStoredKeysCdfSpec extends IvmParitySpecBase("left-join-merge-
     sql("INSERT INTO ljm_matches VALUES (1, 10), (2, 20), (3, 30), (4, 40)")
     // Household -1 is the member an owner without a match defaults to.
     sql("INSERT INTO ljm_households VALUES (10, 100), (20, 200), (30, 300), (40, 400), (-1, 7)")
-    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    Seq(view, "ljm_placed").foreach(name => sql(s"CREATE MATERIALIZED VIEW $name $strict AS $body"))
     assertMvCorrect(view, body)
 
     // The ten rows of one owner change, and three facts arrive.
@@ -149,5 +156,8 @@ class LeftJoinMergeStoredKeysCdfSpec extends IvmParitySpecBase("left-join-merge-
     sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS")
       .head()
       .getAs[String]("outcome") shouldBe "no_pending_deltas"
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(s => s.viewName.endsWith("ljm_placed") && s.stepName == "left_join_located_replace") shouldBe 3
   }
 }
