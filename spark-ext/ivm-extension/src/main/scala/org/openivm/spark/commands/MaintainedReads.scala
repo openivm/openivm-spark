@@ -1283,6 +1283,67 @@ private[commands] object MaintainedReads extends Logging {
     }
   }
 
+  private def copiesOf(summaries: Seq[Summary]): Vector[Vector[Summary]] = {
+    val copies = mutable.LinkedHashMap.empty[LogicalPlan, Vector[Summary]]
+    summaries.foreach { summary =>
+      val content = Try(summary.node.canonicalized).getOrElse(summary.node)
+      copies(content) = copies.getOrElse(content, Vector.empty) :+ summary
+    }
+    copies.values.toVector
+  }
+
+  private def folderOf(
+      input: ClockedCdf.Inputs,
+      index: Int,
+      summary: Summary,
+      inputs: Seq[(CdfCreateSnapshots.Source, Policy)],
+      root: Path,
+      fs: FileSystem
+  ): String = {
+    val spark                           = input.spark
+    def folder(release: String): String = signature(spark, input.meta, index, summary, inputs, release)
+    val current = folder(if (exactBuildForTesting) spark.version else SparkRelease.of(spark, summary.node))
+    // Keep an earlier engine's exact-build folder in place; stores need not rename folders atomically.
+    Seq(current, folder(spark.version))
+      .find(name => Try(fs.exists(new Path(root, name))).getOrElse(false))
+      .getOrElse(current)
+  }
+
+  /** Read-only state at exactly `cut`, not a newer generation left by an interrupted refresh. */
+  def storedAggregate(
+      input: ClockedCdf.Inputs,
+      summaries: Seq[Summary],
+      aggregate: Aggregate,
+      cut: CdfCreateSnapshots.Captured
+  ): Option[LogicalPlan] = {
+    val spark = input.spark
+    val root  = rootOf(spark, input.meta.location)
+    val fs    = root.getFileSystem(spark.sessionState.newHadoopConf())
+    for {
+      (group, index) <- copiesOf(summaries).zipWithIndex.find(_._1.exists(_.matches(aggregate)))
+      summary = group.head
+      if summary.shape == "aggregate"
+      (slotted, _) <- slots(aggregate)
+      inputs = summary.inputs.flatMap { name =>
+        for {
+          source <- cut.sources.find(_.name == name)
+          policy <- input.policies.get(name)
+        } yield (source, policy)
+      }
+      if inputs.size == summary.inputs.size
+      source <- inputs.find(_._1.name == summary.input).map(_._1)
+      dir = new Path(root, folderOf(input, index, summary, inputs, root, fs))
+      chain <- layered(fs, dir).view
+        .filter(_._1.version == source.version)
+        .flatMap { case (generation, delta) => chainOf(spark, dir, generation, delta) }
+        .headOption
+    } yield splice(
+      aggregate,
+      slotted,
+      composed(chain.map(_._2), aggregate.groupingExpressions.indices.map(j => s"k$j"))
+    )
+  }
+
   /** The rows of `frozen`, a recompute plan frozen at `micros` whose `summaries` are aggregates of whole reads, over
     * `input`'s pinned cut, each summary read from its state. A summary whose state cannot be prepared reads its inputs,
     * as without state.
@@ -1300,13 +1361,8 @@ private[commands] object MaintainedReads extends Logging {
     }
     // Spark gives each further copy of an inlined CTE new IDs, so each copy is a summary of its own. Copies keep one
     // state: the first prepares it, and every other copy reads it under its own IDs.
-    val copies = mutable.LinkedHashMap.empty[LogicalPlan, Vector[Summary]]
-    summaries.foreach { summary =>
-      val content = Try(summary.node.canonicalized).getOrElse(summary.node)
-      copies(content) = copies.getOrElse(content, Vector.empty) :+ summary
-    }
     // Strict, so every summary records its outcome before the outcomes are reported.
-    val signed = copies.values.toVector.zipWithIndex.flatMap { case (group, index) =>
+    val signed = copiesOf(summaries).zipWithIndex.flatMap { case (group, index) =>
       val summary = group.head
       val inputs = summary.inputs.flatMap { name =>
         for {
@@ -1315,15 +1371,7 @@ private[commands] object MaintainedReads extends Logging {
         } yield (source, policy)
       }
       if (inputs.size != summary.inputs.size) unavailable(summary, "no_replay_policy", -1L)
-      else {
-        def folder(release: String): String = signature(spark, input.meta, index, summary, inputs, release)
-        val current = folder(if (exactBuildForTesting) spark.version else SparkRelease.of(spark, summary.node))
-        // An earlier engine signed the exact Spark build. Its folder stays in use in place, since not every store
-        // renames a folder atomically.
-        val kept =
-          Seq(current, folder(spark.version)).find(name => Try(fs.exists(new Path(root, name))).getOrElse(false))
-        Some((group, inputs, kept.getOrElse(current)))
-      }
+      else Some((group, inputs, folderOf(input, index, summary, inputs, root, fs)))
     }
     // The cut and policy are fixed for each input; summaries can start from different generations.
     val imagesAt = mutable.Map.empty[(String, Long), DataFrame]
