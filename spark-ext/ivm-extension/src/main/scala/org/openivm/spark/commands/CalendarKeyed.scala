@@ -588,9 +588,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     lazy val dateLookups: Boolean =
       (boundaries.nonEmpty || flag.nonEmpty) && projected.isEmpty && !ranked &&
         frozen.collect { case j: Join if j.joinType == LeftOuter => j }.size > 1
-    private val exactCalendar        = reason == "calendar_keyed_repair" || reason == "calendar_flag_repair"
-    override val publishesWhole      = projected.isEmpty
-    override def unknownMs: Long     = if (exactCalendar) 120000L else 0L
+    private val exactCalendar   = reason == "calendar_keyed_repair" || reason == "calendar_flag_repair"
+    override val publishesWhole = projected.isEmpty
+    // A changed row of an ordered history makes its repair read and write the whole history.
+    override def unknownMs: Long =
+      if (exactCalendar) 120000L else if (reason == "ordered_partition_repair") 600000L else 0L
     val refreshType                  = if (ranked) RefreshTypeCode.WindowPartition else RefreshTypeCode.GroupRecompute
     val refreshTypeName              = if (ranked) "WINDOW_PARTITION" else "GROUP_RECOMPUTE"
     private def day(t: Instant): Int = t.atZone(zone).toLocalDate.toEpochDay.toInt

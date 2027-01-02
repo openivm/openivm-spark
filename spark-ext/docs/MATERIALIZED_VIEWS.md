@@ -631,17 +631,19 @@ with the cluster size. Times of less than
 `spark.openivm.refresh.repairLimit.minMs` (default 3000) change nothing; above it,
 they bound the refresh in three ways:
 
-- A window, joined-group or lookup view of at most 1 GB is computed once at the
+- A window, joined-group or lookup view of at most 64 GB is computed once at the
   collected source versions and compared with the stored rows if its last repair
   took more than 1.25 times as long as computing it or, without a recorded repair,
-  if computing it takes at most 60 seconds. The refresh writes only the rows that
+  if computing it takes at most 300 seconds. The refresh writes only the rows that
   differ, with the reason `window_recompute_diff`, `group_recompute_diff` or
   `left_join_recompute_diff`. A single insert-only batch of a `ROW_NUMBER() = 1`
   view keeps its append path.
 - A view that reads `CURRENT_DATE` and is repaired by its keys follows the same rule
   with the reason `calendar_recompute_diff`, and is also computed, at any size, if its
   stored rows must be proven first. Without a recorded repair, only a view with a projected
-  `CURRENT_DATE` flag or boundary is computed, if that takes at most 120 seconds.
+  `CURRENT_DATE` flag or boundary is computed, if that takes at most 120 seconds,
+  and a history whose rows are ordered and joined to a lookup, if that takes at
+  most 600 seconds.
   Comparing the rows with the stored ones replaces both the proof and the repair.
   Stored rows that did not match the definition are corrected and published as
   changes, where the proof would have refused the refresh. Views that return

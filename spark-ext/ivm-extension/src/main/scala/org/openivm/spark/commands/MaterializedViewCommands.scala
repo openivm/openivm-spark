@@ -12940,6 +12940,8 @@ case class RefreshMaterializedViewCommand(
 
       var policyLayoutChanged      = false
       var policyBaselineProperties = Map.empty[String, String]
+      // When the refresh chose to repair the view's keys, whichever writer does it. Publication records what it took.
+      var repairStarted            = Option.empty[Long]
       var refreshProperties        = meta.properties
       var settledSettingsDrift     = Option.empty[Set[String]]
       var identityResetSources     = Set.empty[String]
@@ -13111,6 +13113,7 @@ case class RefreshMaterializedViewCommand(
           cursorProperties = historyProperties(CdfChangePropagation.consumedVersions(consumedBatches)) ++
             (if (adoptedCursors.isEmpty) Map.empty
              else adoptedIdentity ++ MvMetadata.changeWatermarkProperties(adoptedCursors)) ++
+            repairStarted.fold(Map.empty[String, String])(RepairLimit.measured(spark, whole = false, _)) ++
             clockedTextWindow.flatMap(_.groupedEvidence(dataSnapshot))
         )
         // An incremental refresh publishes the registration it read with new cursors, so a proof is recorded after it.
@@ -15637,7 +15640,9 @@ case class RefreshMaterializedViewCommand(
               )
             )(writeRecomputeDiff(rows, target))
           }
-        case None => ()
+        case None =>
+          if (partitionedWindow || strictGroup || strictLookup || strictDistinctUnion)
+            repairStarted = Some(System.nanoTime())
       }
 
       // A composite lookup cannot use the native single-key repair. With
@@ -15686,13 +15691,8 @@ case class RefreshMaterializedViewCommand(
           if (strictGroup || strictDistinctUnion) "group_recompute_keys"
           else if (strictLookup) "left_join_affected_keys"
           else WindowPartitionKeys.Step
-        val started = System.nanoTime()
         try
-          applyBoundedCdf(
-            cdfChangeBatches,
-            reason,
-            RepairLimit.measured(spark, whole = false, started)
-          ) {
+          applyBoundedCdf(cdfChangeBatches, reason) {
             WindowPartitionKeys.refresh(
               spark,
               meta,

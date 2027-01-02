@@ -626,6 +626,49 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
     }
   }
 
+  it("computes a large history or window view first on its first refresh, when only its load is known") {
+    withRepairLimit("10000") {
+      sql("CREATE TABLE lrh_events (k STRING, d DATE, id INT) USING DELTA")
+      sql("CREATE TABLE lrh_names (k STRING, name STRING) USING DELTA")
+      sql(
+        "INSERT INTO lrh_events SELECT IF(id % 9 = 4, NULL, concat('k', id % 9)), DATE'2026-02-01' + CAST(id % 9 AS INT), " +
+          "CAST(id AS INT) FROM range(300)"
+      )
+      sql("INSERT INTO lrh_names SELECT concat('k', id), concat('N', id) FROM range(8)")
+      val history =
+        "SELECT e.k, e.d, e.id, e.until, n.name FROM (SELECT k, d, id, LEAD(d) OVER (PARTITION BY k ORDER BY d, " +
+          "id) AS until FROM lrh_events) e LEFT JOIN lrh_names n ON e.k = n.k"
+      val latest =
+        "SELECT k, d, id FROM (SELECT k, d, id, ROW_NUMBER() OVER (PARTITION BY k ORDER BY d DESC, id DESC) AS rn " +
+          "FROM lrh_events) WHERE rn = 1"
+      // Each view once below and once above the longest load that lets its first refresh compute it.
+      val views = Seq(
+        ("lrh_history", history, "500000", true),
+        ("lrh_history_slow", history, "700000", false),
+        ("lrh_latest", latest, "200000", true),
+        ("lrh_latest_slow", latest, "400000", false)
+      )
+      views.foreach { case (name, body, load, _) =>
+        sql(s"CREATE MATERIALIZED VIEW $name $strict AS $body")
+        val meta = MvCatalog.lookup(spark, TableIdentifier(name)).get
+        MvCatalog.upsert(spark, meta.copy(properties = meta.properties + (RecomputeDiff.LoadMsProperty -> load)))
+      }
+      // A late row, a NULL key, a removed row and a lookup change.
+      sql("INSERT INTO lrh_events VALUES ('k1', DATE'2026-01-20', 900), (NULL, DATE'2026-02-20', 901)")
+      sql("DELETE FROM lrh_events WHERE k = 'k2' AND id < 100")
+      sql("UPDATE lrh_names SET name = 'renamed' WHERE k = 'k3'")
+      views.foreach { case (name, body, _, computed) =>
+        withClue(s"$name: ") {
+          val done = refresh(name, body)
+          done.ran("_recompute_diff") shouldBe computed
+          if (name.startsWith("lrh_history")) done.ran("ordered_partition_repair") shouldBe !computed
+          val key = if (computed) RepairLimit.ComputeMsProperty else RepairLimit.RepairMsProperty
+          MvCatalog.lookup(spark, TableIdentifier(name)).get.properties should contain key key
+        }
+      }
+    }
+  }
+
   it("leaves a view that writes no deletion vectors to the MERGE") {
     val (view, body) = ("lrp_status", joined("lrp"))
     tables("lrp")
