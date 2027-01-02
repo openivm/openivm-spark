@@ -196,6 +196,11 @@ case class BudgetedHashJoinExec(
     candidate match {
       case Some((total, largest, target)) if target >= 2 && largest > (total / target) * 2 =>
         longMetric("probePartitions") += target
+        SQLMetrics.postDriverMetricUpdates(
+          sparkContext,
+          sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY),
+          Seq(longMetric("probePartitions"))
+        )
         val shuffled = ShuffleExchangeExec(RoundRobinPartitioning(target), input, REPARTITION_BY_NUM)
         RDDScanExec(plan.output, shuffled.execute(), "row-balanced measured probe")
       case _ => input

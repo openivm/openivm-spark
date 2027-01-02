@@ -4,7 +4,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, RoundRobinPartitioning, UnknownPartitioning}
-import org.apache.spark.sql.execution.{RDDScanExec, SparkPlan, UnaryExecNode}
+import org.apache.spark.sql.execution.{RDDScanExec, SparkPlan, SQLExecution, UnaryExecNode}
 import org.apache.spark.sql.execution.exchange.{REPARTITION_BY_NUM, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 
@@ -35,12 +35,19 @@ case class BalancedJoinInputExec(child: SparkPlan, maxPartitions: Int) extends U
     longMetric("largestPartition") += largest
     val useful = if (count == 0L) 1L else 1L + (count - 1L) / BalancedJoinInputExec.RowsPerTask
     val target = math.min(maxPartitions.toLong, useful).toInt
-    if (count < BalancedJoinInputExec.MinRows || target < 2 || largest <= (count / target) * 2L) rows
-    else {
-      longMetric("balancedPartitions") += target
-      val input = RDDScanExec(child.output, rows, "measured range input")
-      ShuffleExchangeExec(RoundRobinPartitioning(target), input, REPARTITION_BY_NUM).execute()
-    }
+    val result =
+      if (count < BalancedJoinInputExec.MinRows || target < 2 || largest <= (count / target) * 2L) rows
+      else {
+        longMetric("balancedPartitions") += target
+        val input = RDDScanExec(child.output, rows, "measured range input")
+        ShuffleExchangeExec(RoundRobinPartitioning(target), input, REPARTITION_BY_NUM).execute()
+      }
+    SQLMetrics.postDriverMetricUpdates(
+      sparkContext,
+      sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY),
+      metrics.values.toSeq
+    )
+    result
   }
 
   override protected def withNewChildInternal(newChild: SparkPlan): BalancedJoinInputExec = copy(child = newChild)
