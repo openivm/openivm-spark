@@ -204,14 +204,26 @@ class RepairRefusalCdfSpec extends IvmParitySpecBase("repair-refusal") with CdfM
     append("('m1', 0.3D)", "('m1', 0.2D)", "('m1', 0.1D)")
     withClue("the sum must round differently: ")(used(s"($body)") should not be stored)
     Seq(1, 2).foreach { n =>
+      val previous = steps("rrd_used").map(_.refreshId).toSet
+      append("('m2', 1.0D)", "('m2', CAST(NULL AS DOUBLE))")
       sql(s"INSERT INTO rrd_os VALUES ('m2', ${10 + n}, 'new$n')")
       refreshMv("rrd_used")
-      val rounded        = "SELECT os, n, ROUND(used, 6) AS used FROM"
-      val (held, wanted) = (sql(s"$rounded rrd_used"), sql(s"$rounded ($body)"))
-      held.exceptAll(wanted).count() shouldBe 0L
-      wanted.exceptAll(held).count() shouldBe 0L
-      steps("rrd_used").map(_.stepName) should contain("group_repair_refused")
+      assertMvCorrect("rrd_used", body)
+      val physical = spark.read.format("delta").load(mvDataLocation("rrd_used"))
+      val counts   = physical.columns.filter(_.startsWith("openivm_nonnull_sum_count_"))
+      counts.length shouldBe 1
+      physical.where(s"os = 'new$n'").select(counts.head).head().getLong(0) shouldBe (1L + n)
+      steps("rrd_used").filterNot(s => previous(s.refreshId)).map(_.stepName) should contain("group_repair_refused")
     }
+
+    val meta    = MvCatalog.lookup(spark, identifier("rrd_used")).get
+    val loadKey = org.openivm.spark.compiler.SparkExpressionPrepass.RestoredInitialLoadProperty
+    MvCatalog.upsert(spark, meta.copy(properties = meta.properties - loadKey))
+    sql("INSERT INTO rrd_os VALUES ('m2', 13, 'new3')")
+    val version = mvDataVersion("rrd_used")
+    intercept[Exception](refreshMv("rrd_used")).getMessage should include("MIN_BY or MAX_BY")
+    mvDataVersion("rrd_used") shouldBe version
+    MvCatalog.lookup(spark, identifier("rrd_used")).get.changeWatermarks shouldBe meta.changeWatermarks
   }
 
   it("computes a view that reads the clock where its repair refuses, and the next time without trying it") {
