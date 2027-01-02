@@ -106,7 +106,7 @@ final class RefreshProfile private (
   private def observesPhases: Boolean =
     active || phaseTimeline.nonEmpty || OpenIvmMetrics.enabled || OpenIvmInsightsBroker.hasActiveCapture(spark)
 
-  private def recordObservedInterval(
+  private[commands] def recordObservedInterval(
       name: String,
       epochMs: Long,
       startNs: Long,
@@ -428,6 +428,14 @@ final class RefreshProfile private (
 }
 
 object RefreshProfile {
+
+  private[commands] final case class ObservedPhase(
+      name: String,
+      startEpochMs: Long,
+      startNs: Long,
+      endNs: Long,
+      succeeded: Boolean
+  )
 
   private val current                 = new ThreadLocal[RefreshProfile]()
   private[commands] val clockDomainId = MonotonicClockDomain.id

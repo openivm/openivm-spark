@@ -170,6 +170,47 @@ abstract class RefreshProfileScenarios extends IvmParitySpecBase("refresh-profil
       val refreshRid = steps.keys.find(rid => !rid.contains("_create_mv_")).get
       val names      = steps(refreshRid).toSet
       names should contain("acquire_locks")
+      val lockPhases = Seq(
+        "lock_dependency_resolution",
+        "lock_downstream_resolution",
+        "lock_owner_resolution",
+        "lock_mutex_wait",
+        "lock_group_commit",
+        "lock_catalog_lookup",
+        "lock_registration_check",
+        "lock_publication_check",
+        "lock_dependency_check",
+        "lock_witness_check",
+        "lock_state_admission",
+        "lock_guard_check",
+        "lock_upstream_identity_check",
+        "lock_streaming_check"
+      )
+      lockPhases.foreach { phase =>
+        val intervals = detailsForStep(rows, phase)
+        intervals should have size 1
+        intervals.head should include("start_monotonic_ns=")
+        intervals.head should include("duration_ns=")
+        intervals.head should include("status=success")
+      }
+      val ordered = rows.filter(row => lockPhases.contains(row.getString(4))).sortBy(_.getInt(3))
+      ordered.map(_.getString(4)) shouldBe lockPhases
+      val intervals = ordered.map { row =>
+        val fields = row
+          .getString(6)
+          .split(";")
+          .map { entry =>
+            val pair = entry.split("=", 2)
+            pair(0) -> pair(1)
+          }
+          .toMap
+        fields("start_monotonic_ns").toLong -> fields("duration_ns").toLong
+      }
+      intervals.sliding(2).foreach { pair =>
+        pair.last._1 should be >= (pair.head._1 + pair.head._2)
+      }
+      val acquisitionMs = rows.find(_.getString(4) == "acquire_locks").get.getLong(5)
+      intervals.map(_._2).sum should be <= ((acquisitionMs + 1L) * 1000000L)
       names should contain("total_refresh")
       names should contain("query_span")
       names should not contain "execute_refresh_sql_stmt"
