@@ -4,6 +4,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, RemoveFile}
 import org.openivm.spark.common.StatementSnapshots
+import org.openivm.spark.common.DeltaCommits._
 
 import scala.collection.mutable
 import scala.util.Try
@@ -27,7 +28,7 @@ private[commands] object ReplacedInput {
   private def covered(log: DeltaLog, start: Long, end: Long, spark: SparkSession, whole: Boolean): Boolean =
     start >= 0L && end > start && Try {
       val gone = mutable.Map.empty[String, Option[Long]]
-      log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end).foreach { case (_, actions) =>
+      log.commits(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end).foreach { case (_, actions) =>
         val listed = !actions.exists(_.isInstanceOf[AddCDCFile])
         gone ++= actions.collect {
           case remove: RemoveFile if remove.dataChange && listed => remove.path -> remove.size

@@ -17,6 +17,7 @@ import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.types._
 import org.openivm.spark.analyzer.DeltaWriteTransactions
 import org.openivm.spark.common._
+import org.openivm.spark.common.DeltaCommits._
 
 import scala.jdk.CollectionConverters._
 
@@ -85,7 +86,7 @@ private[commands] object SubscriptionSchemaChange {
         )
       }
     )
-    log.getChanges(version + 1, failOnDataLoss = true).takeWhile(_._1 <= end.version).foreach { case (v, actions) =>
+    log.commits(version + 1, failOnDataLoss = true).takeWhile(_._1 <= end.version).foreach { case (v, actions) =>
       require(
         v == version + 1 && actions.nonEmpty && actions.count(_.isInstanceOf[Metadata]) <= 1 &&
           actions.count(_.isInstanceOf[Protocol]) <= 1,
@@ -193,8 +194,8 @@ private[commands] object SubscriptionSchemaChange {
       case scala.util.control.NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
         refuse(None)
     }
-    val old        = history(log.getSnapshotAt(start))
-    val next       = history(log.getSnapshotAt(end))
+    val old        = history(StatementSnapshots.version(log, start))
+    val next       = history(StatementSnapshots.version(log, end))
     val oldSchema  = history(DeltaTableVersion.schemaAt(spark, log, start))
     val prior      = cut.atVersions(starts).atSchema(updated.copy(version = start, schema = oldSchema))
     val oldSchemas = schemas.updated(name, oldSchema)
@@ -237,8 +238,8 @@ private[commands] object SubscriptionSchemaChange {
         if ((recovering && projection) || s.version == starts(k)) Vector.empty
         else
           try {
-            val before = history(logs(k).getSnapshotAt(starts(k)))
-            val after  = history(logs(k).getSnapshotAt(s.version))
+            val before = history(StatementSnapshots.version(logs(k), starts(k)))
+            val after  = history(StatementSnapshots.version(logs(k), s.version))
             if (
               k != name && (before.metadata != after.metadata || before.protocol != after.protocol ||
                 before.metadata.id != s.tableId || mapped(before))
@@ -294,7 +295,7 @@ private[commands] object SubscriptionSchemaChange {
         cut.sources.forall { s =>
           val k        = s.name
           val mode     = rules(k).policy.mode
-          val snapshot = logs(k).getSnapshotAt(s.version)
+          val snapshot = StatementSnapshots.version(logs(k), s.version)
           !mapped(snapshot) && snapshot.metadata.id == s.tableId &&
           !DeltaSourcePolicy.isManaged(snapshot.metadata, s.tableId, managed) &&
           CdfCreateSnapshots.trackedAtCreate(meta.properties, k, s.dataPath, s.tableId, starts(k)) &&
@@ -330,7 +331,7 @@ private[commands] object SubscriptionSchemaChange {
     val original       = head.metadata.schema.fields.toSeq.map(f => f.name -> f.dataType)
     def tail(s: CdfCreateSnapshots.Source): DataFrame = {
       val input = logs(s.name)
-      input.createDataFrame(input.getSnapshotAt(s.version), added(s.name).toList, isStreaming = false)
+      input.createDataFrame(StatementSnapshots.version(input, s.version), added(s.name).toList, isStreaming = false)
     }
     // A raised compensation floor must cover both evaluations. A recovery publishes the already committed clock.
     lazy val accepted = DeltaInputs.adoptionRows(
@@ -410,8 +411,8 @@ private[commands] object SubscriptionSchemaChange {
     }
     val after               = target.update()
     val version             = meta.lastVersion + 1
-    val written             = target.getSnapshotAt(version)
-    val (observed, actions) = target.getChanges(version, failOnDataLoss = true).next()
+    val written             = StatementSnapshots.version(target, version)
+    val (observed, actions) = target.commits(version, failOnDataLoss = true).next()
     require(observed == version, "Missing schema adoption commit")
     val marker = actions.collect { case t: SetTransaction => t }
     val intent = actions

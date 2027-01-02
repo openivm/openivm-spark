@@ -29,6 +29,7 @@ import org.openivm.spark.common.{
   StatementSnapshots
 }
 import org.openivm.spark.compiler.SparkExpressionPrepass
+import org.openivm.spark.common.DeltaCommits._
 
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -208,7 +209,7 @@ private[commands] object RecordedProjection {
     else
       Try {
         val log        = DeltaLog.forTable(spark, new Path(meta.location))
-        val stored     = restoring.fold(StatementSnapshots.latest(log))(log.getSnapshotAt(_)).metadata.schema
+        val stored     = restoring.fold(StatementSnapshots.latest(log))(StatementSnapshots.version(log, _)).metadata.schema
         val public     = MvCommandHelper.sqlIdent(name)
         val visible    = StatementRelations.tables(spark, Seq(public), live = false)(public).schema
         val ranked     = rankedColumns(definition, meta, visible, stored)
@@ -302,7 +303,7 @@ private[commands] object RecordedProjection {
       .fold[Either[String, Map[String, String]]](Right(Map.empty)) { recordedLoad =>
         Try {
           val stored = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.schema
-          val ranked = RankingCasts.definitionColumns(spark.sql(meta.querySql).queryExecution.analyzed)
+          val ranked = RankingCasts.definitionColumns(StatementSnapshots.analysis(spark, meta.querySql))
           // The recompiled load casts only the ones the table already stores at the definition's type.
           recompiled(spark, meta, ranked -- RankingCasts.storedAsDefined(ranked, stored).keySet)
         }.toOption.flatten match {
@@ -347,10 +348,10 @@ private[commands] object RecordedProjection {
       val log  = DeltaLog.forTable(spark, new Path(meta.location))
       val head = log.update()
       head.version > meta.lastVersion && {
-        val recorded = log.getSnapshotAt(meta.lastVersion).metadata.schema
+        val recorded = StatementSnapshots.version(log, meta.lastVersion).metadata.schema
         head.metadata.schema == recorded &&
         log
-          .getChanges(meta.lastVersion + 1L, failOnDataLoss = false)
+          .commits(meta.lastVersion + 1L, failOnDataLoss = false)
           .takeWhile(_._1 <= head.version)
           .exists(_._2.exists {
             case metadata: Metadata => metadata.schema != recorded
