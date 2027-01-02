@@ -1033,14 +1033,12 @@ private[commands] object DeltaInputs extends Logging {
       )
     )
     def identity: String = sha256Utf8(s"$signature:$baseline")
-    // Maps cannot use snapshot compensation. Bind their decoder to the retained scan so a legacy reader
-    // refuses a byte-exact copy and an upgrade never switches decoders on an existing chain.
-    def needsRawCopy: Boolean = {
-      val schema = rule.projection.get.schema(source.schema)
-      rule.policy.mode == "cdf" && !SkippedCompensation.supports(schema) && WindowPartitionKeys.containsText(schema)
-    }
-    def newCopy: Point      = copy(rawCopy = needsRawCopy)
-    def rawAppends: Boolean = rawWinner || rawCopy
+    def needsRawCopy: Boolean =
+      rule.policy.mode == "cdf" && WindowPartitionKeys.containsText(rule.projection.get.schema(source.schema))
+    def newCopy: Point = copy(rawCopy = needsRawCopy)
+    // Earlier writers already appended raw text under the unversioned proof. Its prefix cannot select a decoder.
+    def rawAppends: Boolean =
+      rawWinner || (rule.policy.mode == "cdf" && WindowPartitionKeys.containsText(source.schema))
     def proof(view: String): String =
       if (held) "openivm_view_v1:" + sha256Utf8(s"$view:$identity:${source.version}:${since.get}")
       else if (snapshot)
@@ -3327,8 +3325,7 @@ private[commands] object DeltaInputs extends Logging {
               (old(name).rule.policy.skip || !replaced(name))) =>
         val p = old(name)
         // A retained copy must use the same decoder as Point.accepted when replaying its history.
-        val byteExact = p.rawAppends || exactText || p.snapshot ||
-          (!p.rule.policy.skip && p.rule.policy.mode == "cdf" && WindowPartitionKeys.containsText(p.source.schema))
+        val byteExact = p.rawAppends || exactText || p.snapshot
         try {
           val rows = MvProjectionSource.project(
             change.read(spark, byteExact = byteExact, collected = aged(name)),
