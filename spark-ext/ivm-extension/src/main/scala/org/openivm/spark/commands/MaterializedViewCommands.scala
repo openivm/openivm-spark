@@ -69,6 +69,7 @@ import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.CommitInfo
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
+import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -14565,6 +14566,66 @@ case class RefreshMaterializedViewCommand(
           emitEnd("refresh_failed", meta.refreshTypeName, changeBatches.size)
           throw refusal
         }
+        val MaxDriverDifference = 10000
+        // Replaces only the rows that differ from the stored ones, in one commit, so that views that read this one
+        // maintain those rows alone. False, with nothing written, where the table must be overwritten.
+        def replaceDifference(rows: DataFrame, stagePath: String): Boolean = {
+          lazy val head   = DeltaTableVersion.requireSnapshot(spark, meta.location)
+          lazy val stored = head.metadata.schema
+          if (
+            !(forcedFull || initializingPolicy) || propagation.mode != ChangeFeedMode.Cdf ||
+            !CDCReader.isCDCEnabledOnTable(head.metadata, spark) || !RecomputeDiff.supports(stored) ||
+            head.sizeInBytes > RepairLimit.MaxComparedBytes ||
+            rows.schema.map(f => f.name -> f.dataType).toSet != stored.map(f => f.name -> f.dataType).toSet ||
+            MvDeterminism.varyingExpressions(rows.queryExecution.analyzed).nonEmpty
+          ) false
+          else {
+            val prior   = LocatedReplace.read(spark, meta.location, head)
+            val current = rows.select(stored.fieldNames.toSeq.map(name => col(s"`${name.replace("`", "``")}`")): _*)
+            def missingFile(error: Throwable): Boolean =
+              Iterator
+                .iterate(error)(_.getCause)
+                .takeWhile(_ != null)
+                .exists(_.isInstanceOf[java.io.FileNotFoundException])
+            // The write reads the difference more than once. Computed again after the loss of an executor, a sum can
+            // round differently, so it reads a copy that no executor holds.
+            def fixed[A](use: DataFrame => A): A =
+              WindowRankOne.withStagedChanges(RecomputeDiff.changes(current, prior, stored)) { changed =>
+                if (profile.timeStep("full_refresh_compare")(changed.count()) <= MaxDriverDifference)
+                  use(spark.createDataFrame(java.util.Arrays.asList(changed.collect(): _*), changed.schema))
+                else
+                  try {
+                    writeDeltaStage(changed, stagePath)
+                    use(spark.read.format("delta").load(stagePath))
+                  } finally {
+                    val path = new Path(stagePath)
+                    path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, true)
+                  }
+              }
+            try
+              fixed { changed =>
+                val (shrunk, appended) = RecomputeDiff.counts(changed)
+                // Another writer changed the table while the view was computed.
+                head.deltaLog.update().version == head.version && {
+                  profile.appendStep("full_refresh_difference", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
+                  if (shrunk + appended > 0L)
+                    DeltaWriteTransactions.fenced(head) {
+                      withSessionConf(
+                        spark,
+                        smallTargetWriteConf(spark, meta.location, "merge") +
+                          (DeltaCommitClassifier.CommitUserMetadataKey ->
+                            DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit))
+                      )(RecomputeDiff.write(spark, meta.location, changed, stored))
+                    }
+                  true
+                }
+              }
+            catch {
+              // An overwrite repairs a table that lost files.
+              case NonFatal(error) if missingFile(error) && head.deltaLog.update().version == head.version => false
+            }
+          }
+        }
         var stmtCounter     = 0
         var journalPath     = Option.empty[String]
         var rangeRebaseline = Option.empty[RangeAggregateState.Prepared]
@@ -14927,7 +14988,7 @@ case class RefreshMaterializedViewCommand(
                                 meta.clusterColumns
                               )
                             ) BackingRetype.overwrite(spark, viewLabel, meta.location, meta.clusterColumns, df)
-                            else {
+                            else if (schemaChange || rangeRebaseline.nonEmpty || !replaceDifference(df, cascadePath)) {
                               if (schemaChange) writer.option("overwriteSchema", "true")
                               else {
                                 writer.option("replaceWhere", "true")
