@@ -680,12 +680,13 @@ private[spark] object StreamingDependencyWitness extends Logging {
     if (ChangeFeedMode.fromSession(spark) != ChangeFeedMode.Cdf)
       StreamingTableErrors.invalid(s"Reading managed Delta source $path from another state home requires CDF mode")
     val catalog = OpenIvmStateSync.publishedMvCatalog(spark, s"$home/${LakehouseRoots.StateSyncFolder}")
-    val matches = catalog.filter(meta => StreamingTableMetadata.normalizePath(spark, meta.location) == path)
+    val conf    = spark.sessionState.newHadoopConf()
+    val matches = catalog.filter(meta => StreamingTableMetadata.normalizePath(conf, new Path(meta.location)) == path)
     if (
       catalog.exists(meta =>
         MaterializedViewReplacement
           .pendingPaths(meta)
-          .exists(location => StreamingTableMetadata.normalizePath(spark, location) == path)
+          .exists(location => StreamingTableMetadata.normalizePath(conf, new Path(location)) == path)
       )
     )
       StreamingTableErrors.invalid(s"Managed Delta source '$path' has an unpublished replacement in '$home'")
@@ -726,7 +727,8 @@ private[spark] object StreamingDependencyWitness extends Logging {
       catalog: => Seq[MvMetadata]
   ): Seq[StreamingDependencySource] = {
     if (paths.isEmpty) return Seq.empty
-    val managed = catalog.groupBy(meta => StreamingTableMetadata.normalizePath(spark, meta.location))
+    val conf    = spark.sessionState.newHadoopConf()
+    val managed = catalog.groupBy(meta => StreamingTableMetadata.normalizePath(conf, new Path(meta.location)))
     val sources = paths.toSeq.sorted
       .flatMap { path =>
         // `path` is a normalized Delta path, a URI string: decode it, or a location with a space names no table (#463).
