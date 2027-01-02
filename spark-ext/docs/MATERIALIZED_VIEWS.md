@@ -553,12 +553,16 @@ and an `INCREMENTAL STRICT` refusal names `policy_layout_unavailable` or
 `public_view_history_unavailable`.
 
 If required history is already missing, an `AUTO` or `INCREMENTAL` view
-recomputes from the current source snapshots and re-baselines the source, with outcome
+recomputes from pinned current source snapshots and re-baselines the source, with outcome
 `full_refresh_executed` and reason `cdf_rebaseline`; later refreshes are
-incremental again. `INCREMENTAL STRICT` refuses missing CDF history without
-writing (`OPENIVM_INPUT_REBASELINE_REQUIRED`, SQLSTATE `55000`). Use
-`REFRESH MATERIALIZED VIEW ... FULL` to rebuild once and keep the policy. See
-[Opt-in STRICT correctness repair](#opt-in-strict-correctness-repair).
+incremental again. `INCREMENTAL STRICT` permits the same one-time recovery
+for ordinary exact CDF inputs when missing change data is the only failed
+proof: target history, settings, layout and source identities must still be
+intact. Comparable outputs use the existing net-difference writer, so
+unchanged rows are not rewritten. Skipping subscriptions must instead prove
+preservation of their accepted bag as described below. Other unproved STRICT
+recovery shapes still refuse without writing (`OPENIVM_INPUT_REBASELINE_REQUIRED`,
+SQLSTATE `55000`). See [Opt-in STRICT correctness repair](#opt-in-strict-correctness-repair).
 Log cleanup can remove the commit of the source version a view consumed
 while it keeps every later commit. A view that reads the source's rows at
 that version, such as a join, a window or a child of a view with a backing
@@ -2146,8 +2150,11 @@ records the `compensation` it reads with its rows and bytes, and the cut's
 generations on disk and their bytes.
 
 A static projection or monotone calendar `UNION ALL` can instead keep its
-accepted output in the target. Before first publication CREATE records a
-conservative per-input partition-day proof for a single unmapped STRING
+accepted output in the target. Before first publication CREATE records each
+input's projection seed. A static view can keep its full projected bag and
+readable accepted appends without a partition domain, including NULL partition
+values. Reconstructing unread appends or moving calendar boundaries additionally
+requires a conservative per-input partition-day proof for a single unmapped STRING
 partition in `yyyyMMdd` format. Every skipped change adds all its removed and
 added partition days, including mixed insert/update commits whose data files
 later disappear. The proof is cumulative, not merely the last refresh's skip
