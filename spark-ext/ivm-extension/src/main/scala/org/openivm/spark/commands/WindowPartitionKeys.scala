@@ -513,6 +513,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   def projectedDistinctUnion(query: LogicalPlan): Boolean =
     AppendOnlyProjection.distinctUnionInput(InlineCTE(alwaysInline = true)(query)).exists(_.isInstanceOf[Project])
 
+  /** Whether `query` shows the rows of a UNION, as they are or through projections and filters, in columns that can key
+    * them.
+    */
+  def shownDistinctUnion(query: LogicalPlan): Boolean = {
+    val plan = AppendOnlyProjection.groupsAsDistinct(InlineCTE(alwaysInline = true)(query))
+    AppendOnlyProjection.distinctUnionRows(plan).isDefined &&
+    plan.output.forall(a => CdfNetChangeGrouping.supports(a.dataType)) &&
+    plan.output.exists(a => CdfNetChangeGrouping.lossless(a.dataType))
+  }
+
   /** Whether a whole-source overwrite of `source` is in this refresh's change range. A replacement is read for the
     * columns the view reads: one that retypes only other columns is still an overwrite (#477). A range that can't be
     * proven isn't one.
@@ -4159,14 +4169,33 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     // Use every lossless field from both images. Floating payloads stay in the
     // matching slice so DISTINCT can see every current owner of each tuple.
-    private def distinctUnion(target: StructType): (DataFrame, DataFrame) = {
+    private def distinctUnion(target: StructType, partitions: Set[String]): (DataFrame, DataFrame) = {
       validate(root, root.outputSet)
-      def input(plan: LogicalPlan) =
-        AppendOnlyProjection.distinctInput(plan).getOrElse(throw new Unproven("Missing DISTINCT projection"))
+      // Delta stores an empty partition value as NULL.
+      def stored(plan: LogicalPlan) =
+        NetProjection
+          .storedPartitions(rows(AppendOnlyProjection.groupsAsDistinct(plan)), partitions)
+          .queryExecution
+          .analyzed
+      // Equal input rows are shown once and different ones each, also where they show the same. So the keys select
+      // input rows, below DISTINCT, by what these show.
+      def owned(node: LogicalPlan, terms: Terms, filters: Terms, keys: LogicalPlan): LogicalPlan = node match {
+        case p: Project =>
+          def expand(e: Expression) = through(e, p.output, p.projectList)
+          p.copy(child = owned(p.child, terms.map(expand), filters.map(expand), keys))
+        case f: Filter        => f.copy(child = owned(f.child, terms, filters :+ f.condition, keys))
+        case a: SubqueryAlias => a.copy(child = owned(a.child, terms, filters, keys))
+        case Distinct(child) =>
+          val input = AppendOnlyProjection.belowDistinct(child)
+          Distinct(Domain(terms, keys).restrict(filters.reduceOption(And(_, _)).fold(input)(Filter(_, input))))
+        case _ => throw new Unproven("Missing DISTINCT projection")
+      }
       val images = AppendOnlyProjection
-        .projectCdfUnionAppends(spark, input(query), cut.sources.map(_.name), feeds, Nil)
+        .distinctUnionRows(stored(query))
+        .flatMap(AppendOnlyProjection.projectCdfUnionAppends(spark, _, cut.sources.map(_.name), feeds, Nil))
         .getOrElse(throw new Unproven("Incomplete DISTINCT UNION input coverage"))
-      val current  = rows(input(root))
+      val view     = stored(root)
+      val current  = rows(view)
       val complete = images.schema.size == current.schema.size && UnionRepairKeys.matches(images, current, target)
       val plan     = images.queryExecution.analyzed
       val fields   = plan.output.filter(a => CdfNetChangeGrouping.lossless(a.dataType))
@@ -4175,8 +4204,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         "Unsafe DISTINCT UNION key"
       )
       val domain                   = if (fields.size == plan.output.size) images else rows(Project(fields, plan))
-      val Staged(keys, size, _, _) = stage(domain.distinct(), s"${kind}_domain")
-      keys -> (if (size == 0L) current.limit(0) else UnionRepairKeys.restrict(current, keys).distinct())
+      val Staged(keys, size, _, _) = stage(domain.distinct(), s"${kind}_domain", forKeys = true)
+      val terms                    = fields.map(a => view.output(plan.output.indexWhere(_.exprId == a.exprId)))
+      keys -> (if (size == 0L) current.limit(0) else rows(owned(view, terms, Nil, keys.queryExecution.analyzed)))
     }
 
     // An empty target implies an empty preserved side of a final LEFT JOIN.
@@ -4671,6 +4701,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     /** The view's rows at the end of the cut, not restricted to any owner. */
     def wholeView: DataFrame = rows(root)
 
+    /** Whether the keys are what whole rows show, as of a UNION, rather than an owner of many rows. */
+    def keyedByRow: Boolean = refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union])
+
+    /** The rows of `stored`, a table of `bytes`, that hold one of `keys`. */
+    def owned(stored: DataFrame, bytes: Long, keys: DataFrame): DataFrame = {
+      val held = UnionRepairKeys.restrict(stored, keys)
+      if (bytes < spark.sessionState.conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD))
+        held
+      else rows(held.queryExecution.analyzed)
+    }
+
     def uniqueOwners(keys: DataFrame): Boolean = {
       val names    = keys.columns.toSet
       val unsorted = root.transformDown { case s: Sort if !s.global => s.child }
@@ -4680,11 +4721,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     def scoped(
         target: StructType,
         leading: Option[String],
-        emptyOrdinal: => Boolean = false
+        emptyOrdinal: => Boolean = false,
+        partitions: Set[String] = Set.empty
     ): Slice = {
       def sameKey(pair: (DataFrame, DataFrame)): Slice = Slice(pair._1, pair._2, pair._1.columns.toSeq)
       if (refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union]))
-        return sameKey(distinctUnion(target))
+        return sameKey(distinctUnion(target, partitions))
       val scope =
         if (refreshType == RefreshTypeCode.WindowPartition && leading.isEmpty)
           PrivateOrdinal.analyze(root, n => Option(sources.get(n)), stableInput)
@@ -5400,7 +5442,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val comparable = table.schema.fields.toSeq.filter(f => CdfNetChangeGrouping.lossless(f.dataType)).map(_.name)
       val applied    = limit.filter(_ => keyless && comparable.nonEmpty && planner.repeatable(meta))
       val traced = planner.limited(applied) {
-        planner.scoped(table.schema, leadingOwner(ordinal, groupedOwner), emptyOrdinal)
+        planner.scoped(
+          table.schema,
+          leadingOwner(ordinal, groupedOwner),
+          emptyOrdinal,
+          NetProjection.textPartitions(head)
+        )
       }
       profile.appendStep(
         s"${kind}_repair_limit",
@@ -5422,7 +5469,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         .map(b => b.sql(DistinctPresence.quote(b.column)))
         .reduceOption((a, b) => s"$a AND $b")
         .fold(stored)(p => LocatedReplace.read(spark, meta.location, head, Some(p)))
-      def ofOwners(rows: DataFrame): DataFrame = if (traced.isEmpty) rows else UnionRepairKeys.restrict(rows, keys)
+      def ofOwners(rows: DataFrame): DataFrame =
+        if (traced.isEmpty) rows else planner.owned(rows, SnapshotFacts.bytes(head), keys)
       planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
       prove(comparableResult(stored.schema, writeFields), "Unsupported window result schema")
       if (traced.nonEmpty && planner.emptyLookup(keys)) {
@@ -5435,7 +5483,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         .exists { owners =>
           wholeLimit.exists { limit =>
             // A projection's keys far below the limit could hold most of the view only through many copies.
-            if (meta.refreshType == RefreshTypeCode.SimpleProjection && owners * FewKeysFactor <= limit) false
+            if (
+              (meta.refreshType == RefreshTypeCode.SimpleProjection || planner.keyedByRow) &&
+              owners * FewKeysFactor <= limit
+            ) false
             else if (owners <= limit && planner.uniqueOwners(keys)) {
               profile.appendStep(s"${kind}_affected_count_bound", s"rows_at_most=$owners", 0L)
               false
@@ -5474,7 +5525,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           head.checksumOpt.fold(head.sizeInBytes)(_.tableSizeBytes) <= keyBudget(conf)
       // Deletion vectors remove a projection's located rows by position, so a repair of any size reads the view once
       // rather than again in both scans of a MERGE.
-      val vectored = meta.refreshType == RefreshTypeCode.SimpleProjection && LocatedReplace.useVectors(head, spark)
+      val vectored = (meta.refreshType == RefreshTypeCode.SimpleProjection || planner.keyedByRow) &&
+        LocatedReplace.useVectors(head, spark)
       // Read the stored rows of the owners once, with their positions: their comparison and their removal both use them.
       val located =
         if (
@@ -5494,7 +5546,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             )
             .map(rows =>
               planner.stage(
-                UnionRepairKeys.restrict(rows, keys),
+                ofOwners(rows),
                 s"${kind}_stored_rows",
                 measure = fresh.singleWriter && added.isEmpty
               )
@@ -5601,7 +5653,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // A changed key outside the owners would have stored rows that were not read.
       def replaceLocated(rows: DataFrame): Boolean = located.exists { held =>
         UnionRepairKeys.restrict(changed, keys, exclude = true).isEmpty && {
-          val writers = if (current.singleWriter || compactRepair) 1 else current.rows.rdd.getNumPartitions.max(1)
+          val writers =
+            // A writer creates the files of its partitions in turn, so even a few rows of many partitions take several.
+            if (head.metadata.partitionColumns.nonEmpty) size.min(spark.sparkContext.defaultParallelism.toLong).toInt
+            else if (current.singleWriter || compactRepair) 1
+            else current.rows.rdd.getNumPartitions.max(1)
           val files =
             LocatedReplace.commit(log, head, UnionRepairKeys.restrict(held.rows, changed), rows, writers, Some(changed))
           files.foreach(n => profile.appendStep(s"${kind}_located_replace", s"files=$n;writers=$writers", 0L))

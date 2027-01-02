@@ -886,6 +886,16 @@ required. Spark compares the full slice for each key, replacing it only if
 membership changes. Removing one of several identical copies alone does
 not rewrite the slice.
 
+A view that projects or filters the rows of a `UNION`, such as `SELECT
+CAST(id AS STRING) AS id, qty FROM (SELECT * FROM a UNION SELECT * FROM b)`, is
+repaired the same way, also where OpenIVM stores hidden key columns for it. The
+values a change row shows in the view select the input rows that show them,
+below the `UNION`'s `DISTINCT`, so different input rows that the view shows
+alike keep their number of copies. Only tuples whose rows differ are replaced,
+by position where the view has deletion vectors, partitioned or not. A view
+that is the `UNION` itself still replaces every row that shares a changed row's
+first column.
+
 For a `SIMPLE_PROJECTION` over a `LEFT JOIN`, the first right-hand match
 withdraws a NULL-extended row even if the compiler's key probe contains only
 inserts. Spark resolves the optional inputs from the analyzed query, including
