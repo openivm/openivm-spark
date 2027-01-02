@@ -11,6 +11,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class StableGroupingCdfSpec extends IvmParitySpecBase("stable-grouping") with CdfMode with AdaptiveSparkPlanHelper {
 
+  override protected def extraSparkConf: Map[String, String] = Map("spark.sql.shuffle.partitions" -> "2")
+
   // What each shuffle of the united computed and stored rows distributes them by.
   private def distributions(rows: DataFrame): Seq[Seq[String]] = {
     rows.collect()
