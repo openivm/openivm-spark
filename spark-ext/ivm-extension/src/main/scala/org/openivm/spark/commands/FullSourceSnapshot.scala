@@ -400,6 +400,6 @@ private[commands] object FullSourceSnapshot {
       val rows = spark.sql(query)
       held.schema.fieldNames.toSeq == rows.schema.fieldNames.toSeq &&
       DataType.equalsIgnoreNullability(held.schema, rows.schema) &&
-      held.exceptAll(rows).isEmpty && rows.exceptAll(held).isEmpty
+      WideConstraints.planning(rows)(held.exceptAll(rows).isEmpty && rows.exceptAll(held).isEmpty)
     } catch { case NonFatal(_) => false }
 }

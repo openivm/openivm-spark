@@ -364,7 +364,10 @@ private[commands] object WindowRankOne {
       case None        => body
     }
     val staged = sized {
-      rows.queryExecution.toRdd.map(_.copy()).persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+      WideConstraints
+        .planning(rows)(rows.queryExecution.toRdd)
+        .map(_.copy())
+        .persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
     }
     try {
       val held = StreamingDatasetAccess.fromInternalRows(rows.sparkSession, staged, rows.schema)
