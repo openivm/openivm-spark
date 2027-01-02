@@ -5271,6 +5271,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         profile,
         lookupInserts = lookupInserts,
         inputAppends = retracting.isEmpty && layouts.isEmpty && aged.isEmpty,
+        allowDisjointSlice = !analyzed.exists(_.expressions.exists(SubqueryExpression.hasSubquery)),
         digest = query.exists(_.expressions.exists(_.exists {
           case _: Sha2 | _: Md5 => true
           case _                => false
@@ -5289,6 +5290,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       groupedOwner: Option[String] = None,
       lookupInserts: Boolean = false,
       inputAppends: Boolean = false,
+      allowDisjointSlice: Boolean = false,
       digest: Boolean = false,
       leadingPredicate: DataFrame => Option[String] = _ => None
   )(replace: Replace): Unit = {
@@ -5416,17 +5418,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       if (
         window && inputAppends && ordinal.isEmpty && !DeltaInputs.recordedPolicies(meta).values.exists(_.skip) &&
-        planner.repeatable(meta)
+        allowDisjointSlice && planner.repeatable(meta)
       ) {
         val appended = planner.disjointAppend.exists { case (slice, keys) =>
           val fresh      = planner.stage(slice, "window_append_candidates", forWrite = true)
           val staged     = unmeasuredKeys(fresh.rows, fresh.size)
           val candidates = staged.select(keys.map(k => staged.col(DistinctPresence.quote(k))): _*)
+          val partitions = NetProjection.textPartitions(head).intersect(candidates.columns.toSet)
+          val storedKeys = NetProjection.storedPartitions(candidates, partitions)
           val small      = storedRows(head).exists(n => fresh.size < n * LeftJoinKeyedRepairGuard.MaxAffectedFraction)
           if (
             !small || !UnionRepairKeys.matches(candidates, fresh.rows, table.schema) ||
             (fresh.size > 0L && !profile.timeStep("window_prior_key_probe")(
-              planner.priorKeysAbsent(stored, candidates)
+              planner.priorKeysAbsent(stored, storedKeys)
             ))
           ) false
           else {
@@ -5498,6 +5502,30 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         val rows = planner.wholeView
         require(UnionRepairKeys.matches(spark.emptyDataFrame, rows, table.schema), "Window output schema changed")
         Slice(spark.emptyDataFrame, rows, if (planner.writeKeys.isEmpty) comparable else planner.writeKeys)
+      }
+      if (
+        window && traced.nonEmpty && ordinal.isEmpty && marker.isEmpty && planner.extrema.isEmpty &&
+        keys.columns.forall(writeFields.contains)
+      ) {
+        val partitions = NetProjection.textPartitions(head).intersect(keys.columns.toSet)
+        if (partitions.nonEmpty) {
+          val physical  = NetProjection.storedPartitions(keys, partitions)
+          val ambiguous = partitions.iterator.map(k => physical.col(DistinctPresence.quote(k)).isNull).reduce(_ || _)
+          if (!physical.where(ambiguous).isEmpty) {
+            // The stored bucket cannot distinguish logical NULL and empty owners. Rank both before selecting it.
+            val current = NetProjection.storedPartitions(planner.wholeView, partitions)
+            val fresh =
+              planner.stage(UnionRepairKeys.restrict(current, physical), "window_stored_partition", forWrite = true)
+            verifyTarget()
+            replace(physical.distinct(), sized(fresh.rows, fresh.bytes), fresh.singleWriter, false, _ => false)
+            profile.appendStep(
+              "window_execution_scope",
+              s"scope=stored_partition_owners;selected_rows=${fresh.size}",
+              0L
+            )
+            return
+          }
+        }
       }
       // The stored rows of the owners hold their keys' values, so a view ordered by a key column reads only the files
       // that can hold them.

@@ -176,6 +176,56 @@ class GenerateWindowInputCdfSpec extends IvmParitySpecBase("generate-window-inpu
     } finally previous.fold(spark.conf.unset(stats))(v => spark.conf.set(stats, v))
   }
 
+  it("keeps ranked owners exact when Delta stores empty text partitions as null") {
+    val stats    = "spark.databricks.delta.stats.collect"
+    val previous = spark.conf.getOption(stats)
+    spark.conf.set(stats, "true")
+    try {
+      val view  = "gwi_partition_mv"
+      val props = "USING DELTA TBLPROPERTIES ('delta.dataSkippingNumIndexedCols'='8')"
+      sql(s"CREATE TABLE gwi_partition_l (id INT, k STRING, k2 STRING, day STRING, score INT) $props")
+      sql(s"CREATE TABLE gwi_partition_r (id INT, day STRING, payload INT) $props")
+      sql("INSERT INTO gwi_partition_l SELECT cast(id as int), 'seed','seed','old',1 FROM range(20,2020)")
+      sql("INSERT INTO gwi_partition_r SELECT cast(id as int),'old',cast(id as int) FROM range(20,2020)")
+      sql("""INSERT INTO gwi_partition_l VALUES
+            |(1,'','x','old',1),(2,NULL,'x','old',2),(3,'','x','old',3),(3,NULL,'x','old',4),
+            |(4,'',NULL,'old',5),(4,NULL,'','old',6)""".stripMargin)
+      sql("INSERT INTO gwi_partition_r VALUES (1,'old',1),(2,'old',2),(3,'old',3),(4,'old',4)")
+      val body = """WITH z AS (SELECT id,part AS k,k2,day,score FROM gwi_partition_l
+                   | LATERAL VIEW EXPLODE(ARRAY(k)) e AS part),
+                   | q AS (SELECT *,row_number() OVER (PARTITION BY id,day ORDER BY payload DESC) rn FROM gwi_partition_r),
+                   | joined AS (SELECT l.id,l.k,l.k2,l.day,l.score,r.payload FROM z l
+                   | LEFT JOIN q r ON l.id=r.id AND l.day=r.day AND r.rn=1),
+                   | ranked AS (SELECT *,row_number() OVER (PARTITION BY id,k,k2 ORDER BY score DESC,struct(*)) n
+                   | FROM joined) SELECT id,k,k2,day,score,payload FROM ranked WHERE n=1 SORT BY day""".stripMargin
+      sql(
+        s"CREATE MATERIALIZED VIEW $view USING DELTA TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"PARTITIONED BY (k,k2) REFRESH POLICY INCREMENTAL STRICT AS $body"
+      )
+      // A full Delta write normalizes partition strings after, not before, the window selects its winners.
+      val expected = s"SELECT id,nullif(k,'') k,nullif(k2,'') k2,day,score,payload FROM ($body)"
+      assertMvCorrect(view, expected)
+      sql("INSERT INTO gwi_partition_l VALUES (1,'','x','day1',10)")
+      sql("INSERT INTO gwi_partition_r VALUES (1,'day1',10)")
+      refresh(view)
+      assertMvCorrect(view, expected)
+      sql("""INSERT INTO gwi_partition_l VALUES
+            |(2,NULL,'x','day2',20),(3,'','x','day2',30),(3,NULL,'x','day2',40),
+            |(4,'',NULL,'day2',50),(4,NULL,'','day2',60)""".stripMargin)
+      sql("INSERT INTO gwi_partition_r VALUES (2,'day2',20),(3,'day2',30),(4,'day2',40)")
+      refresh(view)
+      assertMvCorrect(view, expected)
+      sql("INSERT INTO gwi_partition_l VALUES (3,'','x','day3',31),(4,NULL,'','day3',61)")
+      sql("INSERT INTO gwi_partition_r VALUES (3,'day3',31),(4,'day3',61)")
+      refresh(view)
+      assertMvCorrect(view, expected)
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
+      steps.exists(_.stepName == "window_append_candidates_stage") shouldBe true
+      val scopes = steps.filter(_.stepName == "window_execution_scope").map(_.detail)
+      scopes.exists(_.contains("scope=stored_partition_owners")) shouldBe true
+    } finally previous.fold(spark.conf.unset(stats))(v => spark.conf.set(stats, v))
+  }
+
   it("keeps the latest row per exploded value, with and without a key the input row carries") {
     sql("CREATE TABLE gwi_b_rows (id INT, zones STRING, seen INT) USING DELTA")
     sql("INSERT INTO gwi_b_rows VALUES (1, 'a,b', 1), (2, 'b', 2), (3, 'c,a', 3)")
