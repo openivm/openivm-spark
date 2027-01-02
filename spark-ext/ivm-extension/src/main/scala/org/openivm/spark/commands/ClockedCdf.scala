@@ -382,14 +382,17 @@ private[commands] object ClockedCdf {
     val log = head.deltaLog
     val target =
       CdfCreateSnapshots.Source("target", log.dataPath.toString, head.metadata.id, version, head.schema, false)
-    val held = CdfCreateSnapshots.readSnapshot(spark, target)
+    val held       = CdfCreateSnapshots.readSnapshot(spark, target)
+    val partitions = NetProjection.textPartitions(head)
+    def expected(plan: LogicalPlan): DataFrame =
+      NetProjection.storedPartitions(cut.initialRows(spark, plan), partitions)
     if (storedProof) {
       val changed = FloatingSums.derivation(bound) match {
-        case Some(d) => FloatingSums.differs(held, cut.initialRows(spark, d.plan), d)
-        case None    => differs(held, cut.initialRows(spark, bound))
+        case Some(d) => FloatingSums.differs(held, expected(d.plan), d)
+        case None    => differs(held, expected(bound))
       }
       if (changed) throw new ExactTextCdf.StoredRowsChanged(version)
-    } else requireComplete(held, cut.initialRows(spark, bound))
+    } else requireComplete(held, expected(bound))
     cut.verify(spark)
     val after = log.update()
     require(
