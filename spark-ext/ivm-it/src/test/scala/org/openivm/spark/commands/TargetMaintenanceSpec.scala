@@ -189,14 +189,16 @@ class ClusteringMaintenanceCdfSpec extends IvmParitySpecBase("clustering-mainten
   it("refreshes skip-listed and path inputs after enabling source clustering for the first time") {
     MvCommandHelper.withSessionConf(spark, Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")) {
       val src = "cluster_first_enable_src"
-      spark.sql(
-        s"CREATE TABLE $src (k INT, v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"
-      ).collect()
+      spark
+        .sql(
+          s"CREATE TABLE $src (k INT, v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"
+        )
+        .collect()
       sql(s"INSERT INTO $src VALUES (1,10),(1,10),(2,30)")
       val location = sql(s"DESCRIBE DETAIL $src").head().getAs[String]("location")
       val inputs = Seq(
-        "cluster_first_enable_skip"  -> s"$src WITH ('changeFeedMode'='log','skipChangeCommits'='true')",
-        "cluster_first_enable_path"  -> s"delta.`$location`"
+        "cluster_first_enable_skip" -> s"$src WITH ('changeFeedMode'='log','skipChangeCommits'='true')",
+        "cluster_first_enable_path" -> s"delta.`$location`"
       )
       val hash = "0123456789abcdef0123456789abcdef"
       inputs.foreach { case (view, input) =>
@@ -205,7 +207,7 @@ class ClusteringMaintenanceCdfSpec extends IvmParitySpecBase("clustering-mainten
             s"REFRESH POLICY INCREMENTAL STRICT AS SELECT k,v FROM $input"
         )
       }
-      val log = DeltaLog.forTable(spark, location)
+      val log    = DeltaLog.forTable(spark, location)
       val before = log.update()
       spark.sql(s"ALTER TABLE $src CLUSTER BY (k)").collect()
       val (version, actions) = log.getChanges(before.version + 1L, failOnDataLoss = true).next()
