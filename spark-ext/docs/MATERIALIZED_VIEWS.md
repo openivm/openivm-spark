@@ -3653,6 +3653,14 @@ the first grouped refresh. The proof is specific to the build, target version,
 input identities and versions, query, clock and subscription state. Reused or
 recovered loads do not establish it.
 
+For eligible clocked groups over pinned Delta snapshots, CREATE also saves the
+proof with the source cursors, so a new driver can reuse it. Partitioned tables,
+CHAR/VARCHAR, floating-point or nested output, and timestamps written at
+millisecond precision still require the row check. The CREATE proof
+requires the original Delta table at version zero; even a row-preserving target
+commit takes the existing check path. A proof saved by a later refresh can
+survive a verified row-preserving maintenance suffix.
+
 For a direct DOUBLE-valued `SUM` or `AVG`, the proof bounds summation roundoff
 by the group's non-null count and sum of absolute inputs. The rounding evidence
 and expected public row come from the same evaluation: pruning a sibling

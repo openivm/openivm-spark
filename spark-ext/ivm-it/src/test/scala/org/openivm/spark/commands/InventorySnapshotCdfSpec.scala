@@ -171,12 +171,72 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     mvDataVersion(mv) shouldBe previous.lastVersion
   }
 
+  Seq(
+    ("partition", "STRING", "''", "PARTITIONED BY (tag)"),
+    ("padded", "CHAR(5)", "'a'", ""),
+    ("signed_zero", "DOUBLE", "-0.0D", ""),
+    ("millis", "TIMESTAMP", "TIMESTAMP '2024-02-01 00:00:00.123456'", ""),
+    ("nested", "ARRAY<DOUBLE>", "array(-0.0D)", "")
+  ).foreach { case (kind, dataType, value, layout) =>
+    it(s"checks stored rows after CREATE with $kind output") {
+      val prefix = s"inv_${kind}_"
+      val mv     = prefix + "days"
+      val start  = Instant.parse("2024-02-05T12:00:00Z")
+      val body   = query.replace("inventory_", prefix)
+      sql(s"CREATE TABLE ${prefix}events(id STRING,n INT,occurred TIMESTAMP,deleted BOOLEAN,owner STRING) USING DELTA")
+      sql(s"CREATE TABLE ${prefix}owners(id STRING,tag $dataType) USING DELTA")
+      sql(s"INSERT INTO ${prefix}events VALUES ('a',1,TIMESTAMP '2024-02-01',false,'one')")
+      sql(s"INSERT INTO ${prefix}owners VALUES ('one',$value)")
+      val conf =
+        if (kind == "millis") Map("spark.sql.parquet.outputTimestampType" -> "TIMESTAMP_MILLIS")
+        else Map.empty[String, String]
+      MvCommandHelper.withSessionConf(spark, conf) {
+        EvaluationClock.withFixedClock(start) {
+          sql(s"CREATE MATERIALIZED VIEW $mv $layout REFRESH POLICY INCREMENTAL STRICT AS $body")
+        }
+        val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+        meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe false
+        ExactTextCdf.forgetProofsForTesting()
+        val refresh = scala.util.Try(EvaluationClock.withFixedClock(start.plusSeconds(3600)) { refreshMv(mv) })
+        RefreshProfileCatalog
+          .scanAll(spark)
+          .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof") shouldBe 1
+        if (kind == "partition" || kind == "millis") {
+          refresh.isFailure shouldBe true
+          MvCatalog.lookup(spark, meta.name).get.changeWatermarks shouldBe meta.changeWatermarks
+        } else refresh.get
+      }
+    }
+  }
+
   it("keeps the clock and the next event incremental across property and target maintenance") {
-    val body    = inventory("invmaint_")
-    val mv      = "invmaint_days"
-    val initial = mvDataVersion(mv)
+    val start    = Instant.parse("2024-02-05T12:00:00Z")
+    val body     = EvaluationClock.withFixedClock(start) { inventory("invmaint_") }
+    val mv       = "invmaint_days"
+    val initial  = mvDataVersion(mv)
+    def metadata = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    def proofs = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof")
+    val createdProof = metadata.properties(ExactTextCdf.ClockedGroupRowsProperty)
+    createdProof should startWith("create:")
+    val before = proofs
+    val next   = start.plusSeconds(3600)
+    ExactTextCdf.forgetProofsForTesting()
+    EvaluationClock.withFixedClock(next) { refreshMv(mv) }
+    mvDataVersion(mv) shouldBe initial
+    ClockedCdf.recordedInstant(metadata) shouldBe Some(next)
+    metadata.properties(ExactTextCdf.ClockedGroupRowsProperty) should not startWith "create:"
+    proofs shouldBe before
+    ExactTextCdf.forgetProofsForTesting()
+    val later = next.plusSeconds(3600)
+    EvaluationClock.withFixedClock(later) { refreshMv(mv) }
+    mvDataVersion(mv) shouldBe initial
+    ClockedCdf.recordedInstant(metadata) shouldBe Some(later)
+    proofs shouldBe before
+    assertMvCorrect(mv, body.replace("current_timestamp()", s"timestamp_seconds(${later.getEpochSecond})"))
     sql("ALTER TABLE invmaint_events SET TBLPROPERTIES ('owner.note'='checked')")
-    refreshMv(mv)
+    EvaluationClock.withFixedClock(later) { refreshMv(mv) }
     mvDataVersion(mv) shouldBe initial
     sql("INSERT INTO invmaint_events VALUES ('b',2,TIMESTAMP '2024-02-02',false,'two')")
     refreshMv(mv)
@@ -193,6 +253,14 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
       .option("startingVersion", compacted + 1)
       .load(mvDataLocation(mv))
     changes.where("n=2").count() shouldBe 0L
+    MvCommandHelper.withSessionConf(spark, Map(MaintenanceBuild.TestBuildKey -> "inventory-next")) {
+      val count = proofs
+      (1 to 2).foreach { _ =>
+        ExactTextCdf.forgetProofsForTesting()
+        refreshMv(mv)
+        proofs shouldBe count + 1
+      }
+    }
   }
 
   it("uses the maintenance prefix, not the latest lookup, as the before image after vacuum") {
