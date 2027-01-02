@@ -160,7 +160,7 @@ private[commands] object PublishedChanges {
     */
   private def complete(written: Seq[Action], expected: BigInt): Seq[Action] = {
     val rows = written.collect { case file: AddFile => file.numLogicalRecords }
-    require(rows.exists(_.isEmpty) || BigInt(rows.flatten.sum) == expected, "The changed rows were not written once")
+    if (rows.forall(_.nonEmpty) && BigInt(rows.flatten.sum) != expected) throw new MissingPublishedCopies
     written
   }
 
