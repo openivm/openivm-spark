@@ -145,13 +145,18 @@ uses it. Removing the opt-in or changing another declaration property still refu
 An identical CREATE IF NOT EXISTS on a previously published view leaves foreign
 destination rows untouched until REFRESH; first CREATE and interrupted first-publication
 retries still publish the new view's own snapshot.
-If an interrupted first publication has no registered destination, or an exact
+If an interrupted first publication has no registered destination or its reserved
+folder was auto-discovered before version zero, or an exact
 takeover still has its original unowned destination at the authorized UUID and
 version, `SHOW OPENIVM REFRESH ELIGIBILITY` returns `lifecycle_required` with
 `public_relation_missing`. The probe does not publish or renew a stale guard.
 Repeat the identical CREATE IF NOT EXISTS to finish publication before REFRESH.
 For a new destination reserved while empty, this retry can commit version zero
-without reading or deleting Parquet files left by the interrupted attempt.
+without reading or deleting staged Parquet files or Delta's version-zero
+rename temporaries. A temporary file is never treated as a committed version.
+At a managed lakehouse path, the view's constrained CREATE and the reserved
+publication can retry beside OneLake's conversion records and its auto-discovered
+MANAGED Delta entry for that exact path. Other registrations still refuse.
 An occupied destination is still refused at the original CREATE.
 Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
 (subject to retention) and `openivm.publication.reason=replace_takeover`.
@@ -166,10 +171,17 @@ The first replacement of an unowned table and CREATE after a drop can change
 the destination schema without changing its Delta table ID or location. Additions
 are nullable and count as NULL in old rows; reordering alone does not rewrite
 data. Dropping, renaming, or retyping columns rewrites the data and schema in one
-commit, retaining layout settings that still apply. Existing STRICT readers
-may need to rebuild after an incompatible schema change. After a column reorder,
-rebuild readers that use `WITH`, `SELECT *`, set operations or positional column
-aliases: OpenIVM cannot prove those readers bind the same columns by name.
+commit, retaining layout settings that still apply. CREATE refuses before registering
+the publisher if the retained partition or clustering keys cannot describe the new
+schema, or a nested addition or reorder cannot preserve the destination's exact
+change feed. Use a compatible schema or publish to a new destination. Declared
+statistics columns and deletion-vector settings apply to the takeover itself.
+Existing STRICT readers
+may need to rebuild after an incompatible schema change. A CDF reader that
+binds by name can accept a proven publication reorder even when no rows change.
+Rebuild readers that use `WITH`, `SELECT *`, `STRUCT(*)`, set operations or
+positional column aliases: a reorder can change which row a window ranks first
+even when the input rows have not changed.
 Do not reclaim after restoring OpenIVM state to an older point than the live
 catalog and Delta tables: an out-of-date catalog can omit a live publisher.
 Existing STRICT consumers, including clocked views, consume a takeover's proven
@@ -3124,6 +3136,20 @@ repeat the identical `CREATE MATERIALIZED VIEW IF NOT EXISTS`. The retry keeps t
 its definition and properties match, it reads the original backing table, and that table's completed
 CREATE proof verifies. It does not drop or replace a different view with the same name.
 
+With the RocksDB catalog, a first CDF CREATE can also stop after recording its publication
+but before registering the view. Retry the identical `CREATE MATERIALIZED VIEW IF NOT EXISTS`.
+Only the original, unchanged version-zero load with a matching single-use record in the view's
+state and the publication ledger can finish this way. Registration consumes that record.
+An older ledger entry alone, a lost registration after success, or a later commit is not proof
+of an interrupted first load. Preserve the data and state for investigation in those cases.
+
+`DROP MATERIALIZED VIEW IF EXISTS` can find no registration and leave CREATE data in place.
+Check the driver warning and verify the catalog and location before retrying. Stop competing
+writers and check the table ID, history, readers, aliases and any publication. If this is an
+isolated, reproducible first load, rebuild under a new name and location or have the catalog
+and storage owner quarantine the original and release its name. A managed `DROP TABLE` can
+delete the data. Never delete the publication ledger or shared state to force a retry.
+
 With a Delta catalog and intercepted changes, CREATE publishes the catalog row
 and then a completed-refresh witness in the view's state. If that witness write
 fails, or the driver stops between the two, the next `REFRESH` of the same
@@ -3155,7 +3181,9 @@ is under `Files`; for an absent external destination it is under the work root.
 A stop before promotion leaves no partial table at the public name. Repeat CREATE to
 load a fresh input cut. A stop after promotion uses the existing committed-load checks.
 This does not authorize recovery of historical unlogged Parquet: if a previous
-attempt left files but its Delta history is missing, CREATE still refuses.
+attempt of a view stored directly under its public name left files but its Delta
+history is missing, CREATE still refuses. A separate backing folder without Delta
+history is OpenIVM's own: CREATE clears it and loads there.
 
 For an unregistered direct CDF table with required columns and only empty Delta log
 directories, repeat `CREATE MATERIALIZED VIEW IF NOT EXISTS`. CREATE verifies the

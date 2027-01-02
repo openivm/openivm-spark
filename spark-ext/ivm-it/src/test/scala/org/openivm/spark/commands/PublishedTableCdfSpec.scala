@@ -5,7 +5,8 @@ import java.nio.file.{Files, Paths}
 import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 
 import org.apache.hadoop.fs.Path
-import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.SaveMode
+import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, OptimisticTransaction, Snapshot}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.actions.RemoveFile
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode}
@@ -314,6 +315,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     head(out).version shouldBe before.version
     assertMvCorrect(out, first)
     val staged = meta(view).properties(MvMetadata.TargetDeltaTableIdKey)
+    refusesSecondPublisher("pub23_second", out, next)
     sql(replace)
     meta(view).properties(MvMetadata.TargetDeltaTableIdKey) shouldBe staged
     head(out).metadata.id shouldBe before.metadata.id
@@ -321,6 +323,35 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     assertMvCorrect(out, next)
     sql("INSERT INTO pub23_src VALUES (3,3)")
     refreshMv(view)
+    assertMvCorrect(out, next)
+  }
+
+  private def refusesSecondPublisher(view: String, out: String, query: String): Unit = {
+    val version = head(out).version
+    intercept[IllegalArgumentException](
+      sql(publish(view, out, query, ",'openivm.publish.replace'='true'"))
+    ).getMessage should include("Cannot replace another publisher's table")
+    head(out).version shouldBe version
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)) shouldBe None
+  }
+
+  it("keeps the table a stopped reclaim declared for its retry, whatever its columns are called") {
+    val out     = "pubclaim_out"
+    val columns = "k, v, v AS openivm_group_1_0"
+    sql("CREATE TABLE pubclaim_src(k INT, v DOUBLE) USING DELTA")
+    sql("INSERT INTO pubclaim_src VALUES (1,0.5D),(2,-0.0D)")
+    sql(publish("pubclaim_old", out, s"SELECT $columns FROM pubclaim_src WHERE k=1"))
+    sql("DROP MATERIALIZED VIEW pubclaim_old")
+    val next = s"SELECT $columns FROM pubclaim_src WHERE k>1"
+    val reclaim = publish("pubclaim_next", out, next, ",'openivm.publish.replace'='true'")
+      .replace("VIEW ", "VIEW IF NOT EXISTS ")
+    intercept[IllegalStateException] {
+      CommandConcurrencyInjection.withPublicationPoint(committed =>
+        if (!committed) throw new IllegalStateException("stop reclaim")
+      )(sql(reclaim))
+    }.getMessage should include("stop reclaim")
+    refusesSecondPublisher("pubclaim_second", out, next)
+    sql(reclaim)
     assertMvCorrect(out, next)
   }
 
@@ -338,8 +369,18 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     assertMvCorrect(out, next)
     sql("INSERT INTO pub23_switch VALUES (3)")
     intercept[IllegalArgumentException](refreshMv("pub23_old")).getMessage should include("ownership differs")
+    val second = head(out).metadata.configuration("openivm.publication.generation")
+    val third  = publish("pub23_third", out, next, s",'openivm.publish.previous'='$second@${guard(out)}'")
+    intercept[IllegalStateException] {
+      CommandConcurrencyInjection.withPublicationPoint(committed =>
+        if (!committed) throw new IllegalStateException("stop handoff")
+      )(sql(third))
+    }.getMessage should include("stop handoff")
+    sql("DROP MATERIALIZED VIEW pub23_new")
+    refusesSecondPublisher("pub23_fourth", out, next)
+    sql(third.replace("VIEW ", "VIEW IF NOT EXISTS "))
     sql("DROP MATERIALIZED VIEW pub23_old")
-    refreshMv("pub23_new")
+    refreshMv("pub23_third")
     assertMvCorrect(out, next)
   }
 
@@ -381,6 +422,40 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     val accepted = "SELECT * FROM VALUES(1,10),(2,20),(3,30) AS t(k,v)"
     assertMvCorrect("pub564_skip_mv", accepted)
     assertMvCorrect("pub564_skip", accepted)
+  }
+
+  it("reconciles missing legacy UTF-8 copies and publishes their actual before images") {
+    val out   = "pub_text_out"
+    val view  = "pub_text_mv"
+    val query = "SELECT k,v FROM pub_text_src"
+    sql(s"CREATE TABLE pub_text_src (k INT,v STRING) USING DELTA TBLPROPERTIES ($cdfTblProps)")
+    sql("INSERT INTO pub_text_src VALUES (1,CAST(X'80' AS STRING)),(2,'old'),(3,'keep')")
+    sql(publish(view, out, query))
+    sql(
+      s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true','delta.enableDeletionVectors'='false')"
+    )
+    val start  = head(out)
+    val txn    = new OptimisticTransaction(start.deltaLog, None, start)
+    val legacy = sql("SELECT * FROM VALUES (1,CAST(X'EFBFBD' AS STRING)),(2,'old'),(3,'keep') AS t(k,v)")
+    txn.updateMetadata(
+      start.metadata.copy(configuration =
+        start.metadata.configuration.updated("openivm.publication.commit", (start.version + 1L).toString)
+      )
+    )
+    txn.commit(PublishedTable.replace(txn, legacy), DeltaOperations.Write(SaveMode.Overwrite))
+    sql(s"SELECT hex(CAST(v AS BINARY)) FROM $view WHERE k=1").head().getString(0) shouldBe "80"
+    sql(s"SELECT hex(CAST(v AS BINARY)) FROM $out WHERE k=1").head().getString(0) shouldBe "EFBFBD"
+    sql("UPDATE pub_text_src SET v='new' WHERE k IN (1,2)")
+    refreshMv(view)
+    assertMvCorrect(out, query)
+    val version = head(out).version
+    val actual  = sql(s"SELECT k,hex(CAST(v AS BINARY)),_change_type FROM table_changes('$out',$version,$version)")
+    val expected = sql(
+      "SELECT * FROM VALUES (1,'EFBFBD','delete'),(2,'6F6C64','delete')," +
+        "(1,'6E6577','insert'),(2,'6E6577','insert') AS t(k,v,kind)"
+    )
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
   }
 
   it("#564 removes only the requested duplicate copies from a DV-enabled published table") {
@@ -806,6 +881,67 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     replaced.metadata.configuration("delta.dataSkippingStatsColumns") shouldBe "v"
     replaced.metadata.configuration("retained.label") shouldBe "test"
     assertMvCorrect(out, changed)
+  }
+
+  it("keeps a log reader of a published MAP current after the publisher replaced every row") {
+    sql("CREATE TABLE pubmap_src USING DELTA AS SELECT 1 AS id, map('a', 1) AS attrs")
+    sql(publish("pubmap_mv", "pubmap_out", "SELECT id, attrs FROM pubmap_src").replace("INCREMENTAL STRICT", "FULL"))
+    sql("CREATE MATERIALIZED VIEW pubmap_ids AS SELECT id FROM pubmap_out WITH ('changeFeedMode'='log')")
+    sql("INSERT OVERWRITE pubmap_src SELECT 2, map('b', 2)")
+    refreshMv("pubmap_mv")
+    refreshMv("pubmap_ids")
+    assertMvCorrect("pubmap_ids", "SELECT 2 AS id")
+  }
+
+  Seq(("log", "true"), ("cdf", "true"), ("cdf", "false")).foreach { case (mode, rows) =>
+    it(s"keeps a $mode reader current after the files of a whole replacement (rows $rows) expired") {
+      val Seq(src, mv, out, ids) = Seq("src", "mv", "out", "ids").map(part => s"pubexp_${mode}_${rows}_$part")
+      def ddl(view: String)      = publish(view, out, s"SELECT id FROM $src", ",'openivm.publish.replace'='true'")
+      sql(s"CREATE TABLE $src USING DELTA AS SELECT 1 AS id")
+      sql(ddl(mv))
+      if (mode == "cdf") sql(s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+      sql(
+        s"CREATE MATERIALIZED VIEW $ids REFRESH POLICY INCREMENTAL STRICT AS SELECT id FROM $out " +
+          s"WITH ('changeFeedMode'='$mode','skipChangeCommits'='false')"
+      )
+      def files() = head(out).allFiles.collect().map(_.path).toSet
+      val before  = files()
+      sql(s"DROP MATERIALIZED VIEW $mv")
+      sql(s"INSERT OVERWRITE $src SELECT 2 WHERE $rows")
+      sql(ddl(s"${mv}_2"))
+      before.intersect(files()) shouldBe empty
+      val root    = Paths.get(head(out).path.getParent.toUri)
+      val changes = root.resolve("_change_data")
+      Files.exists(changes) shouldBe (mode == "cdf")
+      before.foreach(path => Files.delete(root.resolve(path)))
+      if (mode == "cdf") org.apache.commons.io.FileUtils.cleanDirectory(changes.toFile)
+      refreshMv(ids)
+      assertMvCorrect(ids, s"SELECT 2 AS id WHERE $rows")
+    }
+  }
+
+  it("reclaims a retired publication of an ARRAY column, or refuses it before registering the view") {
+    sql("CREATE TABLE pubarr_src USING DELTA AS SELECT 1 AS k, array(1, 2) AS items")
+    val query = "SELECT k, items FROM pubarr_src"
+    def ddl(view: String): String =
+      publish(view, s"${view}_out", query, ",'openivm.publish.replace'='true'").replace("INCREMENTAL STRICT", "FULL")
+    val views = Seq("pubarr_plain", "pubarr_feed")
+    views.foreach { view =>
+      sql(ddl(view))
+      sql(s"DROP MATERIALIZED VIEW $view")
+    }
+    sql("ALTER TABLE pubarr_feed_out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("INSERT INTO pubarr_src VALUES (2, array(3))")
+
+    sql(ddl("pubarr_plain"))
+    assertMvCorrect("pubarr_plain_out", query)
+    val before = head("pubarr_feed_out")
+    intercept[IllegalArgumentException](sql(ddl("pubarr_feed"))).getMessage should include("exact publication changes")
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("pubarr_feed")) shouldBe None
+    head("pubarr_feed_out").version shouldBe before.version
+    sql("ALTER TABLE pubarr_feed_out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
+    sql(ddl("pubarr_feed"))
+    assertMvCorrect("pubarr_feed_out", query)
   }
 
   it("#791 reclaims two publications while another CREATE is opening its first metadata shard") {

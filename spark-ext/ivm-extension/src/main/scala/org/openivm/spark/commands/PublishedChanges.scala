@@ -27,11 +27,6 @@ private[commands] object PublishedChanges {
   import DistinctPresence.SignColumn
   import LocatedReplace.{File, Position}
 
-  private def supports(schema: StructType): Boolean = {
-    val reserved = Set(File, Position, SignColumn, "_metadata", "_change_type")
-    RecomputeDiff.supports(schema) && !schema.exists(f => reserved.exists(_.equalsIgnoreCase(f.name)))
-  }
-
   private def difference(current: DataFrame, prior: DataFrame): DataFrame =
     current.withColumn(SignColumn, lit(1L)).unionByName(prior.withColumn(SignColumn, lit(-1L)))
 
@@ -49,7 +44,7 @@ private[commands] object PublishedChanges {
     val schema = head.metadata.schema
     val conf   = spark.sessionState.conf
     head.version == meta.lastVersion && CDCReader.isCDCEnabledOnTable(head.metadata, spark) &&
-    LocatedReplace.simpleProtocol(head) && head.metadata.partitionColumns.isEmpty && supports(schema) &&
+    LocatedReplace.simpleProtocol(head) && head.metadata.partitionColumns.isEmpty && comparable(schema) &&
     !schema.exists(f => CharVarcharUtils.getRawType(f.metadata).nonEmpty) &&
     UnionRepairKeys.matches(current.select(), current, schema) &&
     conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).isEmpty &&
@@ -85,6 +80,19 @@ private[commands] object PublishedChanges {
     true
   }
 
+  private val Reserved = Set(File, Position, SignColumn, "_metadata", "_change_type")
+
+  def comparable(schema: StructType): Boolean =
+    RecomputeDiff.supports(schema) && !schema.exists(f => Reserved.exists(_.equalsIgnoreCase(f.name)))
+
+  /** A takeover must not report unchanged rows as changes to readers of the published change feed. */
+  def requireExact(spark: SparkSession, head: Snapshot, schema: StructType): Unit =
+    require(
+      comparable(schema) || !CDCReader.isCDCEnabledOnTable(head.metadata, spark),
+      "Cannot preserve exact publication changes for this schema; disable the destination's change data feed " +
+        "or publish to a new table"
+    )
+
   /** A filter or a projection commutes with signed images. A global limit does not: compare its bounded
     * public rows instead. An unavailable feed must never be interpreted as an empty change set.
     */
@@ -99,8 +107,8 @@ private[commands] object PublishedChanges {
       exactFeed: Boolean = false
   ): Seq[Action] = {
     if (previous >= 0L && DeltaInputRefresh.provesMaintenance(source.deltaLog, previous, source)) return Nil
-    if (!supports(schema)) {
-      require(!exactFeed, "Cannot preserve exact publication changes for this schema")
+    if (!comparable(schema)) {
+      if (exactFeed) requireExact(spark, txn.snapshot, schema)
       return PublishedTable.replace(txn, rows)
     }
     val head = txn.snapshot
@@ -108,11 +116,13 @@ private[commands] object PublishedChanges {
       padStored(txn, LocatedReplace.read(spark, head.deltaLog.dataPath.toString, head, filter))
     lazy val wholeStored                          = read(None)
     def stored(filter: Option[String]): DataFrame = filter.fold(wholeStored)(p => read(Some(p)))
-    val fromFeed =
-      previous >= 0L && meta.backingViewSuffix.isEmpty && CDCReader.isCDCEnabledOnTable(source.metadata, spark)
-    val signed =
-      if (!fromFeed) difference(rows, wholeStored)
-      else
+    def fromSnapshot(exact: Boolean): Seq[Action] =
+      reconcile(spark, txn, schema, stored, difference(rows, wholeStored), explicitCdf = false, exactFeed = exact)
+
+    if (previous < 0L || meta.backingViewSuffix.nonEmpty || !CDCReader.isCDCEnabledOnTable(source.metadata, spark))
+      fromSnapshot(exactFeed)
+    else {
+      val signed =
         try {
           val feed    = CollectedChangeFeed.read(spark, meta.location, previous + 1L, source, byteExact = true)
           val visible = meta.properties.get("_ivm_having_pred").fold(feed)(p => feed.where(p))
@@ -122,20 +132,28 @@ private[commands] object PublishedChanges {
             .drop("_change_type")
         } catch {
           case NonFatal(error) if CdfChangeAvailability.isChangeDataUnavailable(error) =>
-            difference(rows, wholeStored)
+            return fromSnapshot(exactFeed)
         }
-    reconcile(
-      spark,
-      txn,
-      schema,
-      stored,
-      signed,
-      explicitCdf = false,
-      exactFeed = exactFeed,
-      retry = if (fromFeed) Some(() => actions(spark, meta, source, -1L, txn, schema, rows, exactFeed)) else None,
-      currentRows = if (fromFeed) Some(() => rows) else None
-    )
+      try
+        reconcile(
+          spark,
+          txn,
+          schema,
+          stored,
+          signed,
+          explicitCdf = false,
+          exactFeed = exactFeed,
+          retry = Some(() => fromSnapshot(exactFeed)),
+          currentRows = Some(() => rows)
+        )
+      catch {
+        // Older publishers could normalize malformed UTF-8. Reconcile the actual stored copies at this cut.
+        case _: MissingPublishedCopies => fromSnapshot(exact = true)
+      }
+    }
   }
+
+  private final class MissingPublishedCopies extends IllegalArgumentException("Published row multiplicity changed")
 
   private def reconcile(
       spark: SparkSession,
@@ -168,7 +186,7 @@ private[commands] object PublishedChanges {
         val canVectorize =
           spark.sessionState.conf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&
             spark.sessionState.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
-            DeletionVectorUtils.deletionVectorsWritable(head)
+            DeletionVectorUtils.deletionVectorsWritable(txn.protocol, txn.metadata)
         // filterFiles drops the row counts required to distinguish partial from complete file retirement.
         val files = observed("publish_read") {
           if (canVectorize) {
@@ -210,21 +228,15 @@ private[commands] object PublishedChanges {
             val (actions, deleted, _) = observed("publish_write") {
               LocatedReplace.retire(spark, head.deltaLog, txn, files, selected)
             }
-            require(
-              deleted == stats.getLong(1),
-              "Published row multiplicity changed"
-            )
+            if (deleted != stats.getLong(1)) throw new MissingPublishedCopies
             actions -> NetProjection.expand(net.filter(col(SignColumn) > 0))
           } else {
             // Without deletion vectors, rewrite only files holding the requested copies, not the whole table.
-            val paths = observed("publish_read") {
-              selected
-                .select(File)
-                .distinct()
-                .collect()
-                .map(r => new Path(java.net.URI.create(r.getString(0))).toUri.getPath)
-                .toSet
+            val counts = observed("publish_read") {
+              selected.groupBy(col(File)).count().collect()
             }
+            if (counts.iterator.map(_.getLong(1)).sum != stats.getLong(1)) throw new MissingPublishedCopies
+            val paths = counts.iterator.map(r => new Path(java.net.URI.create(r.getString(0))).toUri.getPath).toSet
             val touched = files.filter(f =>
               paths(new Path(head.deltaLog.dataPath, new Path(java.net.URI.create(f.path))).toUri.getPath)
             )
@@ -249,7 +261,6 @@ private[commands] object PublishedChanges {
         }
         if (!explicitCdf) dataActions
         else {
-          val sign    = col(SignColumn)
           val inserts = NetProjection.expand(net.filter(sign > 0)).withColumn("_change_type", lit("insert"))
           val deletes = NetProjection
             .expand(net.filter(sign < 0).withColumn(SignColumn, -sign))

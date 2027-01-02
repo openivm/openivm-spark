@@ -11,10 +11,12 @@ contain the Delta tables, and asynchronous state sync can lag.
 
 Writers to one source dependency index queue fairly within a JVM. Each
 operation releases the store it opened so other drivers can publish.
-The queue and lock retries share `spark.openivm.rocksdb.lockTimeout`
-(default 60 seconds). Retry `OPENIVM_STATE_BUSY` (local queue) or
-`OPENIVM_STATE_LOCKED` (held store). Synchronized roots still require one
-writer; other shared stores still need `spark.openivm.rocksdb.multiProcess`.
+A writer fails once no operation on that index has finished for
+`spark.openivm.rocksdb.lockTimeout` (default 60 seconds), whether an operation
+of this JVM or another driver's lock holds it up. A queue that keeps moving can
+take longer. Retry `OPENIVM_STATE_BUSY` (local queue) or `OPENIVM_STATE_LOCKED`
+(held store). Synchronized roots still require one writer; other shared stores
+still need `spark.openivm.rocksdb.multiProcess`.
 
 RocksDB diagnostic info logs roll at 1 MiB and retain five recent files, even
 while a store stays open. These local `LOG` and `LOG.old.*` files are excluded

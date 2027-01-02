@@ -2,7 +2,10 @@ package org.openivm.spark.commands
 
 import java.io.IOException
 import java.nio.file.{Files, Path, Paths}
+import java.util.UUID
 
+import org.apache.hadoop.fs.{Path => HadoopPath}
+import org.apache.hadoop.fs.local.FirstCommitStopFs
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{DeltaTableVersion, MvCatalog}
@@ -16,10 +19,24 @@ private[commands] object PublishedTableStop {
   val rewrittenQuery = query.replace("SUM(v) AS total", "COALESCE(SUM(v), CAST(0 AS BIGINT)) AS extra")
   def snapshot(spark: SparkSession) = DeltaTableVersion.registeredDeltaLogOption(spark, out).get.update()
   def viewName(root: Path): String  = s"default.pub_stop_${root.getFileName.toString.replace('-', '_')}"
+  def destination(spark: SparkSession, root: Path, managed: Boolean): HadoopPath = {
+    val id = spark.sessionState.sqlParser.parseTableIdentifier(out)
+    if (managed) {
+      PrecommitCreateStop.tables(spark, root)
+      new HadoopPath(MvCommandHelper.mvLocation(spark, id))
+    } else new HadoopPath(spark.sessionState.catalog.defaultTablePath(id))
+  }
   def main(args: Array[String]): Unit = {
-    val root  = Paths.get(args(0))
-    val view  = viewName(root)
+    val root   = Paths.get(args(0))
+    val view   = viewName(root)
+    val rename = args(2) == "fresh-rename" || args(2) == "fresh-managed"
+    if (rename)
+      System.setProperty("spark.hadoop.fs.AbstractFileSystem.file.impl", classOf[FirstCommitStopFs].getName)
     val spark = RetypeStopRestart.start(root, 0)
+    if (rename) {
+      val path = destination(spark, root, args(2) == "fresh-managed")
+      FirstCommitStopFs.destination = Some(new HadoopPath(path, "_delta_log/00000000000000000000.json").toUri.getPath)
+    }
     spark.sql(s"CREATE TABLE $input(k INT,v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     spark.sql(s"INSERT INTO $input VALUES (1,10),(1,20),(2,30)")
     if (args(2).startsWith("reclaim-")) {
@@ -48,7 +65,7 @@ private[commands] object PublishedTableStop {
     val unfinished = args(2).startsWith("finalize")
     val fresh      = args(2).startsWith("fresh-")
     val takeover =
-      if (args(2) == "fresh-before") ", 'openivm.publish.replace'='true'"
+      if (args(2) == "fresh-before" || rename) ", 'openivm.publish.replace'='true'"
       else if (unfinished || fresh) ""
       else {
         spark.sql(s"CREATE TABLE $out USING DELTA AS $query")
@@ -80,7 +97,7 @@ private[commands] object PublishedTableStop {
       Runtime.getRuntime.halt(73)
     }
     CommandConcurrencyInjection.withPublicationPoint(committed =>
-      if (committed == args(2).endsWith("after")) Runtime.getRuntime.halt(73)
+      if (!rename && committed == args(2).endsWith("after")) Runtime.getRuntime.halt(73)
     ) {
       spark.sql(if (refresh) s"REFRESH MATERIALIZED VIEW $view" else ddl).collect()
     }
@@ -145,7 +162,7 @@ class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = 
   }
 
   import PublishedTableStop._
-  Seq("fresh-before", "fresh-after", "before", "after").foreach { point =>
+  Seq("fresh-before", "fresh-rename", "fresh-managed", "fresh-after", "before", "after").foreach { point =>
     it(s"routes a cold first-publication probe at $point without modifying the destination") {
       val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "pub-probe-")
       val view = viewName(root)
@@ -153,6 +170,15 @@ class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = 
       StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
       val spark = RetypeStopRestart.start(root, 1)
       try {
+        val managed = point == "fresh-managed"
+        val path    = destination(spark, root, managed)
+        if (managed) {
+          val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
+          Seq("conversion_history.json", "latest_conversion_log.txt").foreach { file =>
+            fs.create(new HadoopPath(path, s"metadata/$file"), false).close()
+          }
+          PrecommitCreateStop.discover(spark, spark.sessionState.sqlParser.parseTableIdentifier(out), path)
+        }
         val probe = s"SHOW OPENIVM REFRESH ELIGIBILITY $view EXPECT QUERY HASH '${RetypeStopRestart.Hash}'"
         val cold  = spark.sql(probe).head()
         val ddl   = new String(Files.readAllBytes(root.resolve("ddl")), "UTF-8")
@@ -162,10 +188,8 @@ class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = 
           cold.getAs[String]("reason") shouldBe "public_relation_missing"
           cold.getAs[String]("target_table_id") shouldBe null
         }
-        val staged = if (point == "fresh-before") {
-          val id = spark.sessionState.sqlParser.parseTableIdentifier(out)
-          val log =
-            DeltaLog.forTable(spark, new org.apache.hadoop.fs.Path(spark.sessionState.catalog.defaultTablePath(id)))
+        val staged = if (point == "fresh-before" || point == "fresh-rename" || managed) {
+          val log = DeltaLog.forTable(spark, path)
           log.update().version shouldBe -1L
           val fs = log.dataPath.getFileSystem(log.newDeltaHadoopConf())
           val files = fs
@@ -175,10 +199,35 @@ class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = 
             .map(_.getPath)
             .toVector
           files should not be empty
-          files
+          if (managed) {
+            val foreign  = Paths.get(fs.makeQualified(path).toUri).resolve("foreign.parquet")
+            val original = Files.readAllBytes(Paths.get(fs.makeQualified(files.head).toUri))
+            Files.write(foreign, original)
+            intercept[IllegalArgumentException](spark.sql(ddl).collect()).getMessage should include(
+              "Missing publication destination"
+            )
+            log.update().version shouldBe -1L
+            Files.readAllBytes(foreign).toVector shouldBe original.toVector
+            Files.delete(foreign)
+          }
+          if (point == "fresh-rename" || managed) {
+            val temps = fs.listStatus(log.logPath).filter(_.isFile).map(_.getPath).toVector
+            temps.size shouldBe 1
+            fs.getFileStatus(temps.head).getLen should be > 0L
+            val empty = new HadoopPath(log.logPath, s".00000000000000000000.json.${UUID.randomUUID()}.tmp")
+            fs.create(empty, false).close()
+            val later = new HadoopPath(log.logPath, s".00000000000000000001.json.${UUID.randomUUID()}.tmp")
+            fs.create(later, false).close()
+            intercept[IllegalArgumentException](spark.sql(ddl).collect()).getMessage should include(
+              "Missing publication destination"
+            )
+            log.update().version shouldBe -1L
+            fs.delete(later, false) shouldBe true
+            files ++ temps :+ empty
+          } else files
         } else Vector.empty
         val initial = if (point.startsWith("fresh-")) {
-          MvCatalog.relationExists(spark, out) shouldBe false
+          MvCatalog.relationExists(spark, out) shouldBe managed
           None
         } else {
           val cut = snapshot(spark)

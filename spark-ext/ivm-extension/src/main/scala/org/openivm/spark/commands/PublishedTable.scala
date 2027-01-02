@@ -21,6 +21,7 @@ import org.apache.spark.sql.delta.clustering.ClusteringMetadataDomain
 import org.apache.spark.sql.delta.schema.SchemaUtils
 import org.apache.spark.sql.delta.skipping.clustering.{ClusteredTableUtils, ClusteringColumn, ClusteringColumnInfo}
 import org.apache.spark.sql.delta.stats.StatisticsCollection
+import org.apache.spark.sql.delta.openivm.DeltaOptionsAccess
 import org.apache.spark.sql.types.{DataType, StructField, StructType}
 import org.openivm.spark.common.{
   CdfChangeAvailability,
@@ -57,7 +58,7 @@ private[commands] object PublishedTable {
   private val RetiredOwner = Prefix + "retired_owner"
   private val Owner        = "openivm.publication.generation"
   private val Cut          = "openivm.publication.version"
-  private val Receipt      = "openivm.publication.commit"
+  val Receipt              = "openivm.publication.commit"
   private val Stamp        = "openivm.publication.refreshId"
   private val Original     = "openivm.publication.originalVersion"
 
@@ -100,6 +101,8 @@ private[commands] object PublishedTable {
     if (!props.contains(Table)) return false
     val target = sibling(spark, meta)
     if (!MvCatalog.relationExists(spark, sqlIdent(target))) return true
+    if (props.contains(EmptyStart) && DeltaLog.forTable(spark, new Path(props(Location))).update().version < 0L)
+      return true
     val retired            = props.contains(RetiredOwner)
     val initialReplacement = replaces(props) && props.contains(InitialCut)
     if (!retired && !initialReplacement && (!props.contains(Takeover) || props.contains(Prior))) return false
@@ -134,6 +137,28 @@ private[commands] object PublishedTable {
     MvCatalog.qualifiedName(spark, meta.name).copy(table = meta.properties(Table))
 
   private def generation(meta: MvMetadata): String = meta.properties(MvMetadata.TargetDeltaTableIdKey)
+
+  /** Refuses to take the destination of `meta` from another registered view that owns it or declared it before it
+    * published there, as a handoff or a reclaim that stopped does: that view could never publish again. A handoff
+    * guard releases the owner it names, and a view whose table was handed on since declares nothing.
+    */
+  private def requireUnclaimed(
+      spark: SparkSession,
+      meta: MvMetadata,
+      own: String,
+      path: String,
+      owner: Option[String]
+  ): Unit = {
+    val released = meta.properties.contains(Previous)
+    require(
+      MvCatalog.noneRegistered(spark) { other =>
+        def is(id: String) = MvCatalog.generation(other) == id
+        def waits          = owner.forall(id => Seq(Prior, RetiredOwner).exists(other.properties.get(_).contains(id)))
+        !is(own) && (if (owner.exists(is)) !released else intendsDestination(other, path) && waits)
+      },
+      "Cannot replace another publisher's table"
+    )
+  }
 
   def schemaMatches(table: TableIdentifier, expected: StructType, actual: StructType): Unit =
     require(
@@ -178,18 +203,21 @@ private[commands] object PublishedTable {
   private def deltaProperties(props: Map[String, String]): Map[String, String] =
     DeltaConfigs.validateConfigurations(props.filter(_._1.toLowerCase(java.util.Locale.ROOT).startsWith("delta.")))
 
-  private def overwriteSchema(
+  private def needsRewrite(schema: StructType, stored: StructType): Boolean =
+    !DataType.equalsIgnoreNullability(StructType(stored.fields.flatMap(f => schema.find(_.name == f.name))), stored)
+
+  private def takeoverLayout(
       spark: SparkSession,
-      txn: OptimisticTransaction,
       head: Snapshot,
       schema: StructType,
       state: Map[String, String]
-  ): Seq[Action] = {
+  ): (Metadata, Seq[String]) = {
+    val proposed: Metadata = head.metadata.copy(configuration = state)
     def has(path: Seq[String]): Boolean =
       SchemaUtils.findNestedFieldIgnoreCase(schema, path, includeCollections = false).nonEmpty
     val parser = spark.sessionState.sqlParser
     val stats = StatisticsCollection
-      .configuredDeltaStatsColumnSpec(head.metadata)
+      .configuredDeltaStatsColumnSpec(proposed)
       .deltaStatsColumnNamesOpt
       .toSeq
       .flatten
@@ -201,19 +229,32 @@ private[commands] object PublishedTable {
         case attr: UnresolvedAttribute => !has(attr.nameParts)
         case _                         => false
       }
-    } ++ StatisticsCollection.dropDeltaStatsColumns(head.metadata, stats)
-    txn.updateMetadataForTableOverwrite(
-      head.metadata.copy(
-        schemaString = schema.json,
-        partitionColumns = head.metadata.partitionColumns.filter(c => has(Seq(c))),
-        configuration = configuration
-      )
+    } ++ StatisticsCollection.dropDeltaStatsColumns(proposed, stats)
+    val metadata = proposed.copy(
+      schemaString = schema.json,
+      partitionColumns = head.metadata.partitionColumns.filter(c => has(Seq(c))),
+      configuration = configuration
     )
+    val keys = ClusteringMetadataDomain
+      .fromSnapshot(head)
+      .toSeq
+      .flatMap(_.clusteringColumns)
+      .map(ClusteringColumnInfo(head.schema, _).logicalName)
+      .filter(name => has(parser.parseMultipartIdentifier(name)))
+    metadata -> keys
+  }
+
+  private def overwriteSchema(
+      spark: SparkSession,
+      txn: OptimisticTransaction,
+      head: Snapshot,
+      schema: StructType,
+      state: Map[String, String]
+  ): Seq[Action] = {
+    val (metadata, keys) = takeoverLayout(spark, head, schema, state)
+    txn.updateMetadataForTableOverwrite(metadata)
     ClusteringMetadataDomain.fromSnapshot(head).toSeq.flatMap { old =>
-      val columns = old.clusteringColumns
-        .map(ClusteringColumnInfo(head.schema, _).logicalName)
-        .filter(name => has(parser.parseMultipartIdentifier(name)))
-        .map(ClusteringColumn(txn.metadata.schema, _).physicalName)
+      val columns = keys.map(ClusteringColumn(txn.metadata.schema, _).physicalName)
       if (columns == old.clusteringColumns) Nil
       else Seq(ClusteringMetadataDomain(columns).toDomainMetadata[ClusteringMetadataDomain])
     }
@@ -281,6 +322,8 @@ private[commands] object PublishedTable {
       val id    = head.metadata.id
       val owner = head.metadata.configuration.get(Owner)
       if (old.nonEmpty || !replaces(props)) schemaMatches(target, expected, head.metadata.schema)
+      if (old.isEmpty)
+        requireUnclaimed(spark, meta, DeltaTableVersion.requireSnapshot(spark, meta.location).metadata.id, path, owner)
       val prior = old match {
         case Some(view) =>
           require(!changesDestination(view, props), "Replacement changes publication destination")
@@ -291,16 +334,28 @@ private[commands] object PublishedTable {
           continuous(head)
           owner
         case None =>
-          if (replaces(props))
-            require(
-              owner.forall(MvCatalog.generationUnregistered(spark, _)),
-              "Cannot replace another publisher's table"
-            )
-          else
+          if (!replaces(props))
             require(
               owner.isEmpty && props.get(Takeover).contains(s"$id@${head.version}"),
               "Takeover requires the original unowned Delta UUID@version"
             )
+          val changing = !DataType.equalsIgnoreNullability(expected, head.metadata.schema)
+          val rewrite  = changing && needsRewrite(expected, head.metadata.schema)
+          if (owner.nonEmpty || (changing && !rewrite)) PublishedChanges.requireExact(spark, head, expected)
+          if (changing) {
+            val state            = head.metadata.configuration ++ deltaProperties(props)
+            val (metadata, keys) = takeoverLayout(spark, head, projectedSchema(expected, head.metadata.schema), state)
+            if (metadata.partitionColumns.nonEmpty)
+              DeltaOptionsAccess.validatePartitions(metadata.schema, metadata.partitionColumns)
+            if (keys.nonEmpty)
+              validateDestinationLayout(
+                metadata.schema,
+                Nil,
+                keys.map(spark.sessionState.sqlParser.parseMultipartIdentifier),
+                metadata.configuration,
+                spark
+              )
+          }
           val source = DeltaLog.forTable(spark, new Path(meta.location)).update()
           if (!replaces(props))
             parity(
@@ -362,7 +417,7 @@ private[commands] object PublishedTable {
       )
     }
     require(
-      owner.forall(o => o == generation(meta) || retired.contains(o) && MvCatalog.generationUnregistered(spark, o)),
+      owner.forall(o => o == generation(meta) || retired.contains(o)),
       "Cannot replace another publisher's table"
     )
     validateCatalogRegistration(
@@ -446,19 +501,24 @@ private[commands] object PublishedTable {
         )
         .map(table => source.deltaLog.createRelation(Nil, Some(source), Some(table)).schema)
         .getOrElse(spark.table(sqlIdent(name)).schema)
-      val reclaim      = creating && retake && !attached && props.contains(InitialCut)
-      val schemaChange = reclaim && !DataType.equalsIgnoreNullability(schema, head.metadata.schema)
-      val rewriteSchema = schemaChange &&
-        !DataType.equalsIgnoreNullability(
-          StructType(head.metadata.schema.fields.flatMap(f => schema.find(_.name == f.name))),
-          head.metadata.schema
-        )
+      val reclaim       = creating && retake && !attached && props.contains(InitialCut)
+      val schemaChange  = reclaim && !DataType.equalsIgnoreNullability(schema, head.metadata.schema)
+      val rewriteSchema = schemaChange && needsRewrite(schema, head.metadata.schema)
+      lazy val managed = emptyStart && LakehouseRoots.managedTablesRoot(spark, target.database).nonEmpty &&
+        normalizePath(spark, new Path(mvLocation(spark, target))) == path
+      def unclaimed =
+        !MvCatalog.relationExists(spark, sqlIdent(target)) ||
+          (managed && discoveredFirstCommit(spark, target, path).exists { entry =>
+            unclaimedCreateData(spark, target, target, path, includeNested = true, discovery = Some(entry))
+          })
       if (fresh) {
         require(
           creating && !first && !props
             .contains(Prior) && retired.isEmpty && props.get(InitialCut).contains(s"$owner@${source.version}") &&
-            !MvCatalog.relationExists(spark, sqlIdent(target)) &&
-            ReservedCreate.uncommittedTarget(spark, log.dataPath, allowData = emptyStart),
+            unclaimed &&
+            ReservedCreate
+              .firstCommitTemps(spark, log.dataPath, managed, allowStagedData = emptyStart)
+              .exists(count => emptyStart || count == 0),
           s"Missing publication destination $target"
         )
       } else {
@@ -598,6 +658,9 @@ private[commands] object PublishedTable {
           "Publisher backing table changed before commit"
         )
         CommandConcurrencyInjection.publicationCommit(committed = false)
+        if (fresh) require(unclaimed, s"Publication destination was claimed: $target")
+        if (creating && !fresh && !attached && (retake || first || props.contains(Previous)))
+          requireUnclaimed(spark, meta, owner, path, state.get(Owner))
         if (retake) {
           val latest = log.update()
           require(

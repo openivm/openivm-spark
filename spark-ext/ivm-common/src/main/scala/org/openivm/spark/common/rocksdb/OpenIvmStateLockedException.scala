@@ -85,7 +85,7 @@ object OpenIvmStateLockedException {
     val reason = cause match {
       case _: InterruptedException => s"Waiting for the store lock on the state of $owner was interrupted"
       case _: java.util.concurrent.TimeoutException =>
-        s"Waiting for the store lock on the state of $owner timed out after $waitedMs ms"
+        s"Waiting for the store lock on the state of $owner timed out: no operation finished for $waitedMs ms"
       case _ =>
         s"A commit to the state of $owner did not finish within $waitedMs ms, so its committed state could not be read"
     }

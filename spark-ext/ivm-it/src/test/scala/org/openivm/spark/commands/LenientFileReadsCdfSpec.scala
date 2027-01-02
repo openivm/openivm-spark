@@ -469,7 +469,12 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
       // Prior releases signed SET strings before normalizing the two read flags.
       val saved = meta(view.name)
       val digest = MvCommandHelper.withSessionConf(spark, Map(option -> "tRuE")) {
-        FullSourceSnapshot.settingsDigest(spark.version, SqlSettingsDigestInput(spark), true, false)
+        FullSourceSnapshot.settingsDigest(
+          spark.version,
+          SqlSettingsDigestInput(spark),
+          ignoreBinaryOutputStyle = true,
+          ignorePartitionSizing = false
+        )
       }
       val clock  = saved.properties(ClockedCdf.Property)
       val legacy = s"${clock.takeWhile(_ != '|')}|$digest:${clock.split(':').last}"

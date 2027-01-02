@@ -154,6 +154,30 @@ class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-disco
     assertMvCorrect("default.mcd_unclaimed", "SELECT v FROM mcd_unclaimed_src")
   }
 
+  Seq(false, true).foreach { parquet =>
+    it(s"only uses an empty unclaimed backing folder (contains Parquet: $parquet)") {
+      val view     = s"mcd_backed_$parquet"
+      val src      = s"mcd_backed_src_$parquet"
+      val location = new Path(s"$warehouseDir/Tables/${view}__ivm_data")
+      if (parquet) sql("SELECT 99 AS k").write.parquet(location.toString)
+      else location.getFileSystem(spark.sessionState.newHadoopConf()).mkdirs(location) shouldBe true
+      sql(s"CREATE TABLE $src (k INT, v INT) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1, 4), (1, 6), (2, 7)")
+      val body     = s"SELECT k, AVG(v) AS mean FROM $src GROUP BY k"
+      def create() = sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+      if (parquet) {
+        intercept[IllegalArgumentException](create()).getMessage should include("unproven CREATE location")
+        spark.read.parquet(location.toString).collect().toList shouldBe List(org.apache.spark.sql.Row(99))
+        spark.catalog.tableExists(view) shouldBe false
+        spark.catalog.tableExists(s"${view}__ivm_data") shouldBe false
+      } else {
+        create()
+        spark.catalog.tableExists(s"${view}__ivm_data") shouldBe true
+        assertMvCorrect(view, body)
+      }
+    }
+  }
+
   it("refuses an occupied opaque destination before the staged data write") {
     val view = "mcd_opaque"
     val src  = "mcd_opaque_src"

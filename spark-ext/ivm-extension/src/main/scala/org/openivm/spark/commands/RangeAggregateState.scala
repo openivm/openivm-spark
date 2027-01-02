@@ -576,7 +576,7 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
       }
       sign(versions, groups, version)
     }
-    def digest(before: Boolean): String = signed(read, before, SparkRelease(spark.version))
+    def digest(before: Boolean): String = signed(read, before, SparkRelease.of(spark, query))
     // An engine before #319 signed every column a `SELECT *` in a CTE or a subquery brings in.
     def referenced(version: String): String = signed(SourceReadColumns.referenced(query), true, version)
     // The signature a generation stamped before #297: every column, with comments, and key positions, as the
@@ -607,7 +607,7 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
     val old = previous.map(v =>
       decode(v)
         .filter(g =>
-          Seq(SparkRelease(spark.version), spark.version).distinct.exists(version =>
+          Seq(SparkRelease.of(spark, query), spark.version).distinct.exists(version =>
             g.signature == signed(read, true, version) ||
               g.signature == referenced(version) || legacy(version).contains(g.signature)
           )

@@ -94,7 +94,8 @@ private[commands] object FullSourceSnapshot {
   ): String =
     settingsDigest(
       s"${SparkRelease(spark.version)}:semantic",
-      SqlSettingsDigestInput.semantic(spark, ignoredBy(spark, plans)),
+      SqlSettingsDigestInput.semantic(spark, ignoredBy(spark, plans)) ++ SqlSettingsDigestInput
+        .readVersion(spark, plans),
       ignoreBinaryOutputStyle,
       ignorePartitionSizing
     )
@@ -163,7 +164,9 @@ private[commands] object FullSourceSnapshot {
     val conf    = spark.sessionState.conf
     val ignored = ignoredBy(spark, Seq(clockPlan, scopePlan))
     val raw =
-      if (semantic) SqlSettingsDigestInput.semantic(spark, ignored)
+      if (semantic)
+        SqlSettingsDigestInput.semantic(spark, ignored) ++
+          SqlSettingsDigestInput.readVersion(spark, Seq(clockPlan, scopePlan))
       else if (legacy) SqlSettingsDigestInput(spark, ignored)
       else SqlSettingsDigestInput.effective(spark, ignored)
     val version =

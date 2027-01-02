@@ -1490,6 +1490,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       case Some(column) =>
         profile.timeStep("clock_window_overwrite", s"moved_column=$column")(replace())
         None
+      case None if meta.sourceTables.isEmpty && region.isEmpty && PublishedChanges.replaceSlice(meta, rows)(identity) =>
+        None
       case None =>
         val prior = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = head.version))
         if (RecomputeDiff.supports(prior.schema)) {

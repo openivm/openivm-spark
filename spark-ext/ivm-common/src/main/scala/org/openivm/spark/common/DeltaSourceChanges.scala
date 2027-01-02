@@ -730,8 +730,12 @@ object DeltaSourceChanges {
             readContractChanges(current, m, readColumns, ignoreOrder = true).isEmpty
           case _ => false
         }
+        // A reader that cannot compare the rows of two files, or that lacks an expired file to replay, restarts at a
+        // publication that replaced them all.
+        val exact = publication && (skip || tombstones.isEmpty || tombstones.size < before ||
+          ((cdf || SourceVersionDelta.supportsBagDiff(readSnapshot.schema)) && checks.present(added, removed, cdc)))
         val overwrite = !managed && version > 0L && isOverwrite(commit) &&
-          !publication &&
+          !exact &&
           files.size == added.size && tombstones.size == removed.size &&
           wholeSource(current, commit, skip, before, removed, added, reviewAmbiguous(version))
         if (overwrite) reset(operation, before)
@@ -1570,17 +1574,24 @@ object DeltaSourceChanges {
     private val seen      = mutable.Set.empty[Path]
     private val pending   = mutable.LinkedHashMap.empty[Path, Future[Unit]]
 
-    def verify(change: Change): Unit = verifyAll(Seq(change))
+    def verify(change: Change): Unit = batch(submit(change.added, change.removed, change.cdc))
 
     def verifyAll(changes: Seq[Change]): Unit = batch {
-      changes.foreach { change =>
-        if (cdf && change.cdc.nonEmpty) change.cdc.foreach(f => check(absolute(f.path), Some(f.size)))
-        else {
-          change.added.foreach(dataFile)
-          change.removed.foreach(dataFile)
-        }
-      }
+      changes.foreach(change => submit(change.added, change.removed, change.cdc))
     }
+
+    def present(added: Seq[AddFile], removed: Seq[AddFile], cdc: Seq[AddCDCFile]): Boolean =
+      try {
+        batch(submit(added, removed, cdc))
+        true
+      } catch { case _: java.io.FileNotFoundException => false }
+
+    private def submit(added: Seq[AddFile], removed: Seq[AddFile], cdc: Seq[AddCDCFile]): Unit =
+      if (cdf && cdc.nonEmpty) cdc.foreach(f => check(absolute(f.path), Some(f.size)))
+      else {
+        added.foreach(dataFile)
+        removed.foreach(dataFile)
+      }
 
     def data(files: Seq[AddFile]): Unit = batch(files.foreach(dataFile))
 

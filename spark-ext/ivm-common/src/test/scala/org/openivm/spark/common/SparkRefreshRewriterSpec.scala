@@ -17,6 +17,16 @@ import org.scalatest.matchers.should.Matchers
   * and assert each rewrite invariant in isolation.
   */
 class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
+  it("splits executable full outer probes without changing quoted SQL or comments") {
+    val probe = "EXISTS (SELECT 1 FROM openivm_affected WHERE _k <=> openivm_left_key OR _k <=> openivm_right_key)"
+    val prefix =
+      raw"""SELECT 'it''s $probe', `$probe`, ${SparkRefreshRewriter.NativeSparkLiteralMarker}'it\'s $probe'
+         |FROM t /* $probe */ WHERE """.stripMargin
+    SparkRefreshRewriter.splitFullOuterKeyProbe(prefix + probe) shouldBe prefix +
+      "(EXISTS (SELECT 1 FROM openivm_affected WHERE _k <=> openivm_left_key) OR " +
+      "EXISTS (SELECT 1 FROM openivm_affected WHERE _k <=> openivm_right_key))"
+  }
+
   it("scopes a left-join replacement whose original key has no source lineage") {
     val path   = "/bench/view_delta"
     val delta  = s"delta.`$path`"

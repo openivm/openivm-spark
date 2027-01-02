@@ -117,6 +117,34 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("keeps newer commits after retention prunes the manifest of one whose cleanup was interrupted") {
+    val root   = newDbDir("uncleaned")
+    val key    = RocksDBCodec.utf8("view")
+    def open() = new OpenIvmRocksDB(root.getAbsolutePath, OpenIvmRocksDBConf.default, Seq("meta"))
+    val db     = open()
+    def write(value: String): Unit = {
+      db.withBatch(batch => db.put(batch, "meta", key, RocksDBCodec.utf8(value)))
+      ()
+    }
+    try {
+      write("v1")
+      val error = new java.io.IOException("after manifest")
+      db.setAfterManifestHookForTesting(() => throw error)
+      intercept[java.io.IOException](write("v2")) shouldBe error
+      db.setAfterManifestHookForTesting(() => ())
+      (3 to 6).foreach(version => write(s"v$version"))
+      db.cleanup(3)
+      db.manifestVersions.min shouldBe 3L
+      db.close()
+      val reopened = open()
+      try reopened.get("meta", key).map(RocksDBCodec.fromUtf8) shouldBe Some("v6")
+      finally reopened.close()
+    } finally {
+      closeQuietly(db)
+      deleteRecursively(root)
+    }
+  }
+
   it("reseals a restored dependency store after a rollback wrote legacy commits past its head") {
     val root   = newDbDir("rollback").getAbsoluteFile
     val store  = "streaming/dependencies/rocksdb"

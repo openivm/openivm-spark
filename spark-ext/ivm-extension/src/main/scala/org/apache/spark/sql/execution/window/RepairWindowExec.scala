@@ -14,21 +14,23 @@ case class RepairWindowExec(
     windowExpression: Seq[NamedExpression],
     partitionSpec: Seq[Expression],
     orderSpec: Seq[SortOrder],
-    child: SparkPlan,
-    override val requiredChildDistribution: Seq[Distribution]
-) extends RepairWindowCompat {
-  // WindowExecBase inherits extra abstract methods on Microsoft Spark. Keep the planned distribution
-  // without implementing that runtime-specific interface.
-  override def output: Seq[Attribute]           = child.output ++ windowExpression.map(_.toAttribute)
-  override def outputOrdering: Seq[SortOrder]   = child.outputOrdering
-  override def outputPartitioning: Partitioning = child.outputPartitioning
+    child: SparkPlan
+)(override val requiredChildDistribution: Seq[Distribution])
+    extends RepairWindowCompat {
+  // Keep the native distribution on plan copies, but not in equality: Spark does not canonicalize
+  // the expression IDs inside Distribution, and partitionSpec already identifies the keys.
+  override protected def otherCopyArgs: Seq[AnyRef] = Seq(requiredChildDistribution)
+  override def output: Seq[Attribute]               = child.output ++ windowExpression.map(_.toAttribute)
+  override def outputOrdering: Seq[SortOrder]       = child.outputOrdering
+  override def outputPartitioning: Partitioning     = child.outputPartitioning
   override def requiredChildOrdering: Seq[Seq[SortOrder]] =
     Seq(partitionSpec.map(SortOrder(_, Ascending)) ++ orderSpec)
 
   override lazy val metrics: Map[String, SQLMetric] = Map(
     "spillSize" -> SQLMetrics.createSizeMetric(sparkContext, "window bytes spilled")
   )
-  override protected def withNewChildInternal(newChild: SparkPlan): RepairWindowExec = copy(child = newChild)
+  override protected def withNewChildInternal(newChild: SparkPlan): RepairWindowExec =
+    copy(child = newChild)(requiredChildDistribution)
 
   override protected def doExecute(): RDD[InternalRow] = {
     val pairs      = windowFrameExpressionFactoryPairs

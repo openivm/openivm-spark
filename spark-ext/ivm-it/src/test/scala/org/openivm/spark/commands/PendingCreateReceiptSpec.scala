@@ -2,16 +2,20 @@ package org.openivm.spark.commands
 
 import java.nio.file.{Files, Path, Paths}
 
+import org.apache.hadoop.fs.{Path => HadoopPath}
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.DeltaTableVersion
 import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
 private[commands] object PendingCreateReceiptStop {
   val view                     = "dbo.pcr_required"
+  val options                  = " WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
   def body(root: Path): String = s"SELECT id FROM ${ColdCreateProof.source(root)}"
-  def ddl(root: Path): String =
+  def ddl(root: Path, options: String = ""): String =
     s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view " +
-      s"""TBLPROPERTIES ('${MvColumnContract.Property}'='["id"]') REFRESH POLICY INCREMENTAL STRICT AS ${body(root)}"""
+      s"""TBLPROPERTIES ('${MvColumnContract.Property}'='["id"]') REFRESH POLICY INCREMENTAL STRICT AS """ +
+      body(root) + options
 
   def smallFiles(spark: SparkSession): Unit = {
     spark.conf.set("spark.sql.files.maxRecordsPerFile", "1")
@@ -30,7 +34,7 @@ private[commands] object PendingCreateReceiptStop {
     if (!args.drop(1).contains("append")) smallFiles(spark)
     CreateRecoveryProof.withPublicationHook { (path, promoted) =>
       if (promoted && path.getName == cut) Runtime.getRuntime.halt(73)
-    }(spark.sql(ddl(root)).collect())
+    }(spark.sql(ddl(root, if (args.drop(1).contains("options")) options else "")).collect())
     throw new IllegalStateException(s"Expected driver loss before constrained commit $cut")
   }
 }
@@ -71,7 +75,30 @@ class PendingCreateReceiptSpec extends ColdCreateProofFixture {
     }
   }
 
-  it("finishes the original registered constrained append without removing its rows or accepting another claim") {
+  it("does not seal a declared load for a retry with other source options") {
+    import PendingCreateReceiptStop._
+    val directory = root("pending-options")
+    stopDriver(directory, "org.openivm.spark.commands.PendingCreateReceiptStop", "append", "options")
+    StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
+    session(directory, 1) { spark =>
+      FabricLakehouseCatalog.alias(spark, "dbo", Files.readString(directory.resolve("database")))
+      val path   = MvCommandHelper.mvLocation(spark, spark.sessionState.sqlParser.parseTableIdentifier(view))
+      val before = DeltaTableVersion.requireSnapshot(spark, path)
+      before.version shouldBe 1L
+      before.metadata.configuration(MvCommandHelper.CreateRecoveryWatermarksMarker) shouldBe "pending"
+      val changed = ddl(directory, options.replace("'cdf'", "'log'"))
+      intercept[IllegalArgumentException](spark.sql(changed).collect()).getMessage should include(
+        "Recovered Delta input definition changed"
+      )
+      val refused = DeltaTableVersion.requireSnapshot(spark, path)
+      (refused.version, refused.metadata) shouldBe ((before.version, before.metadata))
+      spark.sql(ddl(directory, options)).collect()
+      DeltaTableVersion.requireSnapshot(spark, path).metadata.id shouldBe before.metadata.id
+      sameBag(spark.table(view), spark.sql(body(directory)))
+    }
+  }
+
+  it("finishes the original registered constrained append without accepting another claim or source history") {
     import PendingCreateReceiptStop._
     val directory = root("pending-seal")
     stopDriver(directory, "org.openivm.spark.commands.PendingCreateReceiptStop", "append")
@@ -91,6 +118,24 @@ class PendingCreateReceiptSpec extends ColdCreateProofFixture {
       )
       DeltaTableVersion.requireSnapshot(spark, path).version shouldBe 1L
       spark.sql("DROP TABLE default.pcr_required")
+
+      val source = directory.resolve("source")
+      val saved  = directory.resolve("source-original")
+      val first  = "_delta_log/00000000000000000000.json"
+      Files.move(source, saved)
+      Files.createDirectories(source.resolve("_delta_log"))
+      Files.copy(saved.resolve(first), source.resolve(first))
+      DeltaLog.invalidateCache(spark, new HadoopPath(source.toUri))
+      spark.sql(s"INSERT INTO ${ColdCreateProof.source(directory)} VALUES (9)")
+      intercept[IllegalStateException](spark.sql(ddl(directory)).collect()).getMessage should include(
+        CreateLoadInputs.Reason
+      )
+      val refused = DeltaTableVersion.requireSnapshot(spark, path)
+      (refused.version, refused.metadata) shouldBe ((before.version, before.metadata))
+      Files.move(source, directory.resolve("source-fork"))
+      Files.move(saved, source)
+      DeltaLog.invalidateCache(spark, new HadoopPath(source.toUri))
+
       spark.sql(ddl(directory)).collect()
       val after = DeltaTableVersion.requireSnapshot(spark, path)
       after.version shouldBe 2L

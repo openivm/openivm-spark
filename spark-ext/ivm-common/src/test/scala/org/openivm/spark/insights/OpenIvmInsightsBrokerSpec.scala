@@ -585,8 +585,8 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
     }
 
     it("emits R3 with safe failure identity and no exception-message leakage") {
-      val requestId = "regular-spark-failure"
-      val hiddenText    = "secret-r3-message"
+      val requestId  = "regular-spark-failure"
+      val hiddenText = "secret-r3-message"
       OpenIvmInsightsBroker.begin(
         spark,
         requestId,

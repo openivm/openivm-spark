@@ -560,6 +560,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
   private val EmptyBytes = Array.emptyByteArray
 
+  private val PendingCreateKey               = RocksDBCodec.utf8("pending_create_v1")
   private val NameMetaKey                    = RocksDBCodec.utf8("name")
   private val QuerySqlMetaKey                = RocksDBCodec.utf8("query_sql")
   private val RefreshTypeMetaKey             = RocksDBCodec.utf8("refresh_type")
@@ -846,6 +847,36 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     ()
   }
 
+  // The ledger is in another store. Only this shard can attest that publication has not
+  // completed: the batch installing the registration consumes the intent, even on a crash.
+  def preparePublication(spark: SparkSession, name: TableIdentifier, intent: Array[Byte]): Unit = {
+    val db = openPerMvDb(spark, serializeName(name))
+    db.withSession {
+      require(registration(db.reader.get).isEmpty, s"CREATE already registered: $name")
+      db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, MetaCf, PendingCreateKey, intent))
+      ()
+    }
+  }
+
+  def pendingPublication(spark: SparkSession, name: TableIdentifier, intent: Array[Byte]): Boolean =
+    openExistingPerMvDbAt(spark, perMvDbPath(spark, serializeName(name))).exists { db =>
+      db.withSession {
+        val reader  = db.reader
+        val entries = reader.scan(MetaCf, EmptyBytes)
+        entries.size == 1 && entries.head._1.sameElements(PendingCreateKey) &&
+        entries.head._2.sameElements(intent) && reader.scan(PropertiesCf, EmptyBytes).isEmpty
+      }
+    }
+
+  def withdrawPublication(spark: SparkSession, name: TableIdentifier, intent: Array[Byte]): Unit =
+    openExistingPerMvDbAt(spark, perMvDbPath(spark, serializeName(name))).foreach { db =>
+      db.withSession {
+        if (db.get(MetaCf, PendingCreateKey).exists(_.sameElements(intent)))
+          db.withBatch(batch => OpenIvmRocksDBBatchOps.delete(db, batch, MetaCf, PendingCreateKey))
+        ()
+      }
+    }
+
   override def prepareCreate(spark: SparkSession, name: TableIdentifier): Unit = {
     openPerMvDb(spark, serializeName(name))
     ()
@@ -1058,6 +1089,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
     perMvDb.withSession {
       perMvDb.withBatch { batch =>
+        OpenIvmRocksDBBatchOps.delete(perMvDb, batch, MetaCf, PendingCreateKey)
         writeMetadata(perMvDb, batch, meta)
         rewriteProperties(perMvDb, batch, meta.properties)
         StagingCatalog.markConsumedInBatch(perMvDb, batch, paths)
@@ -1119,7 +1151,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       .sortBy(m => serializeName(m.name))
   }
 
-  def generationUnregistered(spark: SparkSession, generation: String): Boolean = {
+  def noneRegistered(spark: SparkSession, matches: MvMetadata => Boolean): Boolean = {
     OpenIvmStateSync.maybeRestore(spark)
     OpenIvmStatePaths.mvDbPathsForOwnershipProof(spark).forall { path =>
       val stored = OpenIvmStateBarrier.withMetadataRead(path) {
@@ -1136,7 +1168,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
               else throw new java.io.IOException(s"Cannot read MV registration at $path")
             }
       }
-      stored.forall(MvCatalog.hasDifferentGeneration(_, generation))
+      !stored.exists(matches)
     }
   }
 
@@ -2130,16 +2162,16 @@ object MvCatalog {
   def listReadOnly(spark: SparkSession): Seq[MvMetadata] =
     committedCatalog(spark).fold(backend(spark).listReadOnly(spark))(_.views)
 
-  private[common] def hasDifferentGeneration(meta: MvMetadata, generation: String): Boolean = {
-    val stored = meta.properties.get(MvMetadata.TargetDeltaTableIdKey).filter(_.nonEmpty).getOrElse {
+  /** The Delta table ID a registration names, which every registration records. */
+  private[spark] def generation(meta: MvMetadata): String =
+    meta.properties.get(MvMetadata.TargetDeltaTableIdKey).filter(_.nonEmpty).getOrElse {
       throw new IllegalStateException(s"Missing Delta generation for ${meta.name}")
     }
-    stored != generation
-  }
 
-  private[spark] def generationUnregistered(spark: SparkSession, generation: String): Boolean =
-    if (FeatureGate.deltaCatalogEnabled(spark)) DeltaMvCatalogBackend.generationUnregistered(spark, generation)
-    else RocksDbMvCatalogBackend.generationUnregistered(spark, generation)
+  /** Whether no registration matches, proven from every one of them: an unreadable registration fails. */
+  private[spark] def noneRegistered(spark: SparkSession)(matches: MvMetadata => Boolean): Boolean =
+    if (FeatureGate.deltaCatalogEnabled(spark)) DeltaMvCatalogBackend.noneRegistered(spark, matches)
+    else RocksDbMvCatalogBackend.noneRegistered(spark, matches)
 
   def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata] =
     OpenIvmStateBarrier.withMutation(spark, writer = false) { backend(spark).viewsForSource(spark, table) }

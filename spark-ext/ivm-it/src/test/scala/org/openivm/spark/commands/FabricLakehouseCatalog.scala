@@ -73,6 +73,7 @@ object FabricLakehouseCatalog {
 
   private final class Aliasing(delegate: ExternalCatalog) extends InvocationHandler {
     @volatile var listed = Map.empty[String, String]
+    @volatile var folded = Set.empty[String]
 
     val internal         = new ConcurrentHashMap[String, String]()
     val managed          = ConcurrentHashMap.newKeySet[String]()
@@ -119,7 +120,10 @@ object FabricLakehouseCatalog {
     }
 
     private def resolve(arg: AnyRef): AnyRef = arg match {
-      case name: String => listed.collectFirst { case (db, `name`) => db }.getOrElse(internal.getOrDefault(name, name))
+      case name: String =>
+        listed
+          .collectFirst { case (db, label) if label == name || (folded(db) && label.equalsIgnoreCase(name)) => db }
+          .getOrElse(internal.getOrDefault(name, name))
       case table: CatalogTable =>
         table.identifier.database.flatMap(db => Option(internal.get(db))).fold[AnyRef](table) { db =>
           table.copy(identifier = table.identifier.copy(database = Some(db)))
@@ -173,7 +177,8 @@ object FabricLakehouseCatalog {
           case names: Seq[_] if method.getName == "listDatabases" && listed.nonEmpty =>
             names.map(name => listed.getOrElse(name.toString, name.toString))
           case found: CatalogDatabase if method.getName == "getDatabase" && listed.contains(found.name) =>
-            found.copy(name = listed(found.name))
+            val name = listed(found.name)
+            found.copy(name = if (folded(found.name)) name.toLowerCase(Locale.ROOT) else name)
           case found: CatalogTable if method.getName == "getTable" && listed.values.exists(_ == args(0)) =>
             found.copy(identifier = found.identifier.copy(database = Some(args(0).toString)))
           case found: CatalogDatabase if method.getName == "getDatabase" =>
@@ -191,9 +196,11 @@ object FabricLakehouseCatalog {
     aliasing(spark).internal.put(schema, internal)
 
   /** Fabric lists the expanded namespace and echoes the spelling used to read each table. */
-  def listAs(spark: SparkSession, schema: String, expanded: String): Unit = {
+  def listAs(spark: SparkSession, schema: String, expanded: String, foldLookup: Boolean = false): Unit = {
     val handler = aliasing(spark)
-    handler.listed += internalName(handler, schema) -> expanded
+    val db      = internalName(handler, schema)
+    handler.listed += db -> expanded
+    if (foldLookup) handler.folded += db
   }
 
   /** How many direct lookups of a relation by a schema's own name the lakehouse refused so far, in every session. */

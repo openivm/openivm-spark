@@ -252,6 +252,7 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers {
             }
             error.getStatus.getCode shouldBe Status.Code.Corruption
             if (operation == "prefix") { seen should be > 0; seen should be < 64 }
+            if (operation == "range") store.withBatch(batch => store.put(batch, "scan", key(0), value(64)))
           } finally {
             store.close()
             writeByte(first)
@@ -272,7 +273,10 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers {
           val repaired = new OpenIvmRocksDB(root.toString, OpenIvmRocksDBConf.default, Seq("scan"))
           try {
             repaired.load()
-            (0 until 64).foreach(id => repaired.get("scan", key(id)).exists(_.sameElements(value(id))) shouldBe true)
+            (0 until 64).foreach { id =>
+              val expected = value(if (operation == "range" && id == 0) 64 else id)
+              repaired.get("scan", key(id)).exists(_.sameElements(expected)) shouldBe true
+            }
             repaired.prefixScan(internal, Array.emptyByteArray).toVector shouldBe empty
           } finally repaired.close()
         } finally {
@@ -282,6 +286,70 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers {
           finally paths.close()
         }
       }
+    }
+  }
+
+  it("serves no read or commit over a batch it could not roll back") {
+    val root                      = Files.createTempDirectory("openivm-rocks-rollback-error-")
+    val conf                      = OpenIvmRocksDBConf.default.copy(maxWriteBatchBytes = 1024L)
+    def key(id: Int): Array[Byte] = RocksDBCodec.utf8(f"$id%04d")
+    def value(id: Int): Array[Byte] = {
+      val bytes = new Array[Byte](16384)
+      new java.util.Random(id.toLong).nextBytes(bytes)
+      bytes
+    }
+    def ssts(): Set[java.nio.file.Path] = {
+      val files = Files.newDirectoryStream(root, "*.sst")
+      try files.iterator().asScala.toSet
+      finally files.close()
+    }
+    def flipByte(file: java.nio.file.Path, offset: Long): Unit = {
+      val block = new RandomAccessFile(file.toFile, "rw")
+      try {
+        block.seek(offset)
+        val byte = block.readUnsignedByte()
+        block.seek(offset)
+        block.writeByte(byte ^ 1)
+      } finally block.close()
+    }
+    val store = new OpenIvmRocksDB(root.toString, conf, Seq("scan"))
+    try {
+      store.withBatch(batch => (0 until 64).foreach(id => store.put(batch, "scan", key(id), value(id))))
+      var damaged = Option.empty[(java.nio.file.Path, Long)]
+      val stopped = intercept[IllegalStateException](store.withBatch { batch =>
+        store.deleteRange(batch, "scan", key(0), key(64))
+        val before = ssts()
+        val handle = classOf[OpenIvmRocksDB].getDeclaredFields.find(_.getName.endsWith("dbHandle")).get
+        handle.setAccessible(true)
+        val flush = classOf[OpenIvmRocksDB].getDeclaredMethods.find(_.getName.endsWith("flushColumnFamilies")).get
+        flush.setAccessible(true)
+        flush.invoke(store, handle.get(store), Seq(OpenIvmRocksDB.InternalTxnColumnFamilyName))
+        damaged = (ssts() -- before).toSeq
+          .map(file => file -> Files.readAllBytes(file).indexOfSlice(value(32).take(32)).toLong)
+          .find(_._2 >= 0L)
+        damaged should not be empty
+        damaged.foreach { case (file, offset) => flipByte(file, offset) }
+        throw new IllegalStateException("stopped batch")
+      })
+      stopped.getSuppressed.map(_.getClass) shouldBe Array(classOf[RocksDBException])
+      def commit(): Long = store.withBatch(batch => store.put(batch, "scan", key(0), value(64)))
+      for (use <- Seq(() => store.get("scan", key(1)), () => commit()))
+        intercept[RocksDBException](use()).getStatus.getCode shouldBe Status.Code.Corruption
+      damaged.foreach { case (file, offset) => flipByte(file, offset) }
+      (0 until 64).foreach(id => store.get("scan", key(id)).exists(_.sameElements(value(id))) shouldBe true)
+      commit()
+      store.close()
+      val reopened = new OpenIvmRocksDB(root.toString, conf, Seq("scan"))
+      try {
+        (0 until 64).foreach { id =>
+          reopened.get("scan", key(id)).exists(_.sameElements(value(if (id == 0) 64 else id))) shouldBe true
+        }
+      } finally reopened.close()
+    } finally {
+      store.close()
+      val paths = Files.walk(root)
+      try paths.iterator().asScala.toVector.reverse.foreach(Files.delete)
+      finally paths.close()
     }
   }
 

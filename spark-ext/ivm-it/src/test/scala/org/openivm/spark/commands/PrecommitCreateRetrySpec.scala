@@ -5,20 +5,35 @@ import java.nio.file.{Files, Path, Paths}
 import java.util.UUID
 
 import org.apache.hadoop.fs.{Path => HadoopPath}
+import org.apache.hadoop.fs.local.FirstCommitStopFs
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, LakehouseRoots, MvCatalog}
+import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
+import org.apache.spark.sql.types.StructType
+import org.openivm.spark.common.{
+  DeltaTableVersion,
+  FeatureGate,
+  LakehouseRoots,
+  MvCatalog,
+  OpenIvmCreateNotAdoptedException
+}
 import org.openivm.spark.common.rocksdb.{OpenIvmStateSync, StateSyncWriterLeaseSpec}
 import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingPathFault, StreamingTableDefinition}
 
 import scala.jdk.CollectionConverters._
 
 private[commands] object PrecommitCreateStop {
-  val source    = "default.pc781_source"
-  val aggregate = TableIdentifier("pc781_sum", Some("default"))
-  val aggView   = "default.pc781_sum"
-  val aggQuery  = s"SELECT k, count(*) AS copies, sum(v) AS total FROM $source GROUP BY k"
-  val aggDdl    = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $aggView REFRESH POLICY INCREMENTAL STRICT AS $aggQuery"
+  val source        = "default.pc781_source"
+  val aggregate     = TableIdentifier("pc781_sum", Some("default"))
+  val aggView       = "default.pc781_sum"
+  val aggQuery      = s"SELECT k, count(*) AS copies, sum(v) AS total FROM $source GROUP BY k"
+  val aggDdl        = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $aggView REFRESH POLICY INCREMENTAL STRICT AS $aggQuery"
+  val required      = TableIdentifier("pcr_rename", Some("default"))
+  val requiredView  = "default.pcr_rename"
+  val requiredQuery = s"SELECT k, v FROM $source"
+  val requiredDdl = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $requiredView " +
+    s"""TBLPROPERTIES ('${MvColumnContract.Property}'='["k"]', """ +
+    s"'${MaterializedViewLifecycle.QueryHashKey}'='${RetypeStopRestart.Hash}') REFRESH POLICY INCREMENTAL STRICT AS $requiredQuery"
   val skipDb    = "pcr765_raw"
   val skipInput = s"$skipDb.source"
   val skipView  = "default.pcr765_view"
@@ -37,15 +52,35 @@ private[commands] object PrecommitCreateStop {
   def tables(spark: SparkSession, root: Path): Unit =
     spark.conf.set(LakehouseRoots.ManagedTablesRootKey, root.resolve("Tables").toString)
 
+  def discover(spark: SparkSession, id: TableIdentifier, path: HadoopPath): Unit = {
+    val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
+    spark.sessionState.catalog.createTable(
+      CatalogTable(
+        identifier = id,
+        tableType = CatalogTableType.MANAGED,
+        storage = CatalogStorageFormat.empty.copy(locationUri = Some(fs.makeQualified(path).toUri)),
+        schema = new StructType(),
+        provider = Some("delta"),
+        properties = Map("trident.autodiscovered.table" -> "true", "xCatalogTableType" -> "MANAGED")
+      ),
+      ignoreIfExists = false,
+      validateLocation = false
+    )
+  }
+
   def beforeZero(spark: SparkSession, ddl: String)(cut: => Unit): Unit =
     CreateRecoveryProof.withPublicationHook { (file, written) =>
       if (written && file.getName == "00000000000000000000.declaration") cut
     }(spark.sql(ddl).collect())
 
   def main(args: Array[String]): Unit = {
-    val root  = Paths.get(args(0))
-    val spark = ColdCreateProof.start(root, 0)
-    if (args.drop(1).sameElements(Array("skip"))) {
+    val root   = Paths.get(args(0))
+    val rename = args.lift(1).contains("v0-rename")
+    val epoch  = if (rename) args(2).toInt else 0
+    if (rename)
+      System.setProperty("spark.hadoop.fs.AbstractFileSystem.file.impl", classOf[FirstCommitStopFs].getName)
+    val spark = ColdCreateProof.start(root, epoch)
+    if (args.lift(1).contains("skip")) {
       spark.conf.set(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey, skipDb)
       spark.sql(s"CREATE DATABASE $skipDb")
       spark.sql(
@@ -60,8 +95,12 @@ private[commands] object PrecommitCreateStop {
       throw new IllegalStateException("Skipped-input CREATE did not reach Parquet close")
     }
     tables(spark, root)
-    setup(spark)
-    if (args.drop(1).sameElements(Array("owner"))) {
+    if (epoch == 0) setup(spark)
+    if (rename) {
+      val path = MvCommandHelper.mvLocation(spark, required)
+      FirstCommitStopFs.destination = Some(new HadoopPath(path, "_delta_log/00000000000000000000.json").toUri.getPath)
+      spark.sql(requiredDdl).collect()
+    } else if (args.drop(1).sameElements(Array("owner"))) {
       val path = new HadoopPath(MvCommandHelper.mvLocation(spark, MvCommandHelper.dataTableId(aggregate)))
       val dir  = new HadoopPath(path, "_openivm-streaming-children-v1").toUri.getPath
       StreamingPathFault.install(spark)
@@ -211,6 +250,185 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
       spark.sql(s"INSERT INTO $source VALUES (1, 2)")
       spark.sql(ddl).collect()
       sameBag(spark.table("default.pcr_external"), spark.sql(body))
+    }
+  }
+
+  it("retries two interrupted schema commit renames without adopting their files or adjacent Parquet") {
+    val directory = root("constrained-renames")
+    for (epoch <- 0 to 1) {
+      stopDriver(directory, "org.openivm.spark.commands.PrecommitCreateStop", "v0-rename", epoch.toString)
+      StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
+    }
+    session(directory, 2) { spark =>
+      tables(spark, directory)
+      val path                 = new HadoopPath(MvCommandHelper.mvLocation(spark, required))
+      val fs                   = path.getFileSystem(spark.sessionState.newHadoopConf())
+      val log                  = new HadoopPath(path, "_delta_log")
+      val commit               = new HadoopPath(log, "00000000000000000000.json")
+      def bytes(p: HadoopPath) = Files.readAllBytes(Paths.get(fs.makeQualified(p).toUri)).toVector
+      val temps                = fs.listStatus(log).filter(_.isFile).map(_.getPath).toVector
+      temps.length shouldBe 2
+      all(temps.map(_.getName)) should startWith(".00000000000000000000.json.")
+      val original = temps.map(bytes)
+      val marker   = new HadoopPath(path, "metadata/conversion_history.json")
+      fs.mkdirs(marker.getParent) shouldBe true
+      Files.write(Paths.get(fs.makeQualified(marker).toUri), Array[Byte](7))
+      val partial = CreateRecoveryProof.stagedPath(spark, path.toString, UUID.randomUUID().toString, 0L)
+      CreateRecoveryProof.write(spark, partial, new Array[Byte](64))
+      val extra = new HadoopPath(log, s".00000000000000000000.json.${UUID.randomUUID()}.tmp")
+      Files.copy(Paths.get(fs.makeQualified(temps.head).toUri), Paths.get(fs.makeQualified(extra).toUri))
+      intercept[OpenIvmCreateNotAdoptedException](spark.sql(requiredDdl).collect())
+      bytes(extra) shouldBe original.head
+      fs.delete(extra, false) shouldBe true
+      fs.exists(commit) shouldBe false
+      ReservedCreate.emptyTarget(spark, path) shouldBe false
+      val sourceSnapshot = DeltaTableVersion.registeredDeltaLogOption(spark, source).get.update()
+      val parquet        = new HadoopPath(sourceSnapshot.deltaLog.dataPath, sourceSnapshot.allFiles.head().path)
+      val other          = new HadoopPath(path, "unclaimed.parquet")
+      Files.copy(Paths.get(fs.makeQualified(parquet).toUri), Paths.get(fs.makeQualified(other).toUri))
+      intercept[OpenIvmCreateNotAdoptedException](spark.sql(requiredDdl).collect())
+      bytes(other) shouldBe bytes(parquet)
+      temps.map(bytes) shouldBe original
+      fs.exists(commit) shouldBe false
+      fs.delete(other, false) shouldBe true
+      val later = CreateRecoveryProof.stagedPath(spark, path.toString, UUID.randomUUID().toString, 1L)
+      CreateRecoveryProof.write(spark, later, new Array[Byte](64))
+      intercept[OpenIvmCreateNotAdoptedException](spark.sql(requiredDdl).collect())
+      fs.exists(commit) shouldBe false
+      temps.map(bytes) shouldBe original
+      fs.delete(later.getParent, true) shouldBe true
+      discover(spark, required, path)
+      val catalog = spark.sessionState.catalog
+      val alias   = required.copy(table = "pcr_foreign_claim")
+      catalog.createTable(
+        catalog.getTableMetadata(required).copy(identifier = alias, tableType = CatalogTableType.EXTERNAL),
+        ignoreIfExists = false,
+        validateLocation = false
+      )
+      intercept[IllegalArgumentException](spark.sql(requiredDdl).collect()).getMessage should include(
+        "Declared CREATE location is claimed"
+      )
+      fs.exists(commit) shouldBe false
+      catalog.dropTable(alias, ignoreIfNotExists = false, purge = false)
+      spark.sql("CREATE DATABASE pcr_other_schema")
+      val otherSchema = required.copy(database = Some("pcr_other_schema"))
+      catalog.createTable(
+        catalog.getTableMetadata(required).copy(identifier = otherSchema, tableType = CatalogTableType.EXTERNAL),
+        ignoreIfExists = false,
+        validateLocation = false
+      )
+      intercept[IllegalArgumentException](spark.sql(requiredDdl).collect()).getMessage should include(
+        "Declared CREATE location is claimed"
+      )
+      fs.exists(commit) shouldBe false
+      catalog.dropTable(otherSchema, ignoreIfNotExists = false, purge = false)
+      spark.sql(s"INSERT INTO $source VALUES (1, 2)")
+      spark.sql(requiredDdl).collect()
+      sameBag(spark.table(requiredView), spark.sql(requiredQuery))
+      temps.map(bytes) shouldBe original
+      bytes(marker) shouldBe Vector[Byte](7)
+      DeltaTableVersion.requireSnapshot(spark, path.toString).schema("k").nullable shouldBe false
+      spark.sql(s"INSERT INTO $source VALUES (2, 3)")
+      spark
+        .sql(s"REFRESH MATERIALIZED VIEW $requiredView EXPECT QUERY HASH '${RetypeStopRestart.Hash}' IF EXISTS")
+        .head()
+        .getAs[String]("outcome") shouldBe "incremental_executed"
+      sameBag(spark.table(requiredView), spark.sql(requiredQuery))
+    }
+  }
+
+  it("retries an autodiscovered declaration listed under its expanded workspace spelling") {
+    val directory = root("discovered-schema")
+    session(directory) { spark =>
+      tables(spark, directory)
+      setup(spark)
+      val db   = FabricLakehouseCatalog.schema(spark, "dbo")
+      val name = required.copy(database = Some("dbo"))
+      val path = new HadoopPath(MvCommandHelper.mvLocation(spark, name))
+      val ddl  = requiredDdl.replace(requiredView, s"dbo.${name.table}")
+      val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+      fs.create(new HadoopPath(path, "metadata/latest_conversion_log.txt"), false).close()
+      intercept[IOException] {
+        beforeZero(spark, ddl) {
+          fs.create(new HadoopPath(path, s"_delta_log/.00000000000000000000.json.${UUID.randomUUID()}.tmp"), false)
+            .close()
+          throw new IOException("stop before version zero")
+        }
+      }.getMessage shouldBe "stop before version zero"
+      discover(spark, name.copy(database = Some(db)), path)
+      FabricLakehouseCatalog.listAs(spark, "dbo", "default.Contoso Workspace.Lakehouse.dbo", foldLookup = true)
+      spark.sql(ddl).collect()
+      sameBag(spark.table(s"dbo.${name.table}"), spark.sql(requiredQuery))
+      DeltaTableVersion.requireSnapshot(spark, path.toString).schema("k").nullable shouldBe false
+    }
+  }
+
+  it("declares a managed schema beside conversion metadata before the first commit or complete proof") {
+    val directory = root("conversion-markers")
+    session(directory) { spark =>
+      tables(spark, directory)
+      setup(spark)
+      for (stage <- 0 until 5) {
+        val name     = s"pcr_conversion_$stage"
+        val view     = s"default.$name"
+        val ddl      = requiredDdl.replace(requiredView, view)
+        val target   = new HadoopPath(MvCommandHelper.mvLocation(spark, TableIdentifier(name, Some("default"))))
+        val fs       = target.getFileSystem(spark.sessionState.newHadoopConf())
+        val metadata = new HadoopPath(target, "metadata")
+        val log      = new HadoopPath(target, "_delta_log")
+        fs.mkdirs(metadata) shouldBe true
+        if (stage != 0) fs.mkdirs(log) shouldBe true
+        def write(p: HadoopPath, bytes: Array[Byte]): Unit = {
+          val out = fs.create(p, false)
+          try out.write(bytes)
+          finally out.close()
+        }
+        val history = new HadoopPath(metadata, "conversion_history.json")
+        val latest  = new HadoopPath(metadata, "latest_conversion_log.txt")
+        write(history, Array[Byte](1, 2))
+        write(latest, Array[Byte](3))
+        ReservedCreate.emptyTarget(spark, target) shouldBe false
+        val proof = CreateRecoveryProof.stagedPath(spark, target.toString, UUID.randomUUID().toString, 0L)
+        if (stage >= 2) fs.mkdirs(proof.getParent) shouldBe true
+        stage match {
+          case 2 => write(proof, Array[Byte](1))
+          case 3 =>
+            write(new HadoopPath(proof.getParent, s".${proof.getName}.${UUID.randomUUID()}.tmp"), Array.emptyByteArray)
+          case 4 =>
+            write(proof, new Array[Byte](64))
+            write(new HadoopPath(proof.getParent, proof.getName + ".declaration"), new Array[Byte](64))
+          case _ => ()
+        }
+        if (stage == 2) {
+          val foreign = new HadoopPath(metadata, "v1.metadata.json")
+          write(foreign, Array[Byte](4))
+          intercept[OpenIvmCreateNotAdoptedException](spark.sql(ddl).collect())
+          Files.readAllBytes(Paths.get(fs.makeQualified(foreign).toUri)).toSeq shouldBe Seq[Byte](4)
+          fs.exists(new HadoopPath(log, "00000000000000000000.json")) shouldBe false
+          fs.delete(foreign, false) shouldBe true
+        }
+        spark.sql(ddl).collect()
+        sameBag(spark.table(view), spark.sql(requiredQuery))
+        DeltaTableVersion.requireSnapshot(spark, target.toString).schema("k").nullable shouldBe false
+        Files.readAllBytes(Paths.get(fs.makeQualified(history).toUri)).toSeq shouldBe Seq[Byte](1, 2)
+        Files.readAllBytes(Paths.get(fs.makeQualified(latest).toUri)).toSeq shouldBe Seq[Byte](3)
+      }
+    }
+  }
+
+  it("keeps an ordinary first managed CREATE on its existing path after a table conversion") {
+    val directory = root("converted-first")
+    session(directory) { spark =>
+      tables(spark, directory)
+      setup(spark)
+      val path     = new HadoopPath(MvCommandHelper.mvLocation(spark, required))
+      val fs       = path.getFileSystem(spark.sessionState.newHadoopConf())
+      val metadata = new HadoopPath(path, "metadata")
+      fs.mkdirs(metadata) shouldBe true
+      fs.create(new HadoopPath(metadata, "v1.metadata.json"), false).close()
+      CreateRecoveryProof.hasAttempt(spark, path.toString) shouldBe false
+      spark.sql(requiredDdl).collect()
+      sameBag(spark.table(requiredView), spark.sql(requiredQuery))
     }
   }
 
