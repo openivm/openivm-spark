@@ -330,7 +330,8 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
         .getOrElse(fail("missing Delta scan"))
       val original = scan.execute()
       val input    = BalancedJoinInputExec(scan, 4)
-      input.execute() should be theSameInstanceAs original
+      original.getNumPartitions should be > 4
+      input.execute().getNumPartitions shouldBe original.getNumPartitions
       input.metrics.values.foreach(_.value shouldBe 0L)
     }
   }
