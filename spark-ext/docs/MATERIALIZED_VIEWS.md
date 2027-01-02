@@ -389,6 +389,19 @@ REFRESH MATERIALIZED VIEW sales_summary FULL;
 | `INCREMENTAL` | Require an incrementalizable definition on CREATE or ALTER; allow a safe runtime fallback if incremental maintenance is unavailable for a refresh. |
 | `INCREMENTAL STRICT` | Require an incrementalizable, [deterministic](#deterministic-definitions-under-incremental-strict) definition and fail a refresh rather than silently switching to full recomputation. |
 
+In CDF mode, a refresh under `FULL`, `REFRESH ... FULL` and a switch of the
+policy to or from `FULL` compute the view once, compare it with the stored rows
+and commit only the rows that differ, or nothing. So the views that read it
+maintain only those rows. The refresh profile's `full_refresh_difference` step
+counts the stored rows that lose copies and the rows added. They overwrite the
+table instead if its stored columns change, if the query can return other rows
+for the same input, such as a sum of `DOUBLE` values or a ranking with ties, if
+a column has a type that can't be compared, such as a map, if the table holds
+more than 1 TB or lost a file, or if another writer commits to it meanwhile. A switch keeps the view's table, so views that read it stay
+incremental. A view that stores hidden columns, such as a grouped view with an
+average, is overwritten once by a switch; its readers then compare its rows
+before and after.
+
 For `AUTO` views, `spark.openivm.refresh.costGuard.ratio` enables an optional
 choice between incremental repair and an in-place recompute. A view must be
 proven to have no downstream consumers: an overwrite would turn a small

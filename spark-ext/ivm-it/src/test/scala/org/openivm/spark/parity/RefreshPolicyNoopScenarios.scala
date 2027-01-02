@@ -1,7 +1,7 @@
 package org.openivm.spark.parity
 
 import org.openivm.spark.commands.MaterializedViewLifecycle
-import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshPolicy, RefreshTypeCode}
+import org.openivm.spark.common.{ChangeFeedMode, FeatureGate, MvCatalog, MvMetadata, RefreshPolicy, RefreshTypeCode}
 import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
 
 abstract class RefreshPolicyNoopScenarios extends IvmParitySpecBase("refresh-policy-noop") { self: IvmParityMode =>
@@ -39,7 +39,9 @@ abstract class RefreshPolicyNoopScenarios extends IvmParitySpecBase("refresh-pol
   private def recompute(name: String): Unit = {
     val version = mvDataVersion(name)
     refresh(name, "full_refresh_executed")
-    mvDataVersion(name) should be > version
+    // Under CDF a recompute commits only the rows that differ.
+    if (changeFeedMode == ChangeFeedMode.Cdf) mvDataVersion(name) should be >= version
+    else mvDataVersion(name) should be > version
   }
 
   private def table(name: String, rows: String): Unit = {
