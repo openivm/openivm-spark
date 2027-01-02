@@ -1,8 +1,17 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.plans.logical.{CTERelationRef, LeafNode, LogicalPlan, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  CTERelationRef,
+  InsertIntoStatement,
+  LeafNode,
+  LogicalPlan,
+  MergeIntoTable,
+  OverwriteByExpression,
+  WithCTE
+}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 
 import scala.util.Try
 
@@ -61,6 +70,19 @@ private[commands] object ShuffleSizing {
       case other => (other.children ++ other.subqueries).map(read(_, ctes)).sum
     }
     Try(read(plan, Map.empty)).getOrElse(BigInt(0))
+  }
+
+  /** The bytes a SQL statement reads: a MERGE's source and target, an INSERT's query. Another statement reads none
+    * here, so it keeps its plan.
+    */
+  def statementBytes(spark: SparkSession, statement: String): BigInt = {
+    def read(plan: LogicalPlan) = inputBytes(StreamingDatasetAccess.ofRows(spark, plan).queryExecution.analyzed)
+    Try(spark.sessionState.sqlParser.parsePlan(statement) match {
+      case merge: MergeIntoTable          => read(merge.sourceTable) + read(merge.targetTable)
+      case insert: InsertIntoStatement    => read(insert.query)
+      case replace: OverwriteByExpression => read(replace.query)
+      case _                              => BigInt(0)
+    }).getOrElse(BigInt(0))
   }
 
   /** The cores the cluster may grow to: its most executors times their cores. Where it doesn't configure them, as on a

@@ -733,7 +733,9 @@ private[commands] object AppendState extends Logging {
           if (hasUpdate) smallTarget
           else if (hasNull) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
           else Map.empty[String, String]
-        MvCommandHelper.withSessionConf(spark, overrides)(TempViewSql.execute(spark, sql).collect())
+        ShuffleSizing.withSized(spark, ShuffleSizing.statementBytes(spark, sql)) {
+          MvCommandHelper.withSessionConf(spark, overrides)(TempViewSql.execute(spark, sql).collect())
+        }
       } finally spark.catalog.dropTempView(source)
     } finally if (cache) kept.unpersist()
     ()
