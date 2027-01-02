@@ -31,6 +31,25 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
   private def adopt(name: String, table: String, query: String): String =
     publish(name, table, query, s",'openivm.publish.takeover'='${guard(table)}'")
 
+  it("sets Parquet row groups only on newly created backing tables unless overridden") {
+    val key   = FeatureGate.ParquetRowGroupProperty
+    val query = "SELECT k FROM pub_groups_src"
+    sql("CREATE TABLE pub_groups_src (k INT) USING DELTA")
+    sql("INSERT INTO pub_groups_src VALUES (1)")
+    sql(publish("pub_groups_default", "pub_groups_default_out", query))
+    sql(publish("pub_groups_explicit", "pub_groups_explicit_out", query, s",'$key'='67108864'"))
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.SmallParquetRowGroupsKey -> "false")) {
+      sql(s"CREATE MATERIALIZED VIEW pub_groups_off REFRESH POLICY INCREMENTAL STRICT AS $query")
+    }
+    refreshMv("pub_groups_off")
+    def backing(view: String) = DeltaLog.forTable(spark, mvDataLocation(view)).update().metadata.configuration
+    backing("pub_groups_default").get(key) shouldBe Some("16777216")
+    backing("pub_groups_explicit").get(key) shouldBe Some("67108864")
+    backing("pub_groups_off").get(key) shouldBe None
+    head("pub_groups_default_out").metadata.configuration.get(key) shouldBe None
+    head("pub_groups_explicit_out").metadata.configuration.get(key) shouldBe None
+  }
+
   Seq("append", "copy", "dv").foreach { layout =>
     it(s"#829 proves $layout publication and downstream readers across VACUUM") {
       val input  = s"pub829_${layout}_src"
