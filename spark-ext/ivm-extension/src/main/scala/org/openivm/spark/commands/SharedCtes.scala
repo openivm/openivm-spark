@@ -176,7 +176,10 @@ private[spark] object SharedCtes extends PredicateHelper {
   }
 
   // The definitions `plan` reads, directly or through others, in their order.
-  private def needed(plan: LogicalPlan, defs: mutable.LinkedHashMap[Long, CTERelationDef]): Seq[CTERelationDef] = {
+  private[commands] def needed(
+      plan: LogicalPlan,
+      defs: mutable.LinkedHashMap[Long, CTERelationDef]
+  ): Seq[CTERelationDef] = {
     val found    = mutable.Set.empty[Long]
     var frontier = refs(plan).toSet
     while (frontier.nonEmpty) {
