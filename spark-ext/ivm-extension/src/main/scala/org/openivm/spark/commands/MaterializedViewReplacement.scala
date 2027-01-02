@@ -1921,28 +1921,28 @@ private[spark] object MaterializedViewReplacement extends Logging {
       analyzed: LogicalPlan,
       recomputable: Boolean
   ): Boolean = {
-    val sources = collectSourceSchemas(analyzed)
+    val sources       = collectSourceSchemas(analyzed)
     lazy val upstream = computeUpstreamMvByQual(spark, sources._1).map { case (q, m) => q -> MvCatalog.mvIdentity(m) }
     def visible(name: String) = !name.startsWith("openivm_")
     sources._1.sorted == meta.sourceTables.sorted &&
-      SourceFingerprint.matches(
-        spark,
-        meta,
-        sources._2,
-        upstream,
-        SourceReadColumns.recorded(meta).fold(SourceReadColumns.of(analyzed))(_.read)
-      ) &&
-      analyzed.output.filter(a => visible(a.name)).map(a => a.name -> a.dataType.catalogString) ==
-        spark
-          .table(sqlIdent(meta.name))
-          .schema
-          .filter(f => visible(f.name))
-          .map(f => f.name -> f.dataType.catalogString) &&
-        samePhysicalSources(spark, meta, analyzed) &&
-        // A view an earlier build recorded with another CREATE projection, or whose stored rows are not its
-        // definition's at the cut its last refresh recorded, is rebuilt (#363).
-        (recomputable ||
-          RecordedProjection.rederived(spark, meta.name, meta).isEmpty && !ExactTextCdf.storedRowsChanged(spark, meta))
+    SourceFingerprint.matches(
+      spark,
+      meta,
+      sources._2,
+      upstream,
+      SourceReadColumns.recorded(meta).fold(SourceReadColumns.of(analyzed))(_.read)
+    ) &&
+    analyzed.output.filter(a => visible(a.name)).map(a => a.name -> a.dataType.catalogString) ==
+      spark
+        .table(sqlIdent(meta.name))
+        .schema
+        .filter(f => visible(f.name))
+        .map(f => f.name -> f.dataType.catalogString) &&
+      samePhysicalSources(spark, meta, analyzed) &&
+      // A view an earlier build recorded with another CREATE projection, or whose stored rows are not its
+      // definition's at the cut its last refresh recorded, is rebuilt (#363).
+      (recomputable ||
+        RecordedProjection.rederived(spark, meta.name, meta).isEmpty && !ExactTextCdf.storedRowsChanged(spark, meta))
   }
 
   /** The latest snapshot of the view's own Delta table when its columns, without their comments, changed after the

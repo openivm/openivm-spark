@@ -26,8 +26,8 @@ class OwnedInnerLifecycleCdfSpec extends IvmParitySpecBase("owned-inner-lifecycl
   }
 
   private def cutOf(text: String) = {
-    val analyzed                = spark.sql(text).queryExecution.analyzed
-    val (names, schemas, _, _)  = MvCommandHelper.collectSourceSchemas(analyzed)
+    val analyzed               = spark.sql(text).queryExecution.analyzed
+    val (names, schemas, _, _) = MvCommandHelper.collectSourceSchemas(analyzed)
     (analyzed, CdfCreateSnapshots.capture(spark, names, schemas, Nil, analyzed))
   }
 
@@ -122,8 +122,8 @@ class OwnedInnerLifecycleCdfSpec extends IvmParitySpecBase("owned-inner-lifecycl
   }
 
   it("only refreshes a view whose SQL a replacement repeats") {
-    val inner = pair("oil_same")
-    def table = MvCatalog.lookup(spark, id("oil_same_view")).get.properties(MvMetadata.TargetDeltaTableIdKey)
+    val inner  = pair("oil_same")
+    def table  = MvCatalog.lookup(spark, id("oil_same_view")).get.properties(MvMetadata.TargetDeltaTableIdKey)
     val before = table
     Seq("CREATE OR REPLACE MATERIALIZED VIEW", "CREATE MATERIALIZED VIEW IF NOT EXISTS").foreach { create =>
       sql(s"$create oil_same_view REFRESH POLICY INCREMENTAL STRICT AS ${query("oil_same")}")
@@ -163,8 +163,10 @@ class OwnedInnerLifecycleCdfSpec extends IvmParitySpecBase("owned-inner-lifecycl
     val (_, _, bare) = child("oil_left")
     MvCatalog.removeStored(spark, bare.name)
     val stranger = OwnedInnerLifecycle.childName(id("oil_left_view"), UUID.randomUUID().toString)
-    sql(s"CREATE TABLE ${stranger.table} USING DELTA LOCATION '${new File(bare.location).getParent}/${stranger.table}' " +
-      "AS SELECT 1 AS k")
+    sql(
+      s"CREATE TABLE ${stranger.table} USING DELTA LOCATION '${new File(bare.location).getParent}/${stranger.table}' " +
+        "AS SELECT 1 AS k"
+    )
     OwnedInnerLifecycle.forgetForTesting(spark)
     sql("REFRESH MATERIALIZED VIEW oil_left_view")
     exists(left) shouldBe false

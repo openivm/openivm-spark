@@ -60,7 +60,9 @@ private[spark] object OwnedInnerLifecycle extends Logging {
   private[commands] def refuseDirect(spark: SparkSession, name: TableIdentifier, statement: String): Unit =
     if (!inside.get && hidden(name.table))
       MvCatalog.lookupForRelation(spark, name).flatMap(OwnedInnerView.owner).foreach { owner =>
-        refuse(s"$statement ${sqlIdent(name)}: it is a part of ${sqlIdent(owner.name)}. Run the statement on that view.")
+        refuse(
+          s"$statement ${sqlIdent(name)}: it is a part of ${sqlIdent(owner.name)}. Run the statement on that view."
+        )
       }
 
   /** Refuses a view `name` that reads the child of another view. */
