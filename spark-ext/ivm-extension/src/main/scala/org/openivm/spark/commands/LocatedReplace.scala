@@ -44,9 +44,10 @@ private[commands] object LocatedReplace extends PredicateHelper {
 
   // The stored rows of the keys are kept beside the recomputed ones, and the file list is collected on the driver.
   // Beyond these sizes the scans are a small part of a MERGE that rewrites its files. Deletion vectors remove rows by
-  // position instead, so a caller that measured that cost may lift the row limit (`anySize`).
-  private val MaxRows  = 1L << 20
-  private val MaxFiles = 10000L
+  // position instead, so a caller that measured that cost may lift the limits (`anySize`), also for a partitioned table.
+  private val MaxRows          = 1L << 20
+  private val MaxFiles         = 10000L
+  private val MaxVectoredFiles = 100000L
 
   def simpleProtocol(head: Snapshot): Boolean =
     simpleProtocol(head.protocol, head.metadata)
@@ -80,7 +81,7 @@ private[commands] object LocatedReplace extends PredicateHelper {
     val conf  = spark.sessionState.conf
     val names = Set(File, Position, "_metadata", CDCReader.CDC_TYPE_COLUMN_NAME)
     val eligible = (allowDistributed || spark.sparkContext.isLocal) && (anySize || recomputed <= MaxRows) &&
-      head.checksumOpt.fold(head.numOfFiles)(_.numFiles) <= MaxFiles &&
+      head.checksumOpt.fold(head.numOfFiles)(_.numFiles) <= (if (anySize) MaxVectoredFiles else MaxFiles) &&
       // A DV-capable table can still contain only ordinary files. The transaction checks every file
       // for a vector before using physical row counts for a whole-key rewrite.
       (useVectors(head, spark) || (wholeKeys && (compactCopy || !DeletionVectorUtils.deletionVectorsWritable(head)))) &&
@@ -88,7 +89,8 @@ private[commands] object LocatedReplace extends PredicateHelper {
       conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION) == marker.map(_.version) &&
       CDCReader.isCDCEnabledOnTable(head.metadata, spark) &&
       simpleProtocol(head) &&
-      head.metadata.partitionColumns.isEmpty && !stored.columns.exists(c => names.exists(_.equalsIgnoreCase(c))) &&
+      (anySize || head.metadata.partitionColumns.isEmpty) &&
+      !stored.columns.exists(c => names.exists(_.equalsIgnoreCase(c))) &&
       head.metadata.schema.forall(f => CharVarcharUtils.getRawType(f.metadata).isEmpty)
     if (!eligible) None
     else {
@@ -302,8 +304,11 @@ private[commands] object LocatedReplace extends PredicateHelper {
                 changes.unionByName(kept.withColumn(kind, lit(null).cast("string")))
               )
             }
-          val written = txn.writeFiles(output.coalesce(writers))
-          val data    = written.collect { case f: AddFile => f }
+          // One writer for each partition of the table, or every writer would add a file to each.
+          val parts = head.metadata.partitionColumns.map(c => output.col(DistinctPresence.quote(c)))
+          val written =
+            txn.writeFiles(if (parts.isEmpty) output.coalesce(writers) else output.repartition(writers, parts: _*))
+          val data = written.collect { case f: AddFile => f }
           if (!vectors) {
             require(data.forall(_.numLogicalRecords.nonEmpty), "Missing row counts for rewritten window files")
             require(result.deleted == 0L || written.exists(_.isInstanceOf[AddCDCFile]), "Missing window change files")

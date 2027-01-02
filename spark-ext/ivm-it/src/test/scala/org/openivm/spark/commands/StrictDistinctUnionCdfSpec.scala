@@ -4,6 +4,7 @@ import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerTaskEnd}
 import org.apache.spark.sql.execution.SparkPlanInfo
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaTableVersion, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -195,6 +196,96 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
     }
     check(view, body, keys = 3, owners = 2, deletes = 1, inserts = 1)
     guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+  }
+
+  /** Refreshes `view`, which must equal `query` and differ from its earlier version by exactly its change feed. */
+  private def changesOf(view: String, query: String): Map[String, Long] = {
+    val version = mvDataVersion(view)
+    val before  = spark.read.format("delta").option("versionAsOf", version).load(mvDataLocation(view))
+    val receipt = guarded(view)
+    assertMvCorrect(view, query)
+    if (mvDataVersion(view) == version) Map.empty
+    else {
+      receipt.getAs[String]("reason") shouldBe "group_recompute_keys"
+      mvDataVersion(view) shouldBe version + 1
+      val feed = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", version + 1)
+        .load(mvDataLocation(view))
+      def rows(kind: String) = feed.where(feed("_change_type") === kind).select(before.columns.map(feed(_)).toSeq: _*)
+      val after              = before.exceptAll(rows("delete")).unionAll(rows("insert"))
+      after.exceptAll(spark.table(view)).count() shouldBe 0L
+      spark.table(view).exceptAll(after).count() shouldBe 0L
+      feed.groupBy("_change_type").count().collect().map(r => r.getString(0) -> r.getLong(1)).toMap
+    }
+  }
+
+  it("replaces only the rows that differ below a projection of a UNION of partitioned history") {
+    val meters = Seq("sdu_meter_a", "sdu_meter_b", "sdu_meter_c")
+    // Each code has twenty readings in every meter, which a repair by code alone would all write again.
+    meters.zipWithIndex.foreach { case (t, n) =>
+      sql(s"CREATE TABLE $t (code STRING, units INT, zone STRING, seen TIMESTAMP) USING DELTA")
+      sql(s"""INSERT INTO $t SELECT concat('c', id % 50), CAST(id AS INT), IF(id % 5 = 0, NULL, concat('a b/', id % 3, '%')),
+             |timestamp_seconds(1700000000 + (id % 10) * 86400 + $n) FROM range(1000)""".stripMargin)
+    }
+    val query =
+      s"""WITH readings AS (${meters.map(t => s"SELECT * FROM $t").mkString(" UNION ")})
+         |SELECT CAST(code AS STRING) AS code, CAST(units AS INT) AS units, zone, CAST(seen AS TIMESTAMP) AS seen,
+         |  DATE_FORMAT(CAST(seen AS TIMESTAMP), 'yyyyMMdd') AS day FROM readings""".stripMargin
+    sql(
+      s"CREATE MATERIALIZED VIEW sdu_readings $props PARTITIONED BY (day, zone) REFRESH POLICY INCREMENTAL STRICT AS $query"
+    )
+    def files = DeltaLog.forTable(spark, mvDataLocation("sdu_readings")).update().allFiles.collect().toSeq
+
+    sql("UPDATE sdu_meter_a SET units = -units WHERE units IN (3, 4, 5)")
+    sql("UPDATE sdu_meter_b SET code = 'moved' WHERE units = 8")
+    sql("DELETE FROM sdu_meter_b WHERE units = 6")
+    sql("INSERT INTO sdu_meter_c VALUES (NULL, NULL, NULL, NULL), (NULL, NULL, NULL, NULL)")
+    // A second copy of a row in its own meter and one in another, which the view shows once.
+    sql("INSERT INTO sdu_meter_a SELECT * FROM sdu_meter_a WHERE units = 7")
+    sql("INSERT INTO sdu_meter_b SELECT DISTINCT * FROM sdu_meter_a WHERE units = 7")
+    changesOf("sdu_readings", query) shouldBe Map("delete" -> 5L, "insert" -> 5L)
+    files.exists(_.deletionVector != null) shouldBe true
+    sql("DELETE FROM sdu_meter_a WHERE units = 7")
+    changesOf("sdu_readings", query) shouldBe Map.empty
+
+    // Maintenance moves the rows of the partitions that have several files by now.
+    val before = files.map(_.path).toSet
+    sql(s"OPTIMIZE delta.`${mvDataLocation("sdu_readings")}`")
+    files.map(_.path).toSet should not be before
+    sql("DELETE FROM sdu_meter_b WHERE units IN (7, 8)")
+    sql("DELETE FROM sdu_meter_c WHERE code IS NULL")
+    changesOf("sdu_readings", query) shouldBe Map("delete" -> 4L)
+  }
+
+  it("equals a recompute where a projection shows different rows of a UNION as equal ones") {
+    val arms = Seq("sdu_mix_a", "sdu_mix_b", "sdu_mix_c")
+    arms.foreach(t => sql(s"CREATE TABLE $t (code STRING, n STRING, amount DOUBLE) USING DELTA"))
+    val query =
+      s"""SELECT lower(code) AS code, trim(n) AS n, amount FROM (
+         |  SELECT * FROM sdu_mix_a UNION SELECT * FROM sdu_mix_b UNION SELECT code, n, amount / 2 FROM sdu_mix_c
+         |) u WHERE n <> 'x' OR n IS NULL""".stripMargin
+    val random                = new scala.util.Random(20270102L)
+    def pick(values: String*) = values(random.nextInt(values.size))
+    def row = s"(${pick("'a'", "'A'", "'a '", "'b'", "NULL")}, ${pick("'1'", "'01'", "' 1'", "'2'", "'x'", "NULL")}, " +
+      s"${pick("0.0D", "-0.0D", "double('NaN')", "3.0D", "NULL")})"
+    arms.foreach(t => sql(s"INSERT INTO $t VALUES ${Seq.fill(12)(row).mkString(", ")}"))
+    sql(s"CREATE MATERIALIZED VIEW sdu_mixed $strict AS $query")
+    var changed = 0
+    (1 to 14).foreach { _ =>
+      (0 to random.nextInt(3)).foreach { _ =>
+        val arm = arms(random.nextInt(3))
+        sql(random.nextInt(4) match {
+          case 0 => s"DELETE FROM $arm WHERE n <=> ${pick("'1'", "'01'", "'2'", "NULL")}"
+          case 1 =>
+            s"UPDATE $arm SET code = ${pick("'a'", "'A'", "NULL")} WHERE amount <=> ${pick("0.0D", "3.0D", "NULL")}"
+          case _ => s"INSERT INTO $arm VALUES $row, $row"
+        })
+      }
+      if (changesOf("sdu_mixed", query).nonEmpty) changed += 1
+    }
+    changed should be > 5
   }
 
   it("does not mistake an advanced secondary cursor for an unchanged arm") {

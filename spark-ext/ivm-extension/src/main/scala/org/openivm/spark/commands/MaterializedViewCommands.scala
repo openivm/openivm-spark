@@ -7277,7 +7277,8 @@ case class CreateMaterializedViewCommand(
                 effectiveRefreshType,
                 clocked.nonEmpty,
                 physicalInitialPlan,
-                projectedUnion = !usesBackingDataTable && WindowPartitionKeys.projectedDistinctUnion(analyzed),
+                projectedUnion = !usesBackingDataTable && (WindowPartitionKeys.projectedDistinctUnion(analyzed) ||
+                  WindowPartitionKeys.shownDistinctUnion(analyzed)),
                 repairQuery = Some(analyzed)
               )
           } else {
@@ -11570,8 +11571,18 @@ case class RefreshMaterializedViewCommand(
         WindowPartitionKeys.joinedGroup(scopeQuery)
       // A projection between DISTINCT and UNION can make each native change probe
       // include all the other arms. Leave direct UNION DISTINCT on its existing path.
-      lazy val distinctUnion = meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.queryHasJoin &&
+      lazy val projectedUnionRows = meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.queryHasJoin &&
         !meta.usesBackingDataTable && WindowPartitionKeys.projectedDistinctUnion(scopeQuery)
+      // The native program of a UNION replaces every row that shares a changed row's first column. A view with hidden
+      // columns stores the rows of its initial load.
+      lazy val distinctUnion = projectedUnionRows ||
+        (meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.queryHasJoin && meta.backingViewSuffix.isEmpty &&
+          WindowPartitionKeys.shownDistinctUnion(scopeQuery) && (!meta.usesBackingDataTable ||
+            meta.properties
+              .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+              .exists(sql =>
+                WindowPartitionKeys.shownDistinctUnion(StatementSnapshots.frame(spark, sql).queryExecution.analyzed)
+              )))
       lazy val nullableInputs =
         if (meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin)
           LeftJoinAffectedKeys.nullableKeyWidths(spark, scopeQuery, meta.sourceTables)
@@ -13957,7 +13968,7 @@ case class RefreshMaterializedViewCommand(
             if (classifierFailedSources.contains(source)) None else Some("source_replaced")
           }
         }
-        lazy val needsOverwrite = !clocked && (joinedGroup || distinctUnion || nullableInputs.nonEmpty ||
+        lazy val needsOverwrite = !clocked && (joinedGroup || projectedUnionRows || nullableInputs.nonEmpty ||
           (meta.refreshType == RefreshTypeCode.WindowPartition && WindowPartitionKeys.partitioned(originalAnalyzed)))
 
         if (
@@ -14813,7 +14824,7 @@ case class RefreshMaterializedViewCommand(
               meta.refreshType,
               clocked,
               fullRefreshPlan,
-              projectedUnion = distinctUnion,
+              projectedUnion = distinctUnion && !meta.usesBackingDataTable,
               // A rebaseline may have captured a replacement table. Inspect the public
               // query's casts without binding it to the old incremental input identities.
               repairQuery = if (reason == "cdf_rebaseline") {
@@ -17239,7 +17250,11 @@ case class RefreshMaterializedViewCommand(
               .filter(v => tempViewShortNames.count(short => v.name.equalsIgnoreCase(s"openivm_delta_$short")) == 1)
               .map(v => s -> spark.table(quoteCol(v.name)))
           }
-          if (strictDistinctUnion) return applyScopedKeys(sqlIdent(name), registeredFeeds)
+          if (strictDistinctUnion)
+            return applyScopedKeys(
+              sqlIdent(if (meta.usesBackingDataTable) dataTableId(name) else name),
+              registeredFeeds
+            )
 
           if (FeatureGate.costModelEnabled(spark)) {
             val facts    = refreshCostFacts
