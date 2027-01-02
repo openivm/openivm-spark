@@ -1162,13 +1162,30 @@ The last case covers three shapes:
 - A `LIMIT`, `OFFSET` or `tail`.
 
 For a new `INCREMENTAL STRICT` view, CREATE, EXPLAIN CREATE and VALIDATE ONLY
-append the input row to an ambiguous, order-sensitive `ROWS` window when they
-can prove the result deterministic. For sortable columns the engine writes
-the field list explicitly, so a later schema change cannot widen the key. A
+append the fields the query actually reads to an ambiguous, order-sensitive
+`ROWS` window when they can prove the result deterministic. An unused cast
+is not evaluated just to break ties. CREATE saves the ordered field names:
+adding or reordering an unread field does not change a restated definition.
+For FLOAT and DOUBLE, including fields of a struct, a final raw IEEE-bit key
+distinguishes signed zero and NaN representations that SQL ordering ties. A
 stored MAP with exactly sortable keys and values is ordered by its sorted
 entries and then its original entry sequence; a computed or unsupported MAP
 is not guessed. EXPLAIN lists the added terms in `completed_window_orders`,
 and the CREATE profile lists them under `complete_window_order`.
+
+When two readers use different columns of the same ranked CTE, they still
+share one winner. The order may include a proven upstream key made of stored
+columns that the query reads (including a lower window's partition keys), rather
+than force a cast that one reader would not evaluate. A declared but otherwise
+unread identity does not enter a new order. If the
+remaining terms do not determine the result for **every** reader, STRICT refuses.
+
+For a global `ROW_NUMBER` beside a partitioned window, a scoped refresh must
+also be able to renumber its stored rows. When an unrelated measure would
+require a raw-bit tie-breaker, a new view can instead complete the order with
+plain columns of a proven, exactly sortable key. For a grouped join that key
+can include columns from **both** sides. The authored sort terms still come
+first, and a restated CREATE keeps its saved choice.
 
 Completing the order selects one result the authored query already permits.
 Rows identical in every observable field are interchangeable.
@@ -1180,6 +1197,23 @@ Already-total orders, `RANK` and the
 other peer-sensitive functions, and `RANGE` frames stay as written, even when
 two functions share a named window. This does not rewrite existing views or
 change `AUTO` or `FULL`.
+
+Grouped `MAX_BY` calls can also share a winner. For example, consider
+`MAX_BY(old_value, CASE WHEN changed THEN event_date END)` and
+`MAX_BY(new_value, CASE WHEN changed THEN event_date END)` in one `GROUP BY`.
+When the date alone does not determine the result, STRICT can order both calls by
+`STRUCT(event_date, old_value, new_value)` and apply
+`FILTER (WHERE changed AND event_date IS NOT NULL)` to each. A tie returns the
+two values from **one** qualifying row, not the largest old and new values from
+different rows. A group with no qualifying non-null date returns NULL for both.
+EXPLAIN reports the shared order in `completed_grouped_orders`; the CREATE
+profile records `complete_grouped_order`.
+
+This completion requires direct, exactly orderable rank and value columns, a
+common guard and rank, and compatible grouped pickers. Different guards, mixed
+`MIN_BY`/`MAX_BY` directions, and lossy ordering types do not use this rule.
+They still need an independent determinism proof or are refused. Windowed
+`MAX_BY` is not changed by this grouped rule.
 
 Any remaining ambiguity is refused when its partition, grouping and ordering don't
 order its input rows totally. `RANK`, `DENSE_RANK`, `PERCENT_RANK`,

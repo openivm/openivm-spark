@@ -5681,6 +5681,7 @@ case class CreateMaterializedViewCommand(
     )
 
     windowOrder.toSeq.flatMap(_.orders).foreach(key => profile.appendStep("complete_window_order", key, 0L))
+    windowOrder.toSeq.flatMap(_.groupedOrders).foreach(key => profile.appendStep("complete_grouped_order", key, 0L))
     profile.timeStep("create_mv_system_tables", "scope=mv_and_staging") {
       ensureSystemTables(spark, propagation.requiresDmlInterception)
     }

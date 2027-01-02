@@ -99,6 +99,36 @@ class OrdinalSuffixCdfSpec extends IvmParitySpecBase("ordinal-suffix") with CdfM
       .count() shouldBe 0L
   }
 
+  it("renumbers a partitioned result by both grouped keys when empty and NULL match the same lookup") {
+    val src = "osc_grouped_measure"
+    val mv  = "osc_grouped_rank"
+    sql(s"CREATE TABLE $src (g INT, tag STRING, id INT, tick INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1,null,1,1,10),(1,'',2,1,20),(2,'z',3,1,30)")
+    val query = s"""WITH winners AS (
+        | SELECT *, ROW_NUMBER() OVER(PARTITION BY g,tag,id ORDER BY tick DESC,v) r FROM $src
+        |), a AS (
+        | SELECT g,tag,SUM(CAST(v AS DOUBLE)) AS score FROM winners WHERE r=1 GROUP BY g,tag
+        |), b AS (
+        | SELECT g,tag,MAX(v) AS observed FROM winners WHERE r=1 GROUP BY g,tag
+        |)
+        |SELECT ROW_NUMBER() OVER(ORDER BY a.g,a.tag) pos,a.g,a.tag,a.score,b.observed
+        |FROM a LEFT JOIN b ON a.g=b.g AND COALESCE(a.tag,'')=COALESCE(b.tag,'')""".stripMargin
+    val oracle = query.replace("ORDER BY a.g,a.tag)", "ORDER BY a.g,a.tag,b.g,b.tag)")
+    val create = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $mv REFRESH POLICY INCREMENTAL STRICT AS $query"
+    sql("EXPLAIN " + create).head().getAs[String]("explain") should include("\"eligible\":true")
+    sql(create)
+    assertMvCorrect(mv, oracle)
+    sql(s"INSERT INTO $src VALUES (1,'',2,2,25)")
+    refreshMv(mv)
+    assertMvCorrect(mv, oracle)
+    sql(s"REFRESH MATERIALIZED VIEW $mv FULL")
+    assertMvCorrect(mv, oracle)
+    sql(s"DELETE FROM $src WHERE tag IS NULL")
+    refreshMv(mv)
+    assertMvCorrect(mv, oracle)
+    sql(create).head().getAs[String]("outcome") shouldBe "create_already_exists"
+  }
+
   it("rejects consumed ranks and missing or transformed ordering keys") {
     val g                  = "(SELECT k,count(*) n FROM VALUES(1),(2) t(k) GROUP BY k) g"
     val rank               = "ROW_NUMBER() OVER (ORDER BY k)"

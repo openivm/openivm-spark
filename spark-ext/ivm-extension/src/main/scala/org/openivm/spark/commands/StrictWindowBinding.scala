@@ -16,6 +16,7 @@ private[commands] final case class StrictWindowBinding(
     resultHash: String,
     recovery: Option[(String, String)] = None,
     orders: Seq[String] = Nil,
+    groupedOrders: Seq[String] = Nil,
     columns: Map[Int, Seq[String]] = Map.empty
 ) {
   def value: String = {
@@ -83,12 +84,11 @@ private[commands] object StrictWindowBinding {
     val submitted = cmd.originalQueryText
     if (
       !Incrementalization.checksDeterminism || cmd.refreshPolicy != RefreshPolicy.IncrementalStrict || cmd.windowOrder.nonEmpty ||
-      !submitted.toUpperCase(java.util.Locale.ROOT).contains("OVER") || CTESubstitution(
-        cmd.query
-      ).collectWithSubqueries {
+      (!submitted.toUpperCase(java.util.Locale.ROOT).contains("OVER") && !StrictGroupedOrder.mayContain(submitted)) ||
+      CTESubstitution(cmd.query).collectWithSubqueries {
         case p if p.expressions.exists(_.exists {
               case _: WindowExpression | _: UnresolvedWindowExpression => true
-              case _                                                   => false
+              case e                                                   => StrictGroupedOrder.writtenPicker(e)
             }) =>
           true
       }.isEmpty
@@ -130,16 +130,20 @@ private[commands] object StrictWindowBinding {
         hints.headOption
     }
     val authored = saved.fold(submitted)(_.authored)
+    val legacy   = saved.exists(b => b.offsets.nonEmpty && b.columns.isEmpty)
     val columns = saved
       .map { b =>
-        if (b.columns.nonEmpty || b.offsets.isEmpty) b.columns
+        if (!legacy) b.columns
         else
+          // Public output aliases change querySql, not the stamped pre-mapping digest. Recover only names;
+          // replay below must still reproduce the original digest.
           meta
             .map(m => StrictWindowOrder.legacyColumns(spark, authored, m.querySql, b.offsets))
             .getOrElse(Map.empty)
       }
       .getOrElse(Map.empty[Int, Seq[String]])
-    val result  = StrictWindowOrder.inspect(spark, authored, cmd.refreshPolicy, saved.map(_.offsets), columns)
+    val result =
+      StrictWindowOrder.inspect(spark, authored, cmd.refreshPolicy, saved.map(_.offsets), columns, legacy = legacy)
     val sql     = result.sql
     val offsets = result.offsets
     val hash    = RewriteLineage.sha256Utf8(sql)
@@ -152,7 +156,7 @@ private[commands] object StrictWindowBinding {
       Some(
         saved
           .getOrElse(StrictWindowBinding(owner, authored, offsets, hash, columns = result.columns))
-          .copy(orders = result.orders)
+          .copy(orders = result.orders, groupedOrders = result.groupedOrders)
       )
     )
   }

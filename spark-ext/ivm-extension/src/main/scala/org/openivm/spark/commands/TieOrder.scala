@@ -120,7 +120,7 @@ import org.apache.spark.sql.types.{
   YearMonthIntervalType
 }
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
-import org.openivm.spark.common.{MvCatalog, MvMetadata, MvProjectionSource, UsedAttributes}
+import org.openivm.spark.common.{FloatingPointBits, MvCatalog, MvMetadata, MvProjectionSource, UsedAttributes}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -156,7 +156,7 @@ private[commands] object TieOrder {
 
   def findings(spark: SparkSession, plan: LogicalPlan, memo: UniqueKeys.Memo = new UniqueKeys.Memo): Seq[Finding] = {
     val keys = new UniqueKeys(spark, memo)
-    // An inlined CTE repeats once per reference: check each distinct operator once.
+    // A proof over just the observed values of an inlined CTE must cover each reader's columns.
     val checked = mutable.HashSet.empty[(LogicalPlan, Seq[Int])]
     def first(node: LogicalPlan, columns: Seq[Int] = Nil): Boolean =
       checked.add(Try(node.canonicalized).getOrElse(node) -> columns)
@@ -288,7 +288,8 @@ private[commands] object TieOrder {
     keys
       .gap(window.child, ordering, star)
       .filterNot { _ =>
-        // An expanded inner star can carry unread fields; the order must still cover every observed value.
+        // A widened SELECT * below the window can carry a new, unread source field. Ignore it only if
+        // the original order still covers every attribute that any consumer or operator observes.
         live.exists { used =>
           val needed = window.child.output.filter(a => used(a.exprId))
           needed.nonEmpty && needed.size < window.child.output.size &&
@@ -700,13 +701,30 @@ private[commands] final class UniqueKeys(
       case struct: CreateNamedStruct                  => struct.valExprs.flatMap(expand)
       // Unlike sorting only the entries, the array in its original order can reconstruct the entire observable map.
       case e @ org.apache.spark.sql.catalyst.expressions.MapEntries(a: Attribute)
-          if memo.storedMapOrder && exact(a.dataType) && StrictWindowOrder.storedMap(input, a) =>
+          if memo.storedMapOrder && exact(a.dataType) && StrictWindowOrder.storedColumn(input, a) =>
         e +: expand(a)
       case other => Seq(other)
     }
     val expanded = ordering.flatMap(expand)
     val ids      = expanded.collect { case a: Attribute => a.exprId }.toSet
-    val fixed    = Try(determined(plain, ids)).getOrElse(Fixed.of(input.output.filter(a => ids(a.exprId))))
+    val equal    = Try(determined(plain, ids)).getOrElse(Fixed.of(input.output.filter(a => ids(a.exprId))))
+    def path(e: Expression): Option[(ExprId, List[Int])] = e match {
+      case a: Attribute      => Some(a.exprId -> Nil)
+      case g: GetStructField => path(g.child).map { case (id, parts) => id -> (g.ordinal :: parts) }
+      case _                 => None
+    }
+    val bits = expanded.flatMap(FloatingPointBits.input).flatMap(path).toSet
+    def covered(id: ExprId, parts: List[Int], t: DataType): Boolean = t match {
+      case DoubleType | FloatType => bits(id -> parts)
+      case s: StructType          => s.fields.indices.forall(i => covered(id, i :: parts, s(i).dataType))
+      case other                  => exact(other)
+    }
+    val fixed =
+      if (bits.isEmpty) equal
+      else
+        equal ++ Fixed.same(input.output.filter { a =>
+          ids(a.exprId) && covered(a.exprId, Nil, a.dataType)
+        })
     val tied = fixed.pinned.orElse[Expression, Boolean] {
       case e if expanded.exists(sameValue(_, e)) => exact(e.dataType)
     }
@@ -795,6 +813,8 @@ private[commands] final class UniqueKeys(
         UniqueKeys.logger.warn("Cannot derive output unique keys; not recording an incomplete proof", error)
         Set.empty
     }
+
+  def outputKeyPositions(plan: LogicalPlan): Set[Seq[Int]] = positions(plan, keysOf(plan)).toSet
 
   /** The columns of `plan` whose value in a row `known` fixes: known columns, deterministic functions of fixed
     * columns that keep the equality those columns are fixed up to (see [[UniqueKeys.agreement]]), and every column of
@@ -946,6 +966,8 @@ private[commands] final class UniqueKeys(
       case join: Join if Try(join.distinctKeys).toOption.exists(_.isEmpty) => keyed(join, joinKeys(join))
       case union: Union                                                    => keyed(union, unionKeys(union))
       case generate: Generate                                              => keyed(generate, generatorKeys(generate))
+      case p @ Project(_, a: Aggregate) if a.getTagValue(Marker).isEmpty && p.distinctKeys.isEmpty =>
+        keyed(p, projectedWinnerKey(p, a).toSeq)
       // DISTINCT only drops rows, so its input's keys hold, and so do fewer of its columns that fix the others.
       case distinct: Distinct =>
         val column: Expression => Option[Attribute] = {
@@ -960,6 +982,35 @@ private[commands] final class UniqueKeys(
         }
         keyed(aggregate, reduced(aggregate.child, aggregate.groupingExpressions, output).toSeq)
     }
+  }
+
+  // A projected field of a selected row can carry its GROUP BY key even when the aggregate outputs only the struct.
+  // With a filter or nullable ordering, different groups can have no winner and all project NULL instead.
+  private def projectedWinnerKey(project: Project, aggregate: Aggregate): Option[Seq[Attribute]] = {
+    val groups = aggregate.groupingExpressions
+    if (groups.isEmpty || !groups.forall(_.isInstanceOf[Attribute])) return None
+    val winners = aggregate.aggregateExpressions
+      .collect {
+        case alias @ Alias(a: AggregateExpression, _) if a.filter.isEmpty && !a.isDistinct =>
+          a.aggregateFunction match {
+            case MaxBy(s: CreateNamedStruct, rank) if !rank.nullable => Some(alias.exprId -> s)
+            case MinBy(s: CreateNamedStruct, rank) if !rank.nullable => Some(alias.exprId -> s)
+            case _                                                   => None
+          }
+      }
+      .flatten
+      .toMap
+    if (winners.isEmpty) return None
+    val fields = project.projectList
+      .collect { case alias @ Alias(GetStructField(a: Attribute, index, _), _) =>
+        winners.get(a.exprId).flatMap(_.valExprs.lift(index)).collect { case input: Attribute =>
+          input.exprId -> alias.toAttribute
+        }
+      }
+      .flatten
+      .toMap
+    val key = groups.collect { case a: Attribute => a }.flatMap(a => fields.get(a.exprId))
+    if (key.size == groups.size) Some(key) else None
   }
 
   private def keyed(plan: LogicalPlan, keys: Seq[Seq[Attribute]]): LogicalPlan =

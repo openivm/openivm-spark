@@ -187,6 +187,38 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
     )
   }
 
+  it("keeps the complete group key projected from a winning struct") {
+    sql("CREATE TABLE skp_packed(k INT, region STRING, seq INT, v STRING, optional INT) USING DELTA")
+    sql("INSERT INTO skp_packed VALUES (1,'a',1,'old',NULL),(1,'a',2,'new',NULL),(2,'a',3,'other',NULL)")
+    def ranked(picker: String) =
+      s"""WITH grouped AS (
+         | SELECT $picker AS w, MAX(seq) AS observed FROM skp_packed GROUP BY k,region
+         |), unpacked AS (
+         | SELECT w.k AS k,w.region AS region,w.v AS v,observed FROM grouped
+         |), ranked AS (
+         | SELECT *,ROW_NUMBER() OVER (PARTITION BY k,region ORDER BY v) AS n FROM unpacked
+         |)
+         |SELECT a.k,a.region,a.v,a.observed,a.n FROM ranked a
+         |LEFT ANTI JOIN (SELECT k FROM ranked WHERE n>1) b ON a.k=b.k""".stripMargin
+    val value = "struct(k,region,seq,v)"
+    val order = "struct(seq,k,region,v)"
+    Seq("max_by", "min_by").foreach { fn =>
+      writtenFindings(ranked(s"$fn($value,$order)")).filter(_.code == TieOrder.WindowCode) shouldBe empty
+    }
+    val query = ranked(s"max_by($value,$order)")
+    maintains(
+      Seq("skp_packed_mv" -> query),
+      Seq("INSERT INTO skp_packed VALUES (1,'a',4,'latest',NULL)", "DELETE FROM skp_packed WHERE k=2")
+    )
+    Seq(
+      s"max_by($value,optional)",
+      s"min_by($value,$order) FILTER (WHERE optional IS NOT NULL)",
+      s"max_by(named_struct('k',0,'region',region,'seq',seq,'v',v),$order)"
+    ).foreach { picker =>
+      withClue(picker) { writtenFindings(ranked(picker)).map(_.code) should contain(TieOrder.WindowCode) }
+    }
+  }
+
   it("orders a window by a non-inlined CTE's key and completes the order when the CTE has no key (#371)") {
     sql("CREATE TABLE skp_c_src (k INT, p STRING, v INT) USING DELTA")
     sql("INSERT INTO skp_c_src VALUES (1, 'x', 1), (1, 'x', 2), (2, 'x', 3), (3, 'y', 4)")
