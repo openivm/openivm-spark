@@ -50,7 +50,7 @@ private[commands] object ReservedCreate {
     val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
     // A completed file inventory may have reached commit. Do not treat missing history as a precommit stop.
     fs.exists(marker) && !fs.listStatus(marker.getParent).exists(_.getPath.getName.endsWith(".files")) &&
-    uncommittedTarget(spark, new Path(path), allowData = true)
+    firstCommitTemps(spark, new Path(path), allowManagedConversion = false, allowStagedData = true).contains(0)
   }
 
   private def seal(

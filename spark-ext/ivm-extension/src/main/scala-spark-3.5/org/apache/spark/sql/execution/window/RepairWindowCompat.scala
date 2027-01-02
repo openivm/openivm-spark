@@ -1,5 +1,6 @@
 package org.apache.spark.sql.execution.window
 
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Expression, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.execution.{ExternalAppendOnlyUnsafeRowArray, UnaryExecNode}
 
@@ -8,7 +9,8 @@ private[window] abstract class RepairRowStoreBase extends ExternalAppendOnlyUnsa
 // Spark 3.5 exposes its frame factories only to subclasses of its native window operator.
 private final class RepairWindowFrames(plan: RepairWindowExec)
     extends WindowExec(plan.windowExpression, plan.partitionSpec, plan.orderSpec, plan.child) {
-  def frames                                                     = windowFrameExpressionFactoryPairs
+  def frames: Seq[(Seq[Expression], InternalRow => WindowFunctionFrame)] =
+    windowFrameExpressionFactoryPairs.map { case (expressions, factory) => expressions.toVector -> factory }
   def projection(expressions: Seq[Expression]): UnsafeProjection = createResultProjection(expressions)
 }
 

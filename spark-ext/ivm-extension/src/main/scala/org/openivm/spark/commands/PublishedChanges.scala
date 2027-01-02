@@ -174,8 +174,8 @@ private[commands] object PublishedChanges {
     val budget       = math.max(0L, spark.sessionState.conf.autoBroadcastJoinThreshold)
     var readComplete = false
     def staged: Seq[Action] = WindowRankOne.withStagedChanges(NetProjection.consolidated(signed), budget) { net =>
+      val sign = col(SignColumn)
       val stats = observed("publish_read") {
-        val sign = col(SignColumn)
         net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
       }
       readComplete = true
