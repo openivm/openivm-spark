@@ -46,9 +46,49 @@ class NetProjectionSnapshotCdfSpec extends IvmParitySpecBase("projection-snapsho
 
 class NetProjectionCdfSpec extends IvmParitySpecBase("net-projection-cdf") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.ProfileRefreshKey   -> "true",
-    AppendOnlyProjection.EnabledKey -> "true"
+    FeatureGate.ProfileRefreshKey     -> "true",
+    FeatureGate.LookupCacheEnabledKey -> "true",
+    FeatureGate.RepairLimitMinMsKey   -> Long.MaxValue.toString,
+    AppendOnlyProjection.EnabledKey   -> "true"
   )
+
+  it("expires only a complete timestamp prefix after filtering and projecting duplicate events") {
+    sql("CREATE TABLE np_events(id BIGINT, resource STRING, event_time TIMESTAMP, staged BOOLEAN) USING DELTA")
+    sql("""INSERT INTO np_events SELECT id, CAST(id DIV 2 AS STRING),
+          | timestamp_micros(id DIV 2), id % 10 <> 0 FROM range(700000)""".stripMargin)
+    sql("INSERT INTO np_events VALUES (-1, 'timeless', NULL, true)")
+    val query = "SELECT resource, event_time FROM np_events WHERE staged"
+    sql(s"CREATE MATERIALIZED VIEW np_staged REFRESH POLICY INCREMENTAL STRICT AS $query")
+    def check(): Long = {
+      refreshMv("np_staged")
+      assertMvCorrect("np_staged", query)
+      RefreshProfileCatalog
+        .scanAll(spark)
+        .count(r => r.viewName.endsWith("np_staged") && r.stepName == "projection_cdf_range_expiry")
+        .toLong
+    }
+    val version = mvDataVersion("np_staged") + 1
+    sql("DELETE FROM np_events WHERE id BETWEEN 0 AND 223999")
+    sql("INSERT INTO np_events VALUES (224000, 'late', timestamp_micros(112000), true)")
+    check() shouldBe 1L
+    mvDataVersion("np_staged") shouldBe version
+    val feed = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version)
+      .option("endingVersion", version)
+      .load(mvDataLocation("np_staged"))
+      .select("resource", "event_time", "_change_type")
+    val expected = sql("""SELECT CAST(id DIV 2 AS STRING), timestamp_micros(id DIV 2), 'delete'
+                         |FROM range(224000) WHERE id % 10 <> 0
+                         |UNION ALL SELECT 'late', timestamp_micros(112000), 'insert'""".stripMargin)
+    feed.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(feed).count() shouldBe 0L
+    sql("DELETE FROM np_events WHERE id BETWEEN 224000 AND 449999 AND id <> 224003")
+    check() shouldBe 1L
+    sql("DELETE FROM np_events WHERE id < 680000")
+    check() shouldBe 1L
+  }
   it("keeps float identities when replacing a bucket shared by the two signs of zero") {
     sql("CREATE TABLE readings(id INT, d DOUBLE, f FLOAT) USING DELTA")
     sql("""INSERT INTO readings VALUES
