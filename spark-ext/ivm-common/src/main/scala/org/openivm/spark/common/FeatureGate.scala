@@ -1250,7 +1250,7 @@ object FeatureGate {
     spark.conf.getOption(MaintainedReadsMinLoadMsKey).fold(30000L)(_.trim.toLong)
 
   def repairLimitMinMs(spark: SparkSession): Long =
-    spark.conf.getOption(RepairLimitMinMsKey).fold(10000L)(_.trim.toLong)
+    spark.conf.getOption(RepairLimitMinMsKey).fold(3000L)(_.trim.toLong)
 
   def windowSnapshotCacheEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowSnapshotCacheEnabledKey, default = true)

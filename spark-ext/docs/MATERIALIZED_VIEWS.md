@@ -645,7 +645,7 @@ The caller's setting is unchanged.
 
 Tracing a change to its keys can cost more than computing the view. CREATE records
 how long its load took and on which cluster size. For a view whose load took at
-least `spark.openivm.refresh.repairLimit.minMs` (default 10000), this bounds the
+least `spark.openivm.refresh.repairLimit.minMs` (default 3000 ms), this bounds the
 refresh in three ways:
 
 - A window view of at most 1 GB is computed once at the collected source versions
