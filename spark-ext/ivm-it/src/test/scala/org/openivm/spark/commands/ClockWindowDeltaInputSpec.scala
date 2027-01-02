@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -121,6 +122,54 @@ class ClockWindowDeltaInputSpec extends IvmParitySpecBase("clock-window-delta-in
     mvDataVersion(view) shouldBe beforeRetry + 1
     refreshAt(view, query, at)
     mvDataVersion(view) shouldBe beforeRetry + 1
+  }
+
+  it("keeps plain Delta change feeds readable when two clock cuts expire scattered rows of one file") {
+    val source = "cwd_scattered"
+    val view   = "cwd_scattered_mv"
+    val child  = "cwd_scattered_copy"
+    sql(s"CREATE TABLE $source (k BIGINT, t TIMESTAMP) USING DELTA")
+    // Each hour expires every third row across sixteen bitmap containers, too large for writeUTF.
+    sql(s"""INSERT INTO $source SELECT id, timestamp_seconds(unix_seconds(TIMESTAMP '2026-03-09 23:00:00')
+           | + (id % 3) * 3600) FROM range(0, 1048576, 1, 1)""".stripMargin)
+    val query = s"SELECT k, t FROM $source $log WHERE t >= current_timestamp() - INTERVAL 12 HOURS"
+    val copy  = s"SELECT k FROM $view"
+    EvaluationClock.withFixedClock(T0) {
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+      sql(s"CREATE MATERIALIZED VIEW $child REFRESH POLICY INCREMENTAL STRICT AS $copy").collect()
+    }
+    val target = DeltaLog.forTable(spark, mvDataLocation(view))
+    val file   = target.update().allFiles.collect().toSeq
+    file.size shouldBe 1
+    (1 to 2).foreach { hour =>
+      val version = mvDataVersion(view) + 1
+      sql(s"INSERT INTO $source VALUES (-$hour, TIMESTAMP '2026-03-10 08:00:00')")
+      refreshAt(view, query, T0.plusSeconds(hour * 3600L))
+      mvDataVersion(view) shouldBe version
+      if (hour == 1) {
+        target
+          .update()
+          .allFiles
+          .collect()
+          .exists(f => f.path == file.head.path && f.deletionVector != null) shouldBe true
+      }
+      val feed = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", version)
+        .option("endingVersion", version)
+        .load(mvDataLocation(view))
+        .select("k", "_change_type")
+      val expected = sql(s"""SELECT id AS k, 'delete' AS op FROM range(1048576) WHERE id % 3 = ${hour - 1}
+                            |UNION ALL SELECT CAST(-$hour AS BIGINT), 'insert'""".stripMargin)
+      feed.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(feed).count() shouldBe 0L
+      refreshMv(child)
+      assertMvCorrect(child, copy)
+    }
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(view) && r.stepName == "clock_window_range_expiry") shouldBe 2
   }
 
   it("binds an hour-exact CURRENT_TIMESTAMP window above a UNION ALL of log-mode reads") {

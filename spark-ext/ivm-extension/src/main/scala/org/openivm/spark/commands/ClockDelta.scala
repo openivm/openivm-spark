@@ -729,15 +729,24 @@ private[commands] object ClockDelta extends PredicateHelper {
       return true
     }
     // The insert bag lies outside the delete predicate. Delta must emit both sides in one CDF commit.
+    val predicate = s"$name < ${lower.get}"
+    // Delta encodes the difference between two vectors on one file inline in CDF (delta-io/delta#5662).
+    // Let replaceWhere rewrite touched files and emit change files when a candidate already has a vector.
+    val rewrite = inserts.where(predicate).queryExecution.analyzed match {
+      case Filter(condition, _) =>
+        head.filesForScan(Seq(condition), keepNumRecords = false).files.exists(_.deletionVector != null)
+      case _ => true
+    }
     val settings = Map(
       DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key    -> "true",
       "spark.databricks.delta.replaceWhere.constraintCheck.enabled" -> "false"
-    )
+    ) ++ (if (rewrite) Map(DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key -> "false")
+          else Map.empty[String, String])
     MvCommandHelper.withSessionConf(spark, settings) {
       inserts.write
         .format("delta")
         .mode("overwrite")
-        .option("replaceWhere", s"$name < ${lower.get}")
+        .option("replaceWhere", predicate)
         .option("partitionOverwriteMode", "static")
         .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit))
         .save(input.meta.location)
