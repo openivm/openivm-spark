@@ -2033,7 +2033,8 @@ private[commands] object DeltaInputs extends Logging {
       // How the cut replays each input, for state a clock-window view keeps of its whole reads.
       policies: Map[String, MaintainedReads.Policy] = Map.empty,
       preserveTarget: Boolean = false,
-      projectionOverwrite: Boolean = false
+      projectionOverwrite: Boolean = false,
+      retracting: Set[String] = Set.empty
   )
 
   /** How a refresh read an input that a table replacement reset: as `feed`, the signed difference between the rows its
@@ -3428,10 +3429,14 @@ private[commands] object DeltaInputs extends Logging {
         .get(b.baseTable)
         .exists(appended(b.baseTable, _)))
     }
-    val insertOnly = active.nonEmpty && active.forall { b =>
-      replacements.get(b.baseTable).fold(changes(b.baseTable).insertOnly)(_.deleted == 0L)
-    }
-    val agedPrior = staging.filter(_.sources.nonEmpty)
+    val retracting = active.iterator
+      .map(_.baseTable)
+      .filterNot { name =>
+        replacements.get(name).fold(changes(name).insertOnly)(_.deleted == 0L)
+      }
+      .toSet
+    val insertOnly = active.nonEmpty && retracting.isEmpty
+    val agedPrior  = staging.filter(_.sources.nonEmpty)
     val before = prior
       .atVersions(exactBefore)
       .withInputs(retained)
@@ -3664,6 +3669,7 @@ private[commands] object DeltaInputs extends Logging {
       reconcile,
       recoveryReason = if (resume) Some(DeltaInputRefresh.Resumed) else None,
       replaced = replaced,
+      retracting = retracting,
       policies = old.map { case (name, p) =>
         name -> new MaintainedReads.Policy(
           p.rule.policy.mode,
