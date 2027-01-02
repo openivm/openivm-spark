@@ -53,7 +53,7 @@ private[commands] object WindowAppendCut {
   ): Option[CdfCreateSnapshots.Captured] = {
     if (
       cut.sources.size != 2 || cut.sources.map(_.dataPath).distinct.size != 2 ||
-      before.identities != cut.identities
+      !cut.sources.forall(_.tracked) || before.identities != cut.identities
     ) return None
     def files(head: Snapshot): Option[Seq[AddFile]] =
       head.checksumOpt
@@ -75,12 +75,17 @@ private[commands] object WindowAppendCut {
         head.numOfFiles > MaxFiles || head.numOfFiles <= prior.numOfFiles ||
         head.metadata.configuration.getOrElse("delta.columnMapping.mode", "none") != "none"
       ) return None
-      val old     = files(prior).getOrElse(return None).toSet
+      // Log replay and the checksum can encode different stats or dataChange flags for the same immutable file.
+      def identity(f: AddFile) = (f.path, f.partitionValues, f.size, f.modificationTime)
+      val old     = files(prior).getOrElse(return None)
       val current = files(head).getOrElse(return None)
-      val fresh   = current.filterNot(old)
+      val paths   = old.iterator.map(_.path).toSet
+      val fresh   = current.filterNot(f => paths(f.path))
       if (
-        old.isEmpty || fresh.isEmpty || !old.subsetOf(current.toSet) ||
-        current.map(_.path).distinct.size != current.size || current.exists(_.deletionVector != null) ||
+        old.isEmpty || old.size != paths.size || fresh.isEmpty ||
+        !old.iterator.map(identity).toSet.subsetOf(current.iterator.map(identity).toSet) ||
+        old.exists(_.deletionVector != null) || current.exists(_.deletionVector != null) ||
+        current.map(_.path).distinct.size != current.size ||
         fresh.iterator.map(f => BigInt(f.size)).sum * 2 >= head.sizeInBytes
       ) return None
       source.name -> Side(head, fresh)

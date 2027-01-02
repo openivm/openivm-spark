@@ -4671,7 +4671,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     def disjointAppend: Option[(DataFrame, Seq[String])] = {
       if (
         dry || feeds.size != 2 || sources.size() != 2 || extrema.nonEmpty ||
-        !before.readsOnlySnapshots || !cut.readsOnlySnapshots
+        !before.readsOnlySnapshots || !cut.readsOnlySnapshots || before.hasLogicalInputs || cut.hasLogicalInputs ||
+        spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles ||
+        MvDeterminism.varyingExpressions(query).nonEmpty
       ) return None
       val unsorted = root.transformDown { case s: Sort if !s.global => s.child }
       def join(n: LogicalPlan): Option[Join] = n match {
@@ -5412,15 +5414,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       ) {
         val appended = planner.disjointAppend.exists { case (slice, keys) =>
           val fresh = planner.stage(slice, "window_append_candidates", forWrite = true, measure = true)
-          val cols  = keys.map(k => fresh.rows.col(DistinctPresence.quote(k)))
+          val candidates = fresh.rows.select(keys.map(k => fresh.rows.col(DistinctPresence.quote(k))): _*)
           val small = storedRows(head).exists(n => fresh.size < n * LeftJoinKeyedRepairGuard.MaxAffectedFraction)
           if (
-            !small || !UnionRepairKeys.matches(spark.emptyDataFrame, fresh.rows, table.schema) ||
+            !small || !UnionRepairKeys.matches(candidates, fresh.rows, table.schema) ||
             !profile.timeStep("window_prior_key_probe") {
               UnionRepairKeys
                 .restrict(
                   stored.select(keys.map(k => stored.col(DistinctPresence.quote(k))): _*),
-                  fresh.rows.select(cols: _*)
+                  candidates
                 )
                 .isEmpty
             }
