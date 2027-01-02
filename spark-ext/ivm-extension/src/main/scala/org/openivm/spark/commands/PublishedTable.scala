@@ -42,25 +42,24 @@ import org.openivm.spark.streaming.StreamingTableMetadata.{normalizePath, valida
 private[commands] object PublishedTable {
   import MvCommandHelper._
 
-  val Table                  = "openivm.publish.table"
-  private val Takeover       = "openivm.publish.takeover"
-  private val Previous       = "openivm.publish.previous"
-  private val ReplaceRows    = "openivm.publish.replace"
-  private val ClusterBy      = "openivm.publish.clusterBy"
-  private val Options        = Set(Table, Takeover, Previous, ReplaceRows, ClusterBy)
-  private val Prefix         = "_ivm_publish_"
-  private val Destination    = Prefix + "id"
-  private val OrderedBacking = Prefix + "ordered_backing"
-  private val Location       = Prefix + "path"
-  private val Prior          = Prefix + "prior"
-  private val InitialCut     = Prefix + "initial_cut"
-  private val EmptyStart     = Prefix + "initially_empty"
-  private val RetiredOwner   = Prefix + "retired_owner"
-  private val Owner          = "openivm.publication.generation"
-  private val Cut            = "openivm.publication.version"
-  private val Receipt        = "openivm.publication.commit"
-  private val Stamp          = "openivm.publication.refreshId"
-  private val Original       = "openivm.publication.originalVersion"
+  val Table                = "openivm.publish.table"
+  private val Takeover     = "openivm.publish.takeover"
+  private val Previous     = "openivm.publish.previous"
+  private val ReplaceRows  = "openivm.publish.replace"
+  private val ClusterBy    = "openivm.publish.clusterBy"
+  private val Options      = Set(Table, Takeover, Previous, ReplaceRows, ClusterBy)
+  private val Prefix       = "_ivm_publish_"
+  private val Destination  = Prefix + "id"
+  private val Location     = Prefix + "path"
+  private val Prior        = Prefix + "prior"
+  private val InitialCut   = Prefix + "initial_cut"
+  private val EmptyStart   = Prefix + "initially_empty"
+  private val RetiredOwner = Prefix + "retired_owner"
+  private val Owner        = "openivm.publication.generation"
+  private val Cut          = "openivm.publication.version"
+  private val Receipt      = "openivm.publication.commit"
+  private val Stamp        = "openivm.publication.refreshId"
+  private val Original     = "openivm.publication.originalVersion"
 
   private def strict(spark: SparkSession): Unit = {
     val conf = spark.sessionState.conf
@@ -176,14 +175,6 @@ private[commands] object PublishedTable {
   private def clusterOverride(props: Map[String, String]): Option[Seq[String]] =
     props.get(ClusterBy).map(_.split(",", -1).toSeq.map(_.trim))
 
-  def backingClusterKeys(meta: MvMetadata): Seq[String] =
-    backingClusterKeys(meta.properties, PublicOutputNames.of(meta.properties))
-
-  def backingClusterKeys(properties: Map[String, String], names: PublicOutputNames): Seq[String] =
-    clusterOverride(properties).getOrElse(Nil).map(names.physical)
-
-  def orderedBacking(meta: MvMetadata): Boolean = meta.properties.contains(OrderedBacking)
-
   private def deltaProperties(props: Map[String, String]): Map[String, String] =
     DeltaConfigs.validateConfigurations(props.filter(_._1.toLowerCase(java.util.Locale.ROOT).startsWith("delta.")))
 
@@ -264,8 +255,7 @@ private[commands] object PublishedTable {
     }
     val path = normalizePath(spark, tablePath)
     require(path != normalizePath(spark, meta.location), "Publication destination aliases its backing table")
-    val binding = Map(Location -> path) ++
-      (if (props.contains(ClusterBy)) Map(OrderedBacking -> "true") else Map.empty[String, String])
+    val binding = Map(Location -> path)
     if (
       old.isEmpty && !props.contains(Takeover) && !props.contains(Previous) &&
       !(replaces(props) && MvCatalog.relationExists(spark, sqlIdent(target)))

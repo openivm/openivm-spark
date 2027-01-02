@@ -11,7 +11,6 @@ import org.apache.spark.sql.delta.{
   TransactionExecutionObserver
 }
 import org.apache.spark.sql.delta.actions.Action
-import org.openivm.spark.commands.BackingWrite
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 
 private[spark] object DeltaTargetFence {
@@ -29,7 +28,7 @@ private[spark] object DeltaTargetFence {
             s"found ${txn.snapshot.metadata.id}@${txn.snapshot.version}"
         )
       }
-      class Fenced extends OptimisticTransaction(txn.deltaLog, txn.catalogTable, txn.snapshot) {
+      val fenced = new OptimisticTransaction(txn.deltaLog, txn.catalogTable, txn.snapshot) {
         override protected def prepareCommit(actions: Seq[Action], op: DeltaOperations.Operation): Seq[Action] =
           super.prepareCommit(WindowChangeFiles.forCommit(this, actions), op)
 
@@ -44,7 +43,6 @@ private[spark] object DeltaTargetFence {
             super.runPostCommitHooks(committedTransaction)
           }
       }
-      val fenced = if (BackingWrite.keys(txn).isEmpty) new Fenced else new Fenced with BackingWrite
       fenced.readWholeTable()
       fenced
     }
