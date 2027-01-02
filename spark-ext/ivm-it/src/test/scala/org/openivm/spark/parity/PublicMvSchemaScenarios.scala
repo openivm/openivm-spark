@@ -75,6 +75,29 @@ abstract class PublicMvSchemaScenarios extends IvmParitySpecBase("public-mv-sche
   }
 
   describe("public MV schemas with compiler maintenance state") {
+    it("refreshes DISTINCT and aggregate views with public row identity and maintenance names") {
+      sql("CREATE TABLE ps_reserved_names (rowid INT, amount INT) USING DELTA")
+      sql("INSERT INTO ps_reserved_names VALUES (1, 10), (1, 20), (2, 40)")
+      val distinct = "SELECT DISTINCT rowid AS `ROWID`, amount AS openivm_multiplicity FROM ps_reserved_names"
+      val grouped =
+        "SELECT rowid AS row_id, SUM(amount) AS openivm_count_star, MIN(amount) AS openivm_timestamp " +
+          "FROM ps_reserved_names GROUP BY rowid"
+      val views = Seq(
+        ("ps_reserved_distinct", distinct, Seq("ROWID", "openivm_multiplicity")),
+        ("ps_reserved_grouped", grouped, Seq("row_id", "openivm_count_star", "openivm_timestamp"))
+      )
+      views.foreach { case (view, query, names) =>
+        sql(s"CREATE MATERIALIZED VIEW default.$view REFRESH POLICY INCREMENTAL STRICT AS $query")
+        assertMappedState(view, query, names)
+      }
+      sql("UPDATE ps_reserved_names SET rowid = 3, amount = 15 WHERE amount = 10")
+      sql("DELETE FROM ps_reserved_names WHERE rowid = 2")
+      views.foreach { case (view, query, names) =>
+        refreshMv(view)
+        assertMappedState(view, query, names)
+      }
+    }
+
     it("retains null SUM state, public types and user-authored openivm column names across refresh") {
       sql("CREATE TABLE ps_amounts (id INT, bucket STRING, amount DECIMAL(10, 2)) USING DELTA")
       sql("INSERT INTO ps_amounts VALUES (1, 'a', NULL), (2, 'a', NULL), (3, 'b', 2.30)")
