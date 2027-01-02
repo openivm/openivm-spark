@@ -2,10 +2,16 @@ package org.openivm.spark.commands
 
 import java.io.{OutputStream, PrintStream}
 import java.time.Instant
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, Paths}
+import java.util.concurrent.atomic.AtomicLong
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.execution.{FileSourceScanExec, QueryExecution, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.sql.functions.lit
 import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -65,6 +71,55 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
       .select("id", "payload", "ymd", "_change_type")
     actual.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(actual).count() shouldBe 0L
+  }
+
+  private def measuredRefresh(mv: String, names: Seq[String], date: String) = {
+    val scans      = scala.collection.concurrent.TrieMap.empty[Int, (Long, Long, Long)]
+    val proofBytes = new AtomicLong(0L)
+    val inputPaths = names
+      .map(n =>
+        io.delta.tables.DeltaTable
+          .forName(spark, n)
+          .detail()
+          .select("location")
+          .head()
+          .getString(0)
+      )
+      .toSet
+    def capture(plan: SparkPlan): Unit = plan match {
+      case a: AdaptiveSparkPlanExec => capture(a.executedPlan)
+      case scan: FileSourceScanExec if scan.relation.location.rootPaths.exists(p => inputPaths(p.toString)) =>
+        def metric(name: String): Long = scan.metrics.get(name).fold(0L)(_.value)
+        scans.put(scan.id, (metric("numFiles"), metric("filesSize"), metric("numOutputRows")))
+      case other => other.children.foreach(capture)
+    }
+    def seal(): Unit = {
+      val evidence = json.createObjectNode()
+      evidence.put("runtime", spark.version)
+      evidence.put("date", date)
+      evidence.put("snapshot_files_read", scans.values.map(_._1).sum)
+      evidence.put("snapshot_bytes_read", scans.values.map(_._2).sum)
+      evidence.put("snapshot_rows_read", scans.values.map(_._3).sum)
+      evidence.put("input_cut_bytes", proofBytes.get())
+      val path = Paths.get("..", ".logs", "841-evidence", s"reads-${spark.version}-$date.json")
+      Files.createDirectories(path.getParent)
+      Files.write(path, json.writeValueAsString(evidence).getBytes(UTF_8))
+      ()
+    }
+    val listener = new QueryExecutionListener {
+      override def onSuccess(name: String, qe: QueryExecution, duration: Long): Unit = {
+        capture(qe.executedPlan)
+        seal()
+      }
+      override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
+    }
+    spark.listenerManager.register(listener)
+    try {
+      val result = refresh(mv, date)
+      proofBytes.set(metadata(mv).properties(DeltaSourcePolicy.Property).getBytes(UTF_8).length)
+      seal()
+      result
+    } finally spark.listenerManager.unregister(listener)
   }
 
   private def source(name: String, future: Boolean = false): Unit = {
@@ -158,7 +213,7 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
         append(name, s"(${night + 20},'compacted','$day')")
         retire(name, retired)
       }
-      refresh(mv, date).getAs[String]("outcome") shouldBe "incremental_executed"
+      measuredRefresh(mv, names, date).getAs[String]("outcome") shouldBe "incremental_executed"
       check(mv, names, date)
       checkCdf(mv, prior, start)
       refresh(child, date).getAs[String]("outcome") shouldBe "incremental_executed"

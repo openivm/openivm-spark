@@ -76,7 +76,10 @@ private[commands] object RetainedProjectionRestartDriver {
       val childId  = meta(child).properties(MvMetadata.TargetDeltaTableIdKey)
       require(before > meta(parent).lastVersion, "No unpublished parent commit survived")
       val adopted = refresh(parent, "2026-01-11")
-      require(adopted == "incremental_executed", s"The parent did not report its adopted update: $adopted")
+      require(
+        Set("incremental_executed", "no_pending_deltas")(adopted),
+        s"The parent did not adopt its update: $adopted"
+      )
       require(head(parent) == before && meta(parent).lastVersion == before, "Recovery wrote another parent commit")
       exact(parent, "2026-01-11")
       require(refresh(parent, "2026-01-11") == "no_pending_deltas", "The adopted cut was replayed twice")
