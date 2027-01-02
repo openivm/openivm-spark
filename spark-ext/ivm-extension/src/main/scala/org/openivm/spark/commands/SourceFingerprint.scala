@@ -12,10 +12,13 @@ import org.apache.spark.sql.catalyst.analysis.{
 }
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.catalyst.optimizer.{CollapseProject, InlineCTE, PushDownPredicates}
+import org.apache.spark.sql.catalyst.plans.NaturalJoin
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Except,
+  Filter,
   Intersect,
+  Join,
   LocalRelation,
   LogicalPlan,
   Project,
@@ -212,6 +215,7 @@ private[commands] object SourceFingerprint {
     projecting(query) && !query
       .collectWithSubqueries {
         case _: Union | _: Except | _: Intersect | _: UnresolvedSubqueryColumnAliases | _: UnresolvedWith => true
+        case j: Join if j.joinType.isInstanceOf[NaturalJoin]                                              => true
         case node => node.expressions.exists(_.exists(_.isInstanceOf[Star]))
       }
       .contains(true)
@@ -223,26 +227,40 @@ private[commands] object SourceFingerprint {
       spark: SparkSession,
       meta: MvMetadata,
       schemas: Map[String, StructType],
+      ends: Map[String, Snapshot],
       previous: Map[String, StructType]
   ): Boolean = Try {
-    val parser   = spark.sessionState.sqlParser
-    val resolver = spark.sessionState.conf.resolver
-    val sources  = schemas.keys.map(source => source -> parser.parseMultipartIdentifier(source)).toMap
+    val parser = spark.sessionState.sqlParser
+    // Fabric can report an internal database instead of the multipart name in the SQL.
+    val parsed = CTESubstitution(parser.parsePlan(meta.querySql))
+    val sources = parsed
+      .collectWithSubqueries { case r: UnresolvedRelation => r.multipartIdentifier }
+      .distinct
+      .map { parts =>
+        val ref     = parts.map(n => "`" + n.replace("`", "``") + "`").mkString(".")
+        val log     = DeltaTableVersion.registeredDeltaLogOption(spark, ref)
+        val matches = ends.collect { case (source, end) if log.exists(_.dataPath == end.deltaLog.dataPath) => source }
+        require(matches.size <= 1)
+        parts -> matches.headOption
+      }
+      .toMap
+    require(previous.keySet.subsetOf(sources.values.flatten.toSet))
+
+    // Project and Aggregate consume attributes by ID. Strip forwarding columns only below these
+    // consumers, never across a set operation, DISTINCT or the query's positional output.
+    def inputs(plan: LogicalPlan): LogicalPlan = plan match {
+      case Project(columns, child) if columns.forall(_.isInstanceOf[AttributeReference]) => inputs(child)
+      case filter: Filter                                                                => filter.mapChildren(inputs)
+      case join: Join                                                                    => join.mapChildren(inputs)
+      case _                                                                             => plan
+    }
     def bind(layout: Map[String, StructType]): LogicalPlan = {
-      val parsed = CTESubstitution(parser.parsePlan(meta.querySql))
-      val bound  = scala.collection.mutable.Set.empty[String]
       val plan = parsed.transformUpWithSubqueries {
         case _: RelationTimeTravel => throw new IllegalArgumentException("Time travel input")
-        case r: UnresolvedRelation =>
+        case r: UnresolvedRelation if sources(r.multipartIdentifier).isDefined =>
           require(r.options.isEmpty && !r.isStreaming)
-          val parts = r.multipartIdentifier
-          val matches = sources.filter { case (_, name) =>
-            val full = if (parts.size == name.size + 1) "spark_catalog" +: name else name
-            full.size >= parts.size && full.takeRight(parts.size).zip(parts).forall { case (a, b) => resolver(a, b) }
-          }
-          require(matches.size == 1)
-          val (source, name) = matches.head
-          bound += source
+          val name   = r.multipartIdentifier
+          val source = sources(name).get
           val schema = layout.getOrElse(source, schemas(source))
           val fields = (schemas(source).toSeq ++ previous.get(source).toSeq.flatMap(_.toSeq)).groupBy(_.name)
           val slots = fields.toSeq.sortBy(_._1).map { case (column, variants) =>
@@ -253,10 +271,12 @@ private[commands] object SourceFingerprint {
           val relation = Project(schema.toSeq.map(f => byName(f.name)), LocalRelation(slots))
           SubqueryAlias(AliasIdentifier(name.last, name.dropRight(1)), relation)
       }
-      require(previous.keySet.subsetOf(bound.toSet))
       val analyzed = spark.sessionState.executePlan(plan).analyzed
       val inlined  = EliminateSubqueryAliases(InlineCTE(alwaysInline = true)(analyzed))
-      CollapseProject(PushDownPredicates(inlined))
+      CollapseProject(PushDownPredicates(inlined)).transformUpWithSubqueries {
+        case p: Project   => p.mapChildren(inputs)
+        case a: Aggregate => a.mapChildren(inputs)
+      }
     }
     val before = bind(previous)
     val after  = bind(Map.empty)
@@ -308,7 +328,7 @@ private[commands] object SourceFingerprint {
     }
     if (
       changed.nonEmpty && (changed.values.exists(_.isEmpty) ||
-        !sameBinding(spark, meta, schemas, changed.collect { case (name, Some(was)) => name -> was }))
+        !sameBinding(spark, meta, schemas, ends, changed.collect { case (name, Some(was)) => name -> was }))
     ) {
       val (source, schema) = changed.head
       val previous         = schema.map(_.fieldNames)
@@ -342,7 +362,10 @@ private[commands] object SourceFingerprint {
           .filter(_ < end.version)
           .map(start => source -> StatementSnapshots.at(end.deltaLog, start).schema)
       }
-      require(layouts.nonEmpty && sameBinding(spark, meta, schemas, layouts), "Query may depend on source column order")
+      require(
+        layouts.nonEmpty && sameBinding(spark, meta, schemas, ends, layouts),
+        "Query may depend on source column order"
+      )
     }
     val previous = schemas.map { case (source, schema) =>
       val compatible = for {
