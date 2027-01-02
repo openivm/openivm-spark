@@ -84,6 +84,8 @@ Read top-to-bottom; each module depends only on the one above it
 
 `ivm-executor` → `ivm-common` → `ivm-compiler` → `ivm-extension` → `ivm-it`
 
+`ivm-autoscaler` stands beside them, as a JAR of its own that depends on none.
+
 - **`ivm-extension/OpenIvmSparkExtensions`** is the entry class wired via
   `spark.sql.extensions`. It injects three things in order: an `IvmParser`
   (ANTLR4 grammar `IvmSqlBase.g4`), an `IvmDmlInterceptorRule` (resolution

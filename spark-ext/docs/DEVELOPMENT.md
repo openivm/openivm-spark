@@ -12,6 +12,7 @@ spark-ext/
 ├── ivm-common/        # library: catalogs, metadata, assemblers, FeatureGate
 ├── ivm-compiler/      # OpenIvmCompiler (DuckDB CLI) + LptsSparkDialect
 ├── ivm-extension/     # SparkSessionExtensions entry + ANTLR grammar + commands + rules
+├── ivm-autoscaler/    # separate JAR: moves Spark's executor limits by earlier runs
 ├── ivm-it/            # integration tests + 100-spec parity suite vs openivm
 └── dev/
     ├── run.sh         # implementation behind the spark-ext Nx targets
