@@ -115,6 +115,23 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
   }
 
   describe("the unique keys of an upstream view") {
+    it("distinguishes an absent registration from a failed upstream key read") {
+      val reader  = spark.newSession()
+      val catalog = java.nio.file.Paths.get(warehouseDir, "key-read-catalog")
+      reader.conf.set("spark.openivm.catalog.backend", "delta")
+      reader.conf.set("spark.openivm.catalog.path", catalog.toUri.toString)
+      val plan = sql(byValue("default.ruk_src")).queryExecution.analyzed
+      TieOrder.findings(reader, plan).map(_.code) should contain(TieOrder.WindowCode)
+      reader
+        .sql("SELECT 'default.ruk_src' AS name FROM range(2)")
+        .write
+        .format("delta")
+        .save(catalog.resolve("mv_metadata").toString)
+      val error = intercept[IllegalStateException](TieOrder.findings(reader, plan))
+      error.getMessage should include("while proving unique keys")
+      error.getCause.getMessage should include("Duplicate MV registration for default.ruk_src")
+    }
+
     it("are recorded by its CREATE with the views they were proved from") {
       val recorded = record("ruk_third")
       recorded.get("keys").elements().asScala.toSeq.map(_.elements().asScala.toSeq.map(_.asText())) should contain(

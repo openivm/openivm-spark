@@ -162,7 +162,7 @@ private[commands] object TieOrder {
     // Beside a partitioned window, a STRICT refresh renumbers rows over all rows only by plain columns.
     val plainOnly = WindowPartitionKeys.partitioned(inlined)
     lazy val live = UsedAttributes(inlined)
-    (inlined.collectWithSubqueries {
+    val findings = (inlined.collectWithSubqueries {
       case window: Window
           if first(
             window,
@@ -183,6 +183,7 @@ private[commands] object TieOrder {
         limitFinding(s"OFFSET ${offset.offsetExpr.sql}", offset.child, keys).toSeq
       case tail: Tail if first(tail) => limitFinding(s"tail(${tail.limitExpr.sql})", tail.child, keys).toSeq
     }.flatten ++ ChosenValues.findings(inlined, keys)).distinct
+    memo.checked(findings)
   }
 
   /** The unique keys of `plan`'s output, by column name. */
@@ -195,7 +196,7 @@ private[commands] object TieOrder {
     val output  = inlined.output
     val keys    = new UniqueKeys(spark, memo)
     keys.registerCtes(inlined)
-    keys.keysOf(inlined).toSeq.flatMap { key =>
+    memo.checked(keys.keysOf(inlined)).toSeq.flatMap { key =>
       val columns = key.toSeq.flatMap {
         case a: Attribute => output.find(_.exprId == a.exprId).map(_.name)
         case _            => None
@@ -765,11 +766,15 @@ private[commands] final class UniqueKeys(
     memo.views.getOrElseUpdate(
       identifier, {
         def views = memo.published.getOrElse {
-          val listed = memo.read(MvCatalog.listReadOnly(spark)).getOrElse(Nil)
+          val listed = memo.read("list published materialized views")(MvCatalog.listReadOnly(spark)).getOrElse(Nil)
           memo.published = Some(listed)
           listed
         }
-        memo.read(MvCatalog.lookupPublishedRelation(spark, identifier, views, analyzed)).flatten
+        memo
+          .read(s"look up ${identifier.quotedString}")(
+            MvCatalog.lookupPublishedRelation(spark, identifier, views, analyzed)
+          )
+          .flatten
       }
     )
 
@@ -1309,7 +1314,7 @@ private[commands] final class UniqueKeys(
       val proven = memo.proofs.remove(identifier).orElse {
         val plan = definition(meta)
         if (plan.isEmpty) memo.recordable = false
-        plan.flatMap(p => memo.read(TieOrder.outputKeys(spark, p, memo)))
+        plan.flatMap(p => memo.read(s"derive keys of ${identifier.quotedString}")(TieOrder.outputKeys(spark, p, memo)))
       }
       val declared = MvColumnContract.verifiedKey(meta.properties).toSeq
       if (proven.isEmpty && declared.isEmpty) None else Some(proven.getOrElse(Nil) ++ declared)
@@ -1411,9 +1416,24 @@ private[commands] object UniqueKeys {
     var published: Option[Seq[MvMetadata]] = None
     val bounds                             = new java.util.IdentityHashMap[LogicalPlan, Option[Long]]()
 
-    def read[A](body: => A): Option[A] = {
-      val result = Try(body).toOption
-      if (result.isEmpty) recordable = false
+    private var readError: Option[IllegalStateException] = None
+
+    def read[A](operation: => String)(body: => A): Option[A] =
+      try Some(body)
+      catch {
+        case scala.util.control.NonFatal(cause) =>
+          recordable = false
+          if (readError.isEmpty)
+            readError = Some(
+              new IllegalStateException(s"Cannot $operation while proving unique keys: ${cause.getMessage}", cause)
+            )
+          None
+      }
+
+    // Catalyst's optional proofs can discard errors. Report a failed state read at the statement boundary,
+    // not as a missing key or an instruction to change the query's ordering.
+    def checked[A](result: A): A = {
+      readError.foreach(throw _)
       result
     }
 
@@ -1427,7 +1447,11 @@ private[commands] object UniqueKeys {
 
     /** The identity of the row stored under `name` now. */
     def identityOf(spark: SparkSession, name: TableIdentifier): Option[String] =
-      stored.getOrElseUpdate(name, Try(MvCatalog.lookupStoredPublished(spark, name)).toOption.flatten.map(rowIdentity))
+      stored.getOrElseUpdate(
+        name,
+        read(s"read the stored identity of ${name.quotedString}")(MvCatalog.lookupStoredPublished(spark, name)).flatten
+          .map(rowIdentity)
+      )
   }
 
   /** Row property: the unique keys CREATE proved for the view's output, by output name, with the views they were
