@@ -103,7 +103,7 @@ class WorkloadFactsRegistrySpec extends AnyFunSpec with BeforeAndAfterAll with M
       facts.deltaConstraints.map(c => c.table -> c.name) should contain(childTable -> "positive_child_id")
     }
 
-    it("keeps a view's declared key without importing constraints from a same-named relative Delta path") {
+    it("reads no constraints from a relative Delta path named as a view or an unknown table") {
       val session = spark.newSession()
       val view    = s"default.wf_view_$suffix"
       val cwd     = new File(warehouseDir, "view-cwd")
@@ -120,6 +120,10 @@ class WorkloadFactsRegistrySpec extends AnyFunSpec with BeforeAndAfterAll with M
 
         WorkloadFactsRegistry.forRefresh().discover(session, Seq(view)) shouldBe
           WorkloadConstraintFacts(uniqueKeys = Seq(UniqueKey(view, Seq("id"))))
+
+        val unknown = s"lake.dbo.wf_table_$suffix"
+        session.sql(s"CREATE TABLE delta.`${new File(cwd, unknown).toURI}` SHALLOW CLONE delta.`$path`")
+        WorkloadFactsRegistry.forRefresh().discover(session, Seq(unknown)) shouldBe WorkloadConstraintFacts()
       } finally {
         try session.sql(s"DROP VIEW IF EXISTS $view")
         finally deleteDir(cwd)
