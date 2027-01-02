@@ -1488,10 +1488,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def guardedRow(p: Project): Option[GuardedRow] = {
       def trace(n: LogicalPlan, columns: Terms): Option[GuardedRow] = n match {
         case _ if sources.containsKey(n)  => None
-        case q: Project                   => trace(q.child, columns.map(through(_, q.output, q.projectList)))
+        case q: Project                   => trace(q.child, through(columns, q.output, q.projectList))
         case _: Filter | _: SubqueryAlias => trace(n.children.head, columns)
         case a: Aggregate if a.groupingExpressions.isEmpty =>
-          val values = columns.map(through(_, a.output, a.aggregateExpressions))
+          val values = through(columns, a.output, a.aggregateExpressions)
           if (values.forall(v => v.foldable && v.deterministic && safeProbe(v)))
             Some(GuardedRow(a, AttributeMap(p.output.zip(values))))
           else None
