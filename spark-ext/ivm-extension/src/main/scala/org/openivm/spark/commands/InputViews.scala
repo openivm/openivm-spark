@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.openivm.spark.common.{DeltaSourcePolicy, MvMetadata}
+import org.openivm.spark.common.{DeltaSourcePolicy, MvMetadata, StatementSnapshots}
 
 import scala.jdk.CollectionConverters._
 import scala.util.Try
@@ -51,7 +51,7 @@ private[commands] object InputViews {
     if (!meta.properties.contains(Property)) Nil
     else
       Try {
-        val plan  = spark.sql(meta.querySql).queryExecution.analyzed
+        val plan  = StatementSnapshots.analysis(spark, meta.querySql)
         val views = changed(meta, plan)
         if (views.isEmpty || meta.properties.contains(DeltaSourcePolicy.Property)) views
         else if (addedInputs(meta, plan).nonEmpty) views

@@ -7,7 +7,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.functions.{lit, when}
 import org.apache.spark.sql.types.TimestampType
-import org.openivm.spark.common.{CdfChangeBatch, DeltaTableVersion, MvCatalog, MvMetadata}
+import org.openivm.spark.common.{CdfChangeBatch, DeltaTableVersion, MvCatalog, MvMetadata, StatementSnapshots}
 
 /** A direct clock rewrite keeps the old bag, replacing just one uniform non-null
   * timestamp. A consumer can carry this substitution through aliases, MAX/MIN
@@ -163,7 +163,7 @@ private[commands] object ForwardedClock {
         .get(StatementClockProjection.Property)
         .exists(proof.snapshot.copy(sources = previous).encodings(meta.lastVersion).contains)
     )
-    lazy val plan = InlineCTE(alwaysInline = true)(spark.sql(meta.querySql).queryExecution.analyzed)
+    lazy val plan = InlineCTE(alwaysInline = true)(StatementSnapshots.analysis(spark, meta.querySql))
     propagate(spark, meta, current, changed, old, plan)
   }
 

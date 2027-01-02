@@ -3,6 +3,7 @@ package org.openivm.spark.common
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, RemoveFile}
+import org.openivm.spark.common.DeltaCommits._
 
 import java.util.concurrent.atomic.AtomicLong
 import scala.util.Try
@@ -86,7 +87,7 @@ private[spark] object DeltaCommitSummaries {
     else {
       reads.incrementAndGet()
       val read = log
-        .getChanges(start, failOnDataLoss = false)
+        .commits(start, failOnDataLoss = false)
         .takeWhile(_._1 <= end)
         .map { case (version, actions) =>
           version -> summarize(actions)

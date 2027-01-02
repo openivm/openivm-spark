@@ -21,6 +21,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.OpenIvmListenerQueue
 import org.openivm.spark.common.DeltaTableVersion
 import org.openivm.spark.executor.DistributedRowNumberExec
+import org.openivm.spark.common.DeltaCommits._
 
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
@@ -65,7 +66,7 @@ private[commands] object CreateLoadShape {
             var files   = 0L
             var bytes   = Option(0L)
             var records = Option(0L)
-            log.getChanges(0L, failOnDataLoss = false).filter(_._1 <= latest).foreach { case (_, actions) =>
+            log.commits(0L, failOnDataLoss = false).filter(_._1 <= latest).foreach { case (_, actions) =>
               actions.foreach {
                 // OPTIMIZE replaces files with dataChange=false. It changes
                 // the physical layout but preserves the logical row count.

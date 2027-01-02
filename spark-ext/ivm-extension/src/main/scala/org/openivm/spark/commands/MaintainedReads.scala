@@ -65,6 +65,7 @@ import org.openivm.spark.common.{
   SourceColumns,
   StatementSnapshots
 }
+import org.openivm.spark.common.DeltaCommits._
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -906,7 +907,7 @@ private[commands] object MaintainedReads extends Logging {
     Try(
       DeltaLog
         .forTable(spark, path)
-        .getChanges(0L, failOnDataLoss = true)
+        .commits(0L, failOnDataLoss = true)
         .take(1)
         .toList
         .flatMap(_._2)
@@ -1010,7 +1011,7 @@ private[commands] object MaintainedReads extends Logging {
       val snapshot = StatementSnapshots.latest(log)
       require(snapshot.version >= 0L, s"No state at ${generation.path}")
       val preserved = snapshot.version == 0L || log
-        .getChanges(1L, failOnDataLoss = true)
+        .commits(1L, failOnDataLoss = true)
         .take(snapshot.version.toInt)
         .forall(_._2.forall {
           case add: AddFile       => !add.dataChange

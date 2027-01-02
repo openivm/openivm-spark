@@ -5,6 +5,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{CTERelationRef, LeafNode, Lo
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.types.StructType
+import org.openivm.spark.common.StatementSnapshots
 
 import scala.util.Try
 
@@ -20,7 +21,7 @@ private[commands] object WindowCompactSnapshot {
       endVersion: Long,
       expected: StructType
   ): Option[DataFrame] = Try {
-    val plan = spark.sql(query).queryExecution.analyzed
+    val plan = StatementSnapshots.analysis(spark, query)
     val sharesCte = plan match {
       case withCtes: WithCTE =>
         withCtes.collect { case ref: CTERelationRef => ref.cteId }.groupBy(identity).values.exists(_.size > 1)
