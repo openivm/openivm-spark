@@ -52,7 +52,7 @@ class ProjectionOverwriteCdfSpec extends IvmParitySpecBase("projection-overwrite
     sql(s"VACUUM $input RETAIN 0 HOURS")
     check(replace, 100L, 100L)
     sql(s"INSERT OVERWRITE $input SELECT id, id + 5 + CASE WHEN id = 0 THEN 1 ELSE 0 END FROM range(100)")
-    check(replace, 100L, 100L)
+    check(replace, 1L, 1L)
     sql(s"INSERT INTO $input VALUES (101, 101)")
     check("calendar_projection_append", 1L, 0L)
     sql(s"DELETE FROM $input WHERE id = 101")

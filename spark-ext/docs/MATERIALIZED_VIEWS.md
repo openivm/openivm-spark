@@ -1592,8 +1592,33 @@ projection at the pinned new version without netting change images. The
 `delta_input_projection_overwrite` step records this path under
 `INCREMENTAL STRICT`; a recognized source reset keeps `whole_source_overwrite`.
 DELETE-and-append reloads still go through the no-op check when enabled.
-Downstream Delta CDF can contain a delete and insert for rows that did not
-change. Skipping inputs keep their existing accepted-row semantics.
+Skipping inputs keep their existing accepted-row semantics.
+
+Such a replacement, and the rebuild after any other reset of an input, writes
+only the rows that differ from the stored ones. Refresh reads the new rows and
+the stored rows once each, compares them byte by byte, counting copies, then
+removes and appends the copies that differ in one commit. Downstream Delta CDF
+holds only those, and an input overwritten with the rows it had writes nothing.
+The input's earlier files are not needed. The `overwrite_diff` step records
+`written=difference`, `written=nothing` or, where refresh replaced every row
+after all, `written=overwrite` with a `reason`. Downstream Delta CDF then also
+contains a delete and insert for rows that did not change:
+
+- `column_moved`: the file statistics prove that every row differs, because the
+  view copies a column whose values all moved, such as the load time or the run
+  ID that a nightly reload gives every row. `column` names it. Leave it out of
+  the view to have only the rows written that changed otherwise.
+- `row_counts` or `mostly_changed`: more than 100,000 rows, and more than a
+  quarter of all rows compared, differ. After `mostly_changed` the view leaves
+  its next overwrite uncompared (`mostly_changed_before`), then tries again. The
+  pause grows to 3, 7 and at most 63 overwrites until a comparison pays off.
+- `unsupported_table`: the view's table has no deletion vectors, has partitions
+  or other table features, holds a map or a variant, or is larger than 64 GiB.
+
+A view whose query can return other values for the same rows, such as one that
+adds floating-point values, is overwritten without the step.
+`spark.openivm.deltaInputs.replacementDiff.enabled=false` turns the comparison
+off.
 
 Single-source CDF windows partitioned by `STRING` also use the original
 bytes to identify changed partitions. Clocked event windows and ranked

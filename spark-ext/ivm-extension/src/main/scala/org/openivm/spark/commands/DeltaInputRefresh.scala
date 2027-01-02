@@ -1755,24 +1755,40 @@ private[commands] object DeltaInputRefresh extends Logging {
           case _                => false
         })
     })
+    var overwriteDiff = Option.empty[OverwriteDiff]
     def fullRecompute(cut: DeltaInputs.Cut, step: String = Reset): ClockedCdf.Update = {
       ClockWindow.requireProbesWithinLimit(meta.name, program.plan)
       val (rows, scanned) = program.plan match {
         case p: AnyRowsLimit => p.initial(spark, cut.pinned)
         case plan            => cut.pinned.initialRows(spark, plan.frozen) -> (() => Option.empty[Long])
       }
+      if (
+        cut.recoveryReason.isEmpty && FeatureGate.replacementDiffEnabled(spark) &&
+        RepairLimit.determined(meta, program.plan.frozen) && !RepairLimit.addsFloats(program.plan.frozen)
+      )
+        overwriteDiff = Some(
+          new OverwriteDiff(
+            spark,
+            meta,
+            snapshot,
+            cut.pinned.sources.headOption
+              .filter(_ => cut.pinned.sources.size == 1 && cut.pinned.readsOnlySnapshots)
+              .map(source => StatementSnapshots.at(cut.pinned.verifiedLog(spark, source), source.version))
+          )
+        )
       ClockedCdf.Update(
         step,
-        () => {
-          val writer = rows.write
-            .format("delta")
-            .mode("overwrite")
-            .option("partitionOverwriteMode", "static")
-            .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
-          if (!cut.projectionOverwrite) writer.option("replaceWhere", "true")
-          writer.save(meta.location)
-          scanned().foreach(n => profile.appendStep(AnyRowsLimit.ScanStep, n.toString, 0L))
-        }
+        () =>
+          if (!overwriteDiff.exists(_.write(rows, profile))) {
+            val writer = rows.write
+              .format("delta")
+              .mode("overwrite")
+              .option("partitionOverwriteMode", "static")
+              .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
+            if (!cut.projectionOverwrite) writer.option("replaceWhere", "true")
+            writer.save(meta.location)
+            scanned().foreach(n => profile.appendStep(AnyRowsLimit.ScanStep, n.toString, 0L))
+          }
       )
     }
     val costFull = RefreshCostGuard.configured(spark) && !cut.preserveTarget && !cut.overwrite && !netZero &&
@@ -1943,7 +1959,17 @@ private[commands] object DeltaInputRefresh extends Logging {
                 ExactTextCdf.clockWindowRows(spark, meta, tableId, after.version, clock, program.definition)
             )
           else meta
-        result(spark, nextMeta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
+        result(
+          spark,
+          overwriteDiff.fold(nextMeta)(_.remember(nextMeta)),
+          cut.pinned,
+          after.version,
+          cut.encoded,
+          clock,
+          outcome,
+          reason,
+          scope
+        )
     }
     exact.foreach(_.remember(completed.meta.lastVersion))
     // A quiet subscription need not read the target, but cannot certify it for the next active cut.

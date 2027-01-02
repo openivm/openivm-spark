@@ -61,6 +61,9 @@ private[commands] object LocatedReplace extends PredicateHelper {
       spark.sessionState.conf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&
       DeletionVectorUtils.deletionVectorsWritable(head)
 
+  /** Whether the driver can hold the file list of `head`. */
+  def listable(head: Snapshot): Boolean = head.checksumOpt.fold(head.numOfFiles)(_.numFiles) <= MaxFiles
+
   /** The rows of `stored`, the table at `head`, with their positions, or None where only a MERGE may replace them. */
   def locate(
       stored: DataFrame,
@@ -76,7 +79,7 @@ private[commands] object LocatedReplace extends PredicateHelper {
     val conf  = spark.sessionState.conf
     val names = Set(File, Position, "_metadata", CDCReader.CDC_TYPE_COLUMN_NAME)
     val eligible = (allowDistributed || spark.sparkContext.isLocal) && (anySize || recomputed <= MaxRows) &&
-      head.checksumOpt.fold(head.numOfFiles)(_.numFiles) <= MaxFiles &&
+      listable(head) &&
       // A DV-capable table can still contain only ordinary files. The transaction checks every file
       // for a vector before using physical row counts for a whole-key rewrite.
       (useVectors(head, spark) || (wholeKeys && (compactCopy || !DeletionVectorUtils.deletionVectorsWritable(head)))) &&
@@ -241,7 +244,9 @@ private[commands] object LocatedReplace extends PredicateHelper {
   }
 
   /** Commits, on top of `head`, the removal of the `removed` located rows and the insertion of `rows`. Returns the
-    * number of files that lost rows, or None, with nothing written, if a bounded replacement cannot be proven.
+    * number of files that lost rows, or None, with nothing written, if a bounded replacement cannot be proven. Fails
+    * before the commit if it would not remove and insert as many rows as `counts` says. With `feedWriters`, that many
+    * tasks write the change feed beside the `writers` of the rows, which then reads `rows` twice.
     */
   def commit(
       log: DeltaLog,
@@ -250,7 +255,9 @@ private[commands] object LocatedReplace extends PredicateHelper {
       rows: DataFrame,
       writers: Int,
       deleteKeys: Option[DataFrame] = None,
-      marker: Option[SetTransaction] = None
+      marker: Option[SetTransaction] = None,
+      counts: Option[(Long, Long)] = None,
+      feedWriters: Option[Int] = None
   ): Option[Int] = {
     val spark = rows.sparkSession
     val touched = log.withNewTransaction(None) { txn =>
@@ -298,7 +305,14 @@ private[commands] object LocatedReplace extends PredicateHelper {
                 changes.unionByName(kept.withColumn(kind, lit(null).cast("string")))
               )
             }
-          val written = txn.writeFiles(output.coalesce(writers))
+          val apart = feedWriters.filter(_ => result.deleted > 0L && result.survivors.isEmpty).map { tasks =>
+            val feed = this
+              .rows(removed)
+              .withColumn(kind, lit(CDCReader.CDC_TYPE_DELETE_STRING))
+              .unionByName(rows.withColumn(kind, lit(CDCReader.CDC_TYPE_INSERT)))
+            rows.withColumn(kind, lit(null).cast("string")).coalesce(writers).unionByName(feed.coalesce(tasks))
+          }
+          val written = txn.writeFiles(apart.getOrElse(output.coalesce(writers)))
           val data    = written.collect { case f: AddFile => f }
           if (!vectors) {
             require(data.forall(_.numLogicalRecords.nonEmpty), "Missing row counts for rewritten window files")
@@ -306,11 +320,13 @@ private[commands] object LocatedReplace extends PredicateHelper {
           }
           val inserted = data.map(f => f.numLogicalRecords.getOrElse(physicalRows(log, f))).sum - result.copied
           require(inserted >= 0L, "Cannot account for surviving and inserted window rows")
+          require(counts.forall(_ == (result.deleted -> inserted)), "The rows to replace changed between reads")
           // Readers of the log tell an insert-only MERGE, and one without an effect, by the target metrics. Delta fails
           // the commit of a MERGE that counts no source rows.
+          val source = if (inserted > 0L) inserted else result.deleted
           val metrics = Map(
-            "operationNumSourceRows" -> inserted,
-            "numSourceRows"          -> inserted,
+            "operationNumSourceRows" -> source,
+            "numSourceRows"          -> source,
             "numTargetRowsInserted"  -> inserted,
             "numTargetRowsUpdated"   -> 0L,
             "numTargetRowsDeleted"   -> result.deleted,

@@ -257,17 +257,20 @@ private[commands] object RepairLimit {
     case _ => f.aggBufferAttributes.exists(a => floating(a.dataType))
   }
 
+  /** Whether `query` adds floating-point values, even where it returns none, as a sum rounded to a DECIMAL. */
+  def addsFloats(query: LogicalPlan): Boolean =
+    query
+      .collectWithSubqueries { case node => node }
+      .exists(_.expressions.exists(_.exists {
+        case a: AggregateExpression => addsFloats(a.aggregateFunction)
+        case _                      => false
+      }))
+
   /** Whether `query` adds floating-point values and returns any: added in another order, every sum could change a
     * little, and each such row would be written.
     */
   def returnsFloatSums(query: LogicalPlan): Boolean =
-    query.output.exists(a => floating(a.dataType)) &&
-      query
-        .collectWithSubqueries { case node => node }
-        .exists(_.expressions.exists(_.exists {
-          case a: AggregateExpression => addsFloats(a.aggregateFunction)
-          case _                      => false
-        }))
+    query.output.exists(a => floating(a.dataType)) && addsFloats(query)
 
   /** Recorded once a computation returned a sum that could be the stored one, added in another order. */
   val RoundingProperty = "_ivm_sums_round"
