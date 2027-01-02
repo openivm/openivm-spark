@@ -177,6 +177,9 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
       failures shouldBe 1
       row(name).properties.contains(UniqueKeys.RecordedKey) shouldBe false
       assertMvCorrect(name, query)
+      create("ruk_after_optional_lookup", query)
+      val healthy = record("ruk_after_optional_lookup").get("keys")
+      healthy.elements().asScala.map(_.elements().asScala.map(_.asText()).toList).toSet should contain(List("k"))
     }
 
     it("does not blame an unrelated lookup for a genuinely ambiguous sibling window") {
@@ -205,6 +208,7 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
         }
       }) { create(name, query) }
       attempts should be >= 2
+      row(name).properties.contains(UniqueKeys.RecordedKey) shouldBe false
       assertMvCorrect(name, query)
     }
 

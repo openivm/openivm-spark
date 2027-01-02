@@ -925,8 +925,8 @@ private[commands] final class UniqueKeys(
       case alias: SubqueryAlias => alias.child
       case view: View           =>
         // Replacing a Spark view can change a key or a join's row bound without changing any tracked MV row.
-        if (!MvProjectionSource.isProjection(view) || publishedView(view.desc.identifier).isEmpty)
-          memo.recordable = false
+        if (!MvProjectionSource.isProjection(view)) memo.recordable = false
+        else if (publishedView(view.desc.identifier).isEmpty) memo.unregisteredProjection(view.desc.identifier)
         if (view.isTempView) view.child
         else upstream(view.desc.identifier, view.output).fold(view.child)(withKeys(view.child, _))
       case relation: LogicalRelation =>
@@ -1456,13 +1456,30 @@ private[commands] object UniqueKeys {
   /** Tags the aggregate that only marks a proven key of its input (see `withKeys`). */
   val Marker: TreeNodeTag[Unit] = TreeNodeTag[Unit]("openivm.uniqueKeys.marker")
 
+  private final class Recording {
+    var failedRead = false
+    val missing    = mutable.HashSet.empty[TableIdentifier]
+  }
+  private val createRecording = new ThreadLocal[Recording]
+
+  // CREATE can re-enter after resolving its input declarations. Share only the veto and diagnostic names, never
+  // the planning memo's catalog reads or key proofs, with its locked admission and publication.
+  def duringCreate[A](body: => A): A =
+    if (createRecording.get() != null) body
+    else {
+      createRecording.set(new Recording)
+      try body
+      finally createRecording.remove()
+    }
+
   /** What one check reads once and reuses: each upstream view's keys and the views whose keys are being derived, the
     * view each reader's name finds, each definition analyzed, the published views, and how many rows each plan node
-    * can have. One CREATE or EXPLAIN shares one memo between its checks. `declared` is the unique key the view being
-    * checked declares (see [[MvColumnContract.UniqueKeyProperty]]), by output name, which its CREATE and every refresh
-    * verify.
+    * can have. Admission checks share a memo; order preparation and per-window retries have their own. `declared` is
+    * the view's declared unique key by output name (see [[MvColumnContract.UniqueKeyProperty]]), verified on CREATE
+    * and every refresh.
     */
   final class Memo(val declared: Seq[String] = Nil, val storedMapOrder: Boolean = false) {
+    private val recording                  = Option(createRecording.get()).getOrElse(new Recording)
     val upstream                           = mutable.HashMap.empty[TableIdentifier, Option[Seq[Seq[String]]]]
     val visiting                           = mutable.HashSet.empty[TableIdentifier]
     val views                              = mutable.HashMap.empty[TableIdentifier, Option[MvMetadata]]
@@ -1477,6 +1494,7 @@ private[commands] object UniqueKeys {
       catch {
         case scala.util.control.NonFatal(cause) =>
           recordable = false
+          recording.failedRead = true
           if (readError.isEmpty) {
             val error =
               new IllegalStateException(s"Cannot $operation while proving unique keys: ${cause.getMessage}", cause)
@@ -1515,7 +1533,7 @@ private[commands] object UniqueKeys {
     // A public projection's physical backing has a CREATE marker but no catalog row of its own.
     // Only its registered owner's generation can account for that missing row.
     val unregisteredGenerations = mutable.HashSet.empty[String]
-    def canRecord: Boolean = recordable && (unregisteredGenerations.isEmpty ||
+    def canRecord: Boolean = recordable && !recording.failedRead && (unregisteredGenerations.isEmpty ||
       unregisteredGenerations.subsetOf(
         views.valuesIterator.flatten
           .filter(m => identities.contains(m.name))
@@ -1528,6 +1546,12 @@ private[commands] object UniqueKeys {
     val identities     = mutable.HashMap.empty[TableIdentifier, String]
     var recordable     = true
     private val stored = mutable.HashMap.empty[TableIdentifier, Option[String]]
+
+    def unregisteredProjection(parent: TableIdentifier): Unit = {
+      recordable = false
+      if (recording.missing.add(parent))
+        logger.warn(s"Cannot resolve the published parent ${parent.quotedString}; not recording output unique keys")
+    }
 
     /** The identity of the row stored under `name` now. */
     def identityOf(spark: SparkSession, name: TableIdentifier): Option[String] =
