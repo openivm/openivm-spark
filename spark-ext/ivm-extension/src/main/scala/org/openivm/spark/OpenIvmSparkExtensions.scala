@@ -57,6 +57,7 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     ext.injectOptimizerRule(session => new optimizer.RuntimeDeltaSizeRule(session))
     ext.injectOptimizerRule(session => new optimizer.DistinctJoinReductionRule(session))
     ext.injectOptimizerRule(session => new optimizer.DeltaFirstOuterJoinRule(session))
+    ext.injectOptimizerRule(session => new optimizer.KeyTestTransfer(session))
     ext.injectOptimizerRule(session => new optimizer.ReuseStreamProjection(session))
     ext.injectPlannerStrategy(session => new optimizer.BroadcastBoundedJoins(session))
     ext.injectQueryStageOptimizerRule(session => new optimizer.CoalesceBoundedJoinInputs(session))
