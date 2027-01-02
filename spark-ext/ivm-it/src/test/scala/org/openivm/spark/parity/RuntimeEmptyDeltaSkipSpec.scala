@@ -249,9 +249,16 @@ class RuntimeCdfPresenceSpec extends IvmParitySpecBase("runtime-cdf-presence") w
     val log     = DeltaTableVersion.deltaLogOption(spark, source).get
     val version = log.update().version
     val removed = log.getChanges(version, failOnDataLoss = true).next()._2.collect { case file: RemoveFile =>
-      file.numLogicalRecords
+      DeltaCommitClassifier.numRecords(file.stats)
     }
     removed shouldBe Seq(None, None)
+    log
+      .getSnapshotAt(version - 1L)
+      .allFiles
+      .collect()
+      .map(file => DeltaCommitClassifier.numRecords(file.stats))
+      .toSeq shouldBe
+      Seq(None, None)
     refreshMv(view)
     assertMvCorrect(view, query)
     presenceSteps(view) shouldBe Seq(Scan)
