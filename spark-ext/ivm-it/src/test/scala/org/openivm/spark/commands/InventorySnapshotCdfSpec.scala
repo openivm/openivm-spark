@@ -201,7 +201,7 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
         RefreshProfileCatalog
           .scanAll(spark)
           .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof") shouldBe 1
-        if (kind == "partition" || kind == "millis") {
+        if (kind == "millis") {
           refresh.isFailure shouldBe true
           MvCatalog.lookup(spark, meta.name).get.changeWatermarks shouldBe meta.changeWatermarks
         } else refresh.get
