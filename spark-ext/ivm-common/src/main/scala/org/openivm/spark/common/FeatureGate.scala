@@ -581,8 +581,9 @@ object FeatureGate {
     */
   val WindowSnapshotCacheEnabledKey: String = "spark.openivm.refresh.windowSnapshotCache.enabled"
 
-  /** The shortest load in milliseconds that limits a view's repair: a repair that looks for its keys longer than CREATE
-    * took to load the view computes the view instead and writes the rows that differ.
+  /** The shortest time in milliseconds, of a view's load, repair or computation, that lets a refresh choose between
+    * repairing the view's keys and computing the view. Below it both are mostly driver work. Read from the session
+    * conf. Default 3000; the largest long turns the choice off.
     */
   val RepairLimitMinMsKey: String = "spark.openivm.refresh.repairLimit.minMs"
 

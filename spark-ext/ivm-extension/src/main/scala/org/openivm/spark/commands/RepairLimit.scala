@@ -15,7 +15,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
 import org.apache.spark.sql.catalyst.expressions.RuntimeReplaceableAggregate
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.types.{DataType, DoubleType, FloatType}
-import org.openivm.spark.common.{FeatureGate, MvMetadata}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvMetadata}
 
 import scala.util.control.ControlThrowable
 
@@ -57,42 +57,73 @@ private[commands] object RepairLimit {
       .flatMap(load => scala.util.Try(load.toLong).toOption)
       .filter(_ => meta.properties.get(ClusterProperty).contains(cluster(spark)))
 
-  /** How long the last refresh that repaired the view's keys took to write it, and the last that computed it whole. */
+  /** How long the last refresh that repaired the view's keys took to write it, and the last that computed it whole, as
+    * `<milliseconds>;<cluster>`.
+    */
   val RepairMsProperty  = "_ivm_last_repair_ms"
   val ComputeMsProperty = "_ivm_last_compute_ms"
 
+  def recorded(ms: Long, cluster: String): String = s"$ms;$cluster"
+
   /** What writing the view since `started` cost, for the choice the next refresh makes. */
-  def measured(spark: SparkSession, meta: MvMetadata, whole: Boolean, started: Long): Map[String, String] =
-    if (of(spark, meta).isEmpty) Map.empty
-    else
-      Map((if (whole) ComputeMsProperty else RepairMsProperty) -> ((System.nanoTime() - started) / 1000000L).toString)
+  def measured(spark: SparkSession, whole: Boolean, started: Long): Map[String, String] =
+    if (FeatureGate.repairLimitMinMs(spark) == Long.MaxValue) Map.empty
+    else {
+      val ms = (System.nanoTime() - started) / 1000000L
+      Map((if (whole) ComputeMsProperty else RepairMsProperty) -> recorded(ms, cluster(spark)))
+    }
 
-  final class Costs(meta: MvMetadata, loadMs: Long) {
-    private def recorded(key: String): Option[Long] =
-      meta.properties.get(key).flatMap(v => scala.util.Try(v.toLong).toOption)
-    private val repair  = recorded(RepairMsProperty)
-    private val compute = recorded(ComputeMsProperty).getOrElse(loadMs)
+  // A whole cluster reads its inputs and computes a view from them faster than this, in bytes per millisecond.
+  private val SlowestCompute = 32L * 1024
 
-    /** Whether the last repair took clearly longer than computing the view. Without one, a view that loads within
-      * `unknownMs` is computed: its repair reads the inputs at least twice, to find its keys and to read their rows, so
-      * it gains little even where the change is small.
+  /** What refreshing `meta`'s view by repairing its keys and by computing it whole is expected to cost. */
+  final class Costs(spark: SparkSession, meta: MvMetadata) {
+    private val minMs    = FeatureGate.repairLimitMinMs(spark)
+    private val current  = cluster(spark)
+    val enabled: Boolean = minMs < Long.MaxValue
+    private def last(key: String): Option[Long] =
+      meta.properties.get(key).map(_.split(";", 2)).collect { case Array(ms, `current`) => ms }.flatMap(number)
+    private def number(text: String): Option[Long] = scala.util.Try(text.toLong).toOption
+    private val repair                             = last(RepairMsProperty)
+    private val load    = RecomputeDiff.recorded(meta.properties, RecomputeDiff.LoadMsProperty).flatMap(number)
+    private val compute = last(ComputeMsProperty).orElse(loadMs(spark, meta))
+    // A view created by an older engine or on another cluster. A wrong estimate costs one refresh time, which then
+    // records what computing the view takes.
+    private def estimate: Option[Long] = load.orElse {
+      val sizes = meta.sourceTables.distinct.map(DeltaTableVersion.deltaLogOption(spark, _).map(_.update().sizeInBytes))
+      if (sizes.isEmpty || sizes.exists(_.isEmpty)) None else Some(sizes.flatten.sum / SlowestCompute)
+    }
+    private lazy val expected = compute.orElse(estimate)
+
+    /** Whether to compute the view: its last repair took clearly longer than computing it or, without a recorded
+      * repair, computing it takes at most `unknownMs`. A repair reads the inputs at least twice, to find its keys and
+      * to read their rows, so it gains little there even where the change is small.
       */
-    def repairCostsMore(unknownMs: Long): Boolean = repair.fold(compute <= unknownMs)(_ > compute + compute / 4)
-    def detail: String =
-      s"load_ms=$loadMs;compute_ms=$compute;repair_ms=${repair.fold("none")(_.toString)}"
+    def computeFirst(unknownMs: Long): Boolean = enabled && (repair match {
+      case Some(ms) => ms >= minMs && expected.exists(c => ms > c + c / 4)
+      case None     => compute.exists(c => c >= minMs && c <= unknownMs)
+    })
+
+    /** Whether computing the view costs no more than proving its stored rows, which computes it as well. */
+    def replacesProof: Boolean = compute.exists(_ >= minMs)
+
+    def detail: String = {
+      def text(ms: Option[Long]) = ms.fold("none")(_.toString)
+      // The estimate reads every input's log, so it is only made where the decision needs it.
+      val shown = if (repair.exists(_ >= minMs)) expected else compute.orElse(load)
+      s"load_ms=${text(load)};compute_ms=${text(shown)};repair_ms=${text(repair)}"
+    }
   }
 
-  val CalendarUnknownMs       = 120000L
-  private val WindowUnknownMs = 60000L
+  private val ScopedUnknownMs = 60000L
 
   // Comparing more stored rows than this can take longer than a narrow repair.
-  private val MaxComparedBytes = 1024L * 1024 * 1024
+  val MaxComparedBytes: Long = 1024L * 1024 * 1024
 
-  /** The expected costs of a window view to compute whole instead of looking for the keys to repair. */
+  /** The expected costs of a view to compute whole instead of looking for the keys to repair. */
   def computeFirst(spark: SparkSession, meta: MvMetadata, storedBytes: => Option[Long]): Option[String] =
-    of(spark, meta)
-      .map(limit => new Costs(meta, limit.limitMs))
-      .filter(_.repairCostsMore(WindowUnknownMs))
+    Some(new Costs(spark, meta))
+      .filter(_.computeFirst(ScopedUnknownMs))
       .filter(_ => storedBytes.exists(_ <= MaxComparedBytes))
       .map(_.detail)
 
