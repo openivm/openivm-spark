@@ -205,9 +205,14 @@ class SliceOverwriteCdfSpec extends IvmParitySpecBase("slice-overwrite-cdf") wit
           rows.collect()
         }
       }
-      val conditions = Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).collect {
-        case e: org.apache.spark.SparkThrowable => SparkCommandCompat.errorCondition(e)
-      }.flatten.toSet
+      val conditions = Iterator
+        .iterate[Throwable](error)(_.getCause)
+        .takeWhile(_ != null)
+        .collect { case e: org.apache.spark.SparkThrowable =>
+          SparkCommandCompat.errorCondition(e)
+        }
+        .flatten
+        .toSet
       conditions should contain("CAST_INVALID_INPUT")
       calls shouldBe 1
     }
