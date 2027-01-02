@@ -40,7 +40,6 @@ private[spark] object RowExists {
           } finally {
             if (!job.isCompleted) {
               job.cancel()
-              Await.ready(job, Duration.Inf)
             }
           }
       }
