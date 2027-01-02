@@ -1,6 +1,10 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.Row
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.delta.{DeltaLog, OptimisticTransaction}
+import org.apache.spark.sql.delta.actions.AddFile
+import org.apache.spark.sql.functions.lit
 import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -84,6 +88,20 @@ class EmptyTextPartitionsCdfSpec extends IvmParitySpecBase("empty-text-partition
         sql(s"DELETE FROM ${p}_s WHERE k = ''")
         exact()
       }
+    }
+  }
+
+  it("writes the unchanged rows of a MERGE where Delta has no fast copy") {
+    val view = create("etpf", shapes.head._2("etpf"), "'k'", "NULL")
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    BackingWrite.refresh(spark, Some(meta)) {
+      val log  = DeltaLog.forTable(spark, new Path(meta.location))
+      val rows = spark.table(view)
+      def copied(data: DataFrame) =
+        (new OptimisticTransaction(log, None, log.update()) with BackingWrite).writeFiles(data, fastCopy = true)
+      copied(rows).collect { case add: AddFile => add.numLogicalRecords.get }.sum shouldBe 2L
+      val error = intercept[Exception](copied(rows.withColumn("k", lit("")))).getMessage
+      error should startWith("MATERIALIZED_VIEW_EMPTY_PARTITION_KEY")
     }
   }
 

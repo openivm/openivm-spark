@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.{InvocationTargetException, Method}
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, Dataset, SparkSession}
@@ -25,7 +25,7 @@ private[spark] trait BackingWrite extends OptimisticTransaction {
   // Fabric 4.1 MERGE calls this overload directly. It copies fast only the rows it leaves unchanged. Those come from the
   // table, so they need no check, but a fast copy bypasses ordering.
   def writeFiles(data: Dataset[_], fastCopy: Boolean): Seq[FileAction] =
-    if (fastCopy && keys.isEmpty) BackingWrite.copied(this, data) else writeFiles(data)
+    (if (fastCopy && keys.isEmpty) BackingWrite.copied(this, data) else None).getOrElse(writeFiles(data))
 
   // Non-OPTIMIZE writes share this entry point. Fabric moves the four-argument implementation
   // to another trait, so an OSS super call to that overload cannot link there.
@@ -68,19 +68,29 @@ private[spark] object BackingWrite {
       .filter(_ => EmptyTextPartitions.columns(txn.snapshot.metadata.partitionSchema).nonEmpty)
       .flatMap(_.refuses)
 
-  // OSS Delta has no such overload to compile against.
-  private lazy val copy = classOf[OptimisticTransaction].getMethod(
-    "writeFiles",
-    classOf[Dataset[_]],
-    classOf[Option[_]],
-    java.lang.Boolean.TYPE,
-    classOf[Seq[_]],
-    java.lang.Boolean.TYPE
-  )
+  private lazy val copy: Option[Method] =
+    try
+      Some(
+        classOf[OptimisticTransaction].getMethod(
+          "writeFiles",
+          classOf[Dataset[_]],
+          classOf[Option[_]],
+          java.lang.Boolean.TYPE,
+          classOf[Seq[_]],
+          java.lang.Boolean.TYPE
+        )
+      )
+    catch { case _: NoSuchMethodException => None }
 
-  private def copied(txn: OptimisticTransaction, rows: Dataset[_]): Seq[FileAction] =
-    try copy.invoke(txn, rows, None, Boolean.box(false), Nil, Boolean.box(true)).asInstanceOf[Seq[FileAction]]
-    catch { case error: InvocationTargetException => throw error.getCause }
+  // None, with nothing written, where this Delta has no such overload, as OSS Delta, or doesn't let it be called.
+  private def copied(txn: OptimisticTransaction, rows: Dataset[_]): Option[Seq[FileAction]] =
+    copy.flatMap { method =>
+      try Some(method.invoke(txn, rows, None, Boolean.box(false), Nil, Boolean.box(true)).asInstanceOf[Seq[FileAction]])
+      catch {
+        case _: IllegalAccessException        => None
+        case error: InvocationTargetException => throw error.getCause
+      }
+    }
 
   def applies(txn: OptimisticTransaction): Boolean = keys(txn).nonEmpty || refuses(txn).nonEmpty
 
