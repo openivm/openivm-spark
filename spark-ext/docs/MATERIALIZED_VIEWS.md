@@ -4001,9 +4001,12 @@ every input is bounded:
   holds only that window's rows. It is read whole without the size limit and
   listed under `windowed_views`. Its window is not applied to the reading view,
   because it holds the window of its own last refresh.
-  During one admission, an upstream definition is analyzed once even when
-  several dependency paths reach it. Each path still has its own cycle check
-  and the same four-level limit; this reuse does not extend between admissions.
+  `CREATE` records with each view whether a window bounds its rows, in terms of
+  the inputs its definition reads. A view that reads it takes that from its row
+  and doesn't analyze the definition again. For a view an older build created,
+  a driver analyzes the definition once. Changing a plain catalog view that the
+  definition reads doesn't renew the record; only the size limit depends on it.
+  Each dependency path has its own cycle check and the same four-level limit.
 - **As maintained state**: in CDF and `WITH (...)` views, a read of a lookup, a
   probe or a windowed view that only feeds an aggregate is kept as state next to
   the view instead. Each such read is a `MIN`, `MAX`, `COUNT` or integral `SUM`,
