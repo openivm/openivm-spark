@@ -1824,10 +1824,17 @@ those inputs:
   keep the whole reads they aggregate (`maintained_reads` in refresh evidence).
   The first refresh builds that state from the inputs' whole accepted history.
   Later refreshes add the appended rows to it and replace the rows of the keys
-  they reach, recomputed from it. Each refresh that changes the state writes it
-  whole, so its cost follows the view's keys rather than the inputs' history,
-  unless `spark.openivm.refresh.maintainedDeltas.enabled` is `true`: a refresh
-  then writes only the groups its appends reach (#529). The usual maintenance
+  they reach, recomputed from it. Large summaries automatically write only the
+  groups their appends reach, with bounded whole-summary compaction (#529);
+  small summaries are written whole. Admission uses the readable whole base's
+  Delta checksum (or its original write's `numOutputBytes`): its bytes must exceed
+  both `spark.sql.files.maxPartitionBytes`
+  and `spark.sql.files.openCostInBytes` (128 MiB with Spark's defaults).
+  No eager row count or file scan is added for admission; unavailable byte metadata
+  keeps whole-summary writes. The existing
+  `spark.openivm.refresh.maintainedDeltas.enabled` setting explicitly forces
+  this feature on or off, with session configuration taking precedence over
+  SparkConf. The usual maintenance
   reads no history for a key whose appended rows
   win over its stored winner, so the state pays off only where appended rows
   often don't.
@@ -3973,15 +3980,22 @@ every input is bounded:
   its state rather than reading another read's. It is kept as
   immutable Delta tables under the work root (`_ivm/whole_reads`); a refresh
   keeps the newest two per aggregate, data-preserving maintenance such as
-  `OPTIMIZE` keeps them valid, and `DROP` removes them. With
-  `spark.openivm.refresh.maintainedDeltas.enabled` set to `true` (it is `false`
-  by default), a refresh writes the groups it changes in a grouped aggregate's
+  `OPTIMIZE` keeps them valid, and `DROP` removes them. By default, when a
+  readable whole base's Delta checksum (or original write's `numOutputBytes`)
+  reports bytes above both Spark's
+  `spark.sql.files.maxPartitionBytes` and `spark.sql.files.openCostInBytes`
+  budgets (128 MiB with Spark's defaults), a refresh writes the groups it changes
+  in a grouped aggregate's
   state as a delta table on top of the tables before, rather than every group,
   and a group no row is left in as a row that counts none (#529). A read takes
   each group's newest row. The refresh that would take a chain past 8 deltas
   with rows, 32 deltas, or deltas holding a quarter of its whole table's rows
   writes a new whole table instead, and a refresh also keeps every table the
-  kept ones read. An engine without the setting lists only the whole tables, so
+  kept ones read. Admission measures the whole base, not the latest delta or
+  net group growth; missing size metadata keeps whole writes without an eager
+  count or scan. Explicit `spark.openivm.refresh.maintainedDeltas.enabled=true`
+  or `false` overrides automatic admission (session configuration, then SparkConf).
+  An older engine, or an explicitly disabled reader, lists only the whole tables, so
   it never reads a delta as a whole state and replays the input's changes since
   the newest whole table instead. Copies of one read, such
   as those Spark makes of a CTE that the view reads more than once, share one
