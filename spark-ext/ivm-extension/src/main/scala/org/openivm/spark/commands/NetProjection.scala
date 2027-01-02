@@ -246,6 +246,7 @@ private[commands] object NetProjection {
             // A raw parent can still have empty strings where Delta stored NULL partitions.
             val filter = RemovalScanBounds
               .predicate(keys, head, allowStringPartitions = current.isEmpty)
+              .filter(RemovalScanBounds.includesAll(keys, _))
               .map(p => s"($bucket) AND ($p)")
               .filter(_.length <= 1024 * 1024)
               .getOrElse(bucket)
