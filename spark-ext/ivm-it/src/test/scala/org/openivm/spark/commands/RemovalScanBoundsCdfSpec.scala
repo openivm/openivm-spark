@@ -73,7 +73,7 @@ class RemovalScanBoundsCdfSpec extends IvmParitySpecBase("removal-scan-bounds") 
     }
   }
 
-  Seq("group", "projection", "published").foreach { shape =>
+  Seq("group", "projection", "published", "mean", "extrema").foreach { shape =>
     it(s"repairs empty string partitions together with NULL for a $shape") {
       val src    = s"rsb_${shape}_empty_input"
       val mv     = s"rsb_${shape}_empty"
@@ -81,17 +81,26 @@ class RemovalScanBoundsCdfSpec extends IvmParitySpecBase("removal-scan-bounds") 
       val props  = if (shape == "published") s"TBLPROPERTIES ('openivm.publish.table'='$served')" else ""
       val query =
         if (shape == "projection") s"SELECT id,v,k FROM $src"
+        else if (shape == "mean")
+          s"WITH t AS (SELECT k, count(*) AS n, sum(v) AS total FROM $src GROUP BY k) SELECT k,n,total,total/n AS mean FROM t"
+        else if (shape == "extrema") s"SELECT min(v) AS n, max(v) AS total, k FROM $src GROUP BY k"
         else s"SELECT count(*) AS n, sum(v) AS total, k FROM $src GROUP BY k"
       sql(s"CREATE TABLE $src (id INT,v INT,k STRING) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
       sql(s"INSERT INTO $src VALUES (1,10,''),(2,20,'west')")
       sql(s"CREATE MATERIALIZED VIEW $mv $props PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS $query")
-      val expected = if (shape == "projection") "id,v" else "n,total"
+      val expected = if (shape == "projection") "id,v" else if (shape == "mean") "n,total,mean" else "n,total"
       def check(change: String): Unit = {
         sql(change)
         refreshMv(mv)
         bag(sql(s"SELECT $expected,k FROM $served"), sql(s"SELECT $expected, nullif(k,'') AS k FROM ($query)"))
       }
       check(s"INSERT INTO $src VALUES (4,40,'')")
+      if (shape == "mean" || shape == "extrema") {
+        check(s"UPDATE $src SET k='' WHERE id=2")
+        RefreshProfileCatalog
+          .scanAll(spark)
+          .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_partition_groups") shouldBe 2
+      }
       check(s"INSERT INTO $src VALUES (1,10,NULL),(4,40,NULL)")
       check(s"DELETE FROM $src WHERE k = ''")
       check(s"DELETE FROM $src WHERE k IS NULL")
