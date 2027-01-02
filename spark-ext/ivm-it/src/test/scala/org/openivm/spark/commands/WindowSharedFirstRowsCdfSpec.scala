@@ -192,6 +192,92 @@ class WindowSharedFirstRowsCdfSpec extends IvmParitySpecBase("window-shared-firs
     refresh("tied_view", query)
   }
 
+  // The latest version of each item, and the latest row of its owner.
+  private def owned(items: String, owners: String): String =
+    s"""WITH latest AS (SELECT item, owner, v FROM (
+       |  SELECT *, ROW_NUMBER() OVER (PARTITION BY lower(item) ORDER BY seen DESC, v DESC, STRUCT(*)) AS rn FROM $items
+       |) t WHERE rn = 1 AND v <> 'gone'),
+       |named AS (SELECT owner, org FROM (
+       |  SELECT *, ROW_NUMBER() OVER (PARTITION BY owner ORDER BY seen DESC, STRUCT(*)) AS rn FROM $owners WHERE seen > 0
+       |) t WHERE rn = 1)
+       |SELECT DISTINCT l.item, l.owner, n.org, l.v FROM latest l LEFT JOIN named n ON l.owner = n.owner""".stripMargin
+
+  private def owners(items: String, owners: String, versions: Int): Unit = {
+    sql(s"CREATE TABLE $items (item STRING, owner STRING, v STRING, seen INT) USING DELTA")
+    sql(s"CREATE TABLE $owners (owner STRING, org STRING, seen INT) USING DELTA")
+    sql(s"""INSERT INTO $items SELECT concat('i', id % 2000), concat('o', id % 200), sha2(CAST(id AS STRING), 256),
+           |CAST(id AS INT) FROM range(${2000L * versions})""".stripMargin)
+    sql(s"INSERT INTO $owners SELECT concat('o', id), concat('g', id % 20), 1 FROM range(200)")
+  }
+
+  private def smallBroadcasts[A](body: => A): A =
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.autoBroadcastJoinThreshold" -> "4096"))(body)
+
+  it("looks for the rows of a lookup's keys only where the lookup shows another value") {
+    owners("sought_items", "sought_owners", versions = 20)
+    val query = owned("sought_items", "sought_owners")
+    sql(s"CREATE MATERIALIZED VIEW sought_view $policy AS $query")
+    val version = mvDataVersion("sought_view")
+    def unchanged(step: String)(change: String): Unit = {
+      sql(change)
+      val (steps, read) = smallBroadcasts(refresh("sought_view", query))
+      withClue(s"$change read=$read $steps: ") {
+        steps.map(_._1) should contain(step)
+        scope(steps) shouldBe Some("scope=affected_partitions;changed_keys=0;selected_rows=0")
+        read should be < 2000L
+      }
+      mvDataVersion("sought_view") shouldBe version
+    }
+    unchanged("window_lookup_versions")("UPDATE sought_owners SET seen = seen + 1")
+    unchanged("window_touched_rows_stage")(
+      "INSERT INTO sought_owners SELECT owner, org, seen + 1 FROM sought_owners WHERE owner IN ('o1', 'o2', 'o3')"
+    )
+    sql("UPDATE sought_owners SET seen = seen + 1, org = IF(owner = 'o7', 'moved', org)")
+    scope(smallBroadcasts(refresh("sought_view", query))._1) shouldBe Some(
+      "scope=affected_partitions;changed_keys=10;selected_rows=10"
+    )
+  }
+
+  it("equals a recompute over random changes of a lookup and of the rows that read it") {
+    owners("drift_items", "drift_owners", versions = 5)
+    // The earliest row of an owner too, a second ranking over the lookup.
+    val query =
+      s"""SELECT o.*, f.org AS first_org FROM (${owned("drift_items", "drift_owners")}) o LEFT JOIN (
+         |  SELECT * FROM (
+         |    SELECT *, ROW_NUMBER() OVER (PARTITION BY owner ORDER BY seen, STRUCT(*)) AS rn FROM drift_owners
+         |  ) t WHERE rn = 1
+         |) f ON o.owner = f.owner""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW drift_view $policy AS $query")
+    val random       = new Random(832L)
+    def pick(n: Int) = random.nextInt(n)
+    val modes        = scala.collection.mutable.Set.empty[String]
+    (1 to 14).foreach { _ =>
+      (0 to pick(3)).foreach { _ =>
+        sql(pick(9) match {
+          case 0 => s"UPDATE drift_owners SET seen = seen + ${pick(3) - 1}"
+          case 1 => s"UPDATE drift_owners SET org = 'g${pick(20)}' WHERE owner = 'o${pick(200)}'"
+          case 2 => s"DELETE FROM drift_owners WHERE owner = 'o${pick(200)}'"
+          case 3 => s"INSERT INTO drift_owners VALUES ('o${pick(210)}', 'h${pick(3)}', ${pick(4)}), (NULL, 'none', 9)"
+          case 4 => "INSERT INTO drift_owners SELECT * FROM drift_owners WHERE hash(owner) % 7 = 0"
+          case 5 => s"INSERT INTO drift_items VALUES ('I${pick(2000)}', 'o${pick(210)}', 'new${pick(9)}', 99999)"
+          case 6 => s"INSERT INTO drift_items VALUES ('i${pick(2000)}', NULL, 'gone', 99999)"
+          case 7 => s"DELETE FROM drift_items WHERE item = 'i${pick(2000)}' AND seen > ${pick(10000)}"
+          case _ => s"UPDATE drift_owners SET seen = 0 WHERE owner = 'o${pick(200)}'"
+        })
+      }
+      val outcomes =
+        Seq(
+          "incremental_executed",
+          "no_pending_deltas",
+          "noop_fast_exit",
+          "cdf_net_zero_skip",
+          "runtime_empty_delta_skip"
+        )
+      modes ++= smallBroadcasts(refresh("drift_view", query, outcomes: _*))._1.map(_._1)
+    }
+    modes should contain allOf ("window_lookup_versions", "window_touched_rows_stage")
+  }
+
   it("leaves a single ranking and an unprovable value to the existing trace") {
     sql("CREATE TABLE single_rows (owner STRING, link STRING, started INT) USING DELTA")
     sql("CREATE TABLE single_links (link STRING, units DOUBLE, started INT) USING DELTA")
