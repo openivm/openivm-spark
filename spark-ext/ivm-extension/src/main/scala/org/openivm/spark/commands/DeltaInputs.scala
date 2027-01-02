@@ -594,7 +594,8 @@ private[commands] object DeltaInputs extends Logging {
     */
   def kept(spark: SparkSession, create: CreateMaterializedViewCommand): Option[MvMetadata] = {
     // Read-only, so CREATE still validates its feeds before anything initializes the catalog.
-    def existing = lifecycleRegistration(spark, create.name)
+    // The options of an owned view are those of the SQL it was split into, not of the SQL a user repeats.
+    def existing = lifecycleRegistration(spark, create.name).filter(OwnedInnerView.binding(_).isEmpty)
     if (create.refreshExisting.isDefined) existing
     else if (create.orReplace) existing.filter(MaterializedViewReplacement.sameDefinition(spark, create, _))
     else if (create.ifNotExists) existing

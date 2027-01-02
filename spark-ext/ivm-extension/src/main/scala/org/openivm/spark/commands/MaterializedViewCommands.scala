@@ -3506,7 +3506,7 @@ private[commands] object MvCommandHelper {
     !claimed
   }
 
-  private def removeCreateData(spark: SparkSession, location: String, expectedId: String, marker: String): Unit = {
+  private[commands] def removeCreateData(spark: SparkSession, location: String, expectedId: String, marker: String): Unit = {
     val path     = new Path(location)
     val state    = if (marker == "pending") "pending" else "interrupted"
     val metadata = DeltaLog.forTable(spark, path).update().metadata
@@ -5180,6 +5180,7 @@ case class CreateMaterializedViewCommand(
     val began = System.currentTimeMillis()
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
+    OwnedInnerLifecycle.refuseDirect(spark, name, "CREATE MATERIALIZED VIEW refuses")
     withCompletedWindowOrder(spark).preparedStatement(spark, began)
   }
 
@@ -5242,6 +5243,7 @@ case class CreateMaterializedViewCommand(
         normalized == MvCommandHelper.CreateRecoveryWatermarksMarker || normalized.startsWith("_ivm_replace_") ||
         normalized == MaterializedViewReplacement.AuthoredQueryKey ||
         normalized == OwnedInnerView.Property || normalized == OwnedInnerView.OwnerProperty ||
+        normalized == OwnedInnerView.GenerationProperty ||
         normalized == BoundRestatement.Property || ReaderReplacement.reserved(normalized) ||
         normalized == MaterializedViewReplacement.InputBindings || normalized == MvCommandHelper.InterceptLoadKey
       },
@@ -5516,7 +5518,8 @@ case class CreateMaterializedViewCommand(
                       )
                     )
                   }
-                  val outcome = retry.once(underLocks(attempt()))
+                  val outcome =
+                    OwnedInnerLifecycle.creating(isolated, create.name)(retry.once(underLocks(attempt())))
                   // A view created before gets its extended statistics turned off once, when this CREATE restates it.
                   MvCatalog
                     .lookupForRelation(isolated, create.name)
@@ -6284,6 +6287,7 @@ case class CreateMaterializedViewCommand(
       )
     if (replaced.exists(old => actualUpstreamMvLockKeys.contains(metaName(old.name))))
       MaterializedViewReplacement.reject(name, "the new definition reads the view it replaces")
+    OwnedInnerLifecycle.requirePrivate(spark, name, upstreamMvByQual.values)
     UnpublishedRefreshRecovery.requirePublishedSources(spark, name, upstreamMvByQual.values.toSeq)
     // Upstream MVs that cannot feed a view-delta. DIAGNOSTIC ONLY — it never
     // demotes; see computeUpstreamSnapshotTriggerDetail.
@@ -7577,7 +7581,7 @@ case class CreateMaterializedViewCommand(
     val requiredDataTableProps =
       authoredDigest.map(MaterializedViewReplacement.AuthoredQueryKey -> _).toMap ++ Map(
         CreateCommitReceipt.TokenKey -> createWriteToken
-      ) ++ ownedProperties ++
+      ) ++ ownedOwner.toSeq.flatMap(_.properties) ++ ownedBinding.toSeq.flatMap(_.tableProperties) ++
         (if (ownedProperties.nonEmpty) Map(MaterializedViewLifecycle.FeatureLevelKey -> featureLevel.toString)
          else Map.empty[String, String]) ++ wrapperGeneration ++ proofRequired ++
         windowOrderRecoveryProperties ++
@@ -9376,6 +9380,7 @@ case class RefreshMaterializedViewCommand(
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
+    OwnedInnerLifecycle.refuseDirect(spark, name, "REFRESH and ALTER MATERIALIZED VIEW refuse")
     val discovery = new MvCatalog.LegacyDiscovery
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = discovery.verifyingOnce(MvCatalog.publishedName(spark, name))
@@ -9603,6 +9608,7 @@ case class RefreshMaterializedViewCommand(
         }
       }
       val rows = underLocks {
+        OwnedInnerLifecycle.refreshing(spark, name)
         StatementSnapshots.planning()
         timeLockPhase("lock_group_commit")(groupCommitArrival.ready())
         val lockedMeta = timeLockPhase("lock_catalog_lookup")(MvCatalog.lookupForRelation(spark, name))
@@ -25738,7 +25744,10 @@ case class DropMaterializedViewCommand(
     AttributeReference("kind", StringType, nullable = false)()
   )
 
-  override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark)(dropView(spark))
+  override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
+    OwnedInnerLifecycle.refuseDirect(spark, name, "DROP MATERIALIZED VIEW refuses")
+    dropView(spark)
+  }
 
   private def dropView(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
@@ -25986,6 +25995,7 @@ case class DropMaterializedViewCommand(
           publishDrop
         }
         else {
+          if (candidate.isEmpty) OwnedInnerLifecycle.settle(spark, Seq(name))
           lazy val lost = LostViewState.leftover(spark, name)
           lazy val retainedRemoval =
             if (candidate.isEmpty && lost.isEmpty) RetainedCreateRegistration.drop(spark, name) else None
@@ -26055,7 +26065,9 @@ case class DropMaterializedViewCommand(
                 throw ReplanCascade
               }
               planned = Some(plan)
-              if (!allowCascade) MaterializedDropPolicy.requireLeaf(spark, name, plan.descendants)
+              if (!allowCascade)
+                MaterializedDropPolicy
+                  .requireLeaf(spark, name, plan.descendants.filterNot(t => OwnedInnerLifecycle.hidden(t.name.last)))
               val cascadeReason = OpenIvmMaterializedViewInsightEvents.dropReason(spark, viewName)
               OpenIvmInsightEvents.decision(
                 spark,
@@ -26106,6 +26118,11 @@ case class DropMaterializedViewCommand(
                     operationId,
                     onCatalogRemoved = () => recordRemoval(cleanup)
                   )
+                  val dropped = plan.descendants.filter(_.kind == "materialized").map(_.name.mkString("."))
+                  OwnedInnerLifecycle.settle(
+                    spark,
+                    name +: dropped.map(spark.sessionState.sqlParser.parseTableIdentifier)
+                  )
                   publishDrop
                 }
               }
@@ -26115,7 +26132,11 @@ case class DropMaterializedViewCommand(
       // A failed state publication does not undo the local DROP.
       val dropped =
         if (outcome == "drop_missing_ignored") Seq.empty
-        else planned.toSeq.flatMap(_.descendants).map(t => qualified(t.name) -> t.kind)
+        else
+          planned.toSeq
+            .flatMap(_.descendants)
+            .filterNot(t => OwnedInnerLifecycle.hidden(t.name.last))
+            .map(t => qualified(t.name) -> t.kind)
       if (dropped.nonEmpty && dropped.forall(_._2 == "materialized"))
         logWarning(
           s"[openivm] DROP MATERIALIZED VIEW ${qualified(rootName.nameParts)} also dropped dependent materialized views (leaves first): " +

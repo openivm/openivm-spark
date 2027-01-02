@@ -7,16 +7,21 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.common.{DeltaTableVersion, MvCatalog, MvMetadata, RewriteLineage}
 
+import java.util.Base64
+
 private[commands] object OwnedInnerView {
   val Property      = "_ivm_owned_inner_v1"
   val OwnerProperty = "_ivm_owned_inner_owner_v1"
-  val FeatureLevel  = 2
+  // The Delta table of an owned view names the generation of its child, and nothing that users would read there.
+  val GenerationProperty = "_ivm_owned_inner_generation_v1"
+  val FeatureLevel       = 2
   private val json  = new ObjectMapper()
 
   final case class Owner(name: TableIdentifier, generation: String) {
     require(generation.nonEmpty, "Owned inner generation is empty")
+    // Encoded, as the SQL that writes a table's properties does not escape what a name can contain.
     def properties: Map[String, String] =
-      Map(OwnerProperty -> json.writeValueAsString(ownerNode(this)))
+      Map(OwnerProperty -> Base64.getUrlEncoder.encodeToString(json.writeValueAsBytes(ownerNode(this))))
   }
 
   final case class Binding(
@@ -33,6 +38,8 @@ private[commands] object OwnedInnerView {
       "Owned inner binding is incomplete"
     )
 
+    def tableProperties: Map[String, String] = Map(GenerationProperty -> owner.generation)
+
     def properties: Map[String, String] = {
       val node = json.createObjectNode()
       node.set[JsonNode]("owner", ownerNode(owner))
@@ -46,8 +53,10 @@ private[commands] object OwnedInnerView {
     }
   }
 
-  def owner(meta: MvMetadata): Option[Owner] =
-    meta.properties.get(OwnerProperty).map(value => readOwner(json.readTree(value)))
+  def owner(meta: MvMetadata): Option[Owner] = owner(meta.properties)
+
+  def owner(properties: Map[String, String]): Option[Owner] =
+    properties.get(OwnerProperty).map(value => readOwner(json.readTree(Base64.getUrlDecoder.decode(value))))
 
   def binding(meta: MvMetadata): Option[Binding] =
     meta.properties.get(Property).map { value =>

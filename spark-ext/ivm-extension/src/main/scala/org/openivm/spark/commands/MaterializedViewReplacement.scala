@@ -750,7 +750,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
         // so a failed resolution fails that path closed and a changed one starts over.
         val upstream = Try(resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1)
         val viewKeys = mvLockKeys(spark, cmd.name, Some(meta))
-        val next = RefreshMutex.withLocks(upstream.getOrElse(Nil), viewKeys) {
+        // A refresh of an owned view also writes its child, which is one of its upstreams.
+        val childKeys =
+          OwnedInnerView.binding(meta).toSeq.flatMap(binding => mvLockKeys(spark, binding.child, None))
+        val next = RefreshMutex.withLocks(upstream.getOrElse(Nil), viewKeys ++ childKeys) {
           MvCatalog
             .lookupForRelation(spark, cmd.name)
             .map { meta =>
@@ -771,7 +774,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
                   "complete the pending publisher handoff with the original CREATE MATERIALIZED VIEW IF NOT EXISTS, then retry CREATE OR REPLACE to refresh"
                 )
               Some(cmd.copy(orReplace = false, ifNotExists = true))
-            case Some(live) if cmd.sourceOptions.nonEmpty || live.properties.contains(DeltaSourcePolicy.Property) =>
+            // An owned view reads its inputs through a subscription that retains nothing of its own.
+            case Some(live)
+                if cmd.sourceOptions.nonEmpty ||
+                  live.properties.contains(DeltaSourcePolicy.Property) && OwnedInnerView.binding(live).isEmpty =>
               if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))
                 reject(
                   cmd.name,
@@ -1897,12 +1903,28 @@ private[spark] object MaterializedViewReplacement extends Logging {
       analyzedPlan: => Option[LogicalPlan] = None
   ): Boolean =
     try {
-      lazy val analyzed = analyzedPlan.getOrElse(spark.sql(cmd.originalQueryText).queryExecution.analyzed)
-      lazy val sources  = collectSourceSchemas(analyzed)
-      lazy val upstream = computeUpstreamMvByQual(spark, sources._1).map { case (q, m) => q -> MvCatalog.mvIdentity(m) }
-      def visible(name: String) = !name.startsWith("openivm_")
-      sameStatement(spark, cmd, meta, declaring) &&
-      sources._1.sorted == meta.sourceTables.sorted &&
+      def stored(view: MvMetadata) = spark.sql(view.querySql).queryExecution.analyzed
+      sameStatement(spark, cmd, meta, declaring) && (OwnedInnerView.binding(meta) match {
+        case None =>
+          def analyzed = analyzedPlan.getOrElse(spark.sql(cmd.originalQueryText).queryExecution.analyzed)
+          sameInputs(spark, meta, analyzed, recomputable)
+        case Some(binding) =>
+          val child = OwnedInnerView.requireChild(spark, meta, binding)
+          sameInputs(spark, meta, stored(meta), recomputable) && sameInputs(spark, child, stored(child), recomputable)
+      })
+    } catch { case NonFatal(_) => false }
+
+  // Whether `analyzed`, the definition of `meta`, reads what it did and returns the columns that the view has.
+  private def sameInputs(
+      spark: SparkSession,
+      meta: MvMetadata,
+      analyzed: LogicalPlan,
+      recomputable: Boolean
+  ): Boolean = {
+    val sources = collectSourceSchemas(analyzed)
+    lazy val upstream = computeUpstreamMvByQual(spark, sources._1).map { case (q, m) => q -> MvCatalog.mvIdentity(m) }
+    def visible(name: String) = !name.startsWith("openivm_")
+    sources._1.sorted == meta.sourceTables.sorted &&
       SourceFingerprint.matches(
         spark,
         meta,
@@ -1912,7 +1934,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       ) &&
       analyzed.output.filter(a => visible(a.name)).map(a => a.name -> a.dataType.catalogString) ==
         spark
-          .table(sqlIdent(cmd.name))
+          .table(sqlIdent(meta.name))
           .schema
           .filter(f => visible(f.name))
           .map(f => f.name -> f.dataType.catalogString) &&
@@ -1920,8 +1942,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
         // A view an earlier build recorded with another CREATE projection, or whose stored rows are not its
         // definition's at the cut its last refresh recorded, is rebuilt (#363).
         (recomputable ||
-          RecordedProjection.rederived(spark, cmd.name, meta).isEmpty && !ExactTextCdf.storedRowsChanged(spark, meta))
-    } catch { case NonFatal(_) => false }
+          RecordedProjection.rederived(spark, meta.name, meta).isEmpty && !ExactTextCdf.storedRowsChanged(spark, meta))
+  }
 
   /** The latest snapshot of the view's own Delta table when its columns, without their comments, changed after the
     * version its last refresh recorded, as ALTER TABLE ... ADD COLUMNS does (#330). Every refresh refuses such a table
