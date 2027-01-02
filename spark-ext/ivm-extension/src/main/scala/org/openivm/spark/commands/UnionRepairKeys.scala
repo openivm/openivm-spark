@@ -71,9 +71,12 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     case _        => e
   }
 
-  def through(key: Expression, from: Seq[Attribute], to: Seq[Expression]): Expression = {
+  def through(key: Expression, from: Seq[Attribute], to: Seq[Expression]): Expression =
+    through(Seq(key), from, to).head
+
+  def through(keys: Seq[Expression], from: Seq[Attribute], to: Seq[Expression]): Seq[Expression] = {
     val mapping = AttributeMap(from.zip(to.map(strip)))
-    key.transformUp { case a: Attribute => mapping(a) }
+    keys.map(_.transformUp { case a: Attribute => mapping(a) })
   }
 
   def functionOf(term: Expression, parts: Seq[Expression]): Boolean = {
