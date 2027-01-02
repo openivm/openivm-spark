@@ -516,7 +516,7 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
           OpenIvmInsightsBroker.emit(spark)(event("late_operation"))
         })
         val producer = new Thread(late)
-        val start = System.nanoTime()
+        val start    = System.nanoTime()
         OpenIvmInsightsBroker.end(spark, "lagging", succeeded = true)
         (System.nanoTime() - start) / 1000000L should be < 2000L
         spark.sparkContext.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty) shouldBe null
