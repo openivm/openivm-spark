@@ -19,6 +19,7 @@ import org.apache.spark.sql.delta.clustering.ClusteringMetadataDomain
 import org.apache.spark.sql.delta.schema.SchemaUtils
 import org.apache.spark.sql.delta.skipping.clustering.{ClusteredTableUtils, ClusteringColumn, ClusteringColumnInfo}
 import org.apache.spark.sql.delta.stats.StatisticsCollection
+import org.apache.spark.sql.delta.openivm.DeltaOptionsAccess
 import org.apache.spark.sql.types.{DataType, StructField, StructType}
 import org.openivm.spark.common.{
   DeltaSourcePolicy,
@@ -176,18 +177,21 @@ private[commands] object PublishedTable {
   private def deltaProperties(props: Map[String, String]): Map[String, String] =
     DeltaConfigs.validateConfigurations(props.filter(_._1.toLowerCase(java.util.Locale.ROOT).startsWith("delta.")))
 
-  private def overwriteSchema(
+  private def needsRewrite(schema: StructType, stored: StructType): Boolean =
+    !DataType.equalsIgnoreNullability(StructType(stored.fields.flatMap(f => schema.find(_.name == f.name))), stored)
+
+  private def takeoverLayout(
       spark: SparkSession,
-      txn: OptimisticTransaction,
       head: Snapshot,
       schema: StructType,
       state: Map[String, String]
-  ): Seq[Action] = {
+  ): (Metadata, Seq[String]) = {
+    val proposed: Metadata = head.metadata.copy(configuration = state)
     def has(path: Seq[String]): Boolean =
       SchemaUtils.findNestedFieldIgnoreCase(schema, path, includeCollections = false).nonEmpty
     val parser = spark.sessionState.sqlParser
     val stats = StatisticsCollection
-      .configuredDeltaStatsColumnSpec(head.metadata)
+      .configuredDeltaStatsColumnSpec(proposed)
       .deltaStatsColumnNamesOpt
       .toSeq
       .flatten
@@ -199,19 +203,32 @@ private[commands] object PublishedTable {
         case attr: UnresolvedAttribute => !has(attr.nameParts)
         case _                         => false
       }
-    } ++ StatisticsCollection.dropDeltaStatsColumns(head.metadata, stats)
-    txn.updateMetadataForTableOverwrite(
-      head.metadata.copy(
-        schemaString = schema.json,
-        partitionColumns = head.metadata.partitionColumns.filter(c => has(Seq(c))),
-        configuration = configuration
-      )
+    } ++ StatisticsCollection.dropDeltaStatsColumns(proposed, stats)
+    val metadata = proposed.copy(
+      schemaString = schema.json,
+      partitionColumns = head.metadata.partitionColumns.filter(c => has(Seq(c))),
+      configuration = configuration
     )
+    val keys = ClusteringMetadataDomain
+      .fromSnapshot(head)
+      .toSeq
+      .flatMap(_.clusteringColumns)
+      .map(ClusteringColumnInfo(head.schema, _).logicalName)
+      .filter(name => has(parser.parseMultipartIdentifier(name)))
+    metadata -> keys
+  }
+
+  private def overwriteSchema(
+      spark: SparkSession,
+      txn: OptimisticTransaction,
+      head: Snapshot,
+      schema: StructType,
+      state: Map[String, String]
+  ): Seq[Action] = {
+    val (metadata, keys) = takeoverLayout(spark, head, schema, state)
+    txn.updateMetadataForTableOverwrite(metadata)
     ClusteringMetadataDomain.fromSnapshot(head).toSeq.flatMap { old =>
-      val columns = old.clusteringColumns
-        .map(ClusteringColumnInfo(head.schema, _).logicalName)
-        .filter(name => has(parser.parseMultipartIdentifier(name)))
-        .map(ClusteringColumn(txn.metadata.schema, _).physicalName)
+      val columns = keys.map(ClusteringColumn(txn.metadata.schema, _).physicalName)
       if (columns == old.clusteringColumns) Nil
       else Seq(ClusteringMetadataDomain(columns).toDomainMetadata[ClusteringMetadataDomain])
     }
@@ -299,7 +316,23 @@ private[commands] object PublishedTable {
               owner.isEmpty && props.get(Takeover).contains(s"$id@${head.version}"),
               "Takeover requires the original unowned Delta UUID@version"
             )
-          if (owner.nonEmpty) PublishedChanges.requireExact(spark, head, expected)
+          val changing = !DataType.equalsIgnoreNullability(expected, head.metadata.schema)
+          val rewrite  = changing && needsRewrite(expected, head.metadata.schema)
+          if (owner.nonEmpty || (changing && !rewrite)) PublishedChanges.requireExact(spark, head, expected)
+          if (changing) {
+            val state            = head.metadata.configuration ++ deltaProperties(props)
+            val (metadata, keys) = takeoverLayout(spark, head, projectedSchema(expected, head.metadata.schema), state)
+            if (metadata.partitionColumns.nonEmpty)
+              DeltaOptionsAccess.validatePartitions(metadata.schema, metadata.partitionColumns)
+            if (keys.nonEmpty)
+              validateDestinationLayout(
+                metadata.schema,
+                Nil,
+                keys.map(spark.sessionState.sqlParser.parseMultipartIdentifier),
+                metadata.configuration,
+                spark
+              )
+          }
           val source = DeltaLog.forTable(spark, new Path(meta.location)).update()
           if (!replaces(props))
             parity(
@@ -437,15 +470,11 @@ private[commands] object PublishedTable {
       val first  = !attached && props.get(Prior).isEmpty && props.contains(Takeover)
       val source = DeltaLog.forTable(spark, new Path(meta.location)).update()
       MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, meta, source)
-      val acknowledged = MvStateLag.readVersion(meta, source)
-      val schema       = spark.table(sqlIdent(name)).schema
-      val reclaim      = creating && retake && !attached && props.contains(InitialCut)
-      val schemaChange = reclaim && !DataType.equalsIgnoreNullability(schema, head.metadata.schema)
-      val rewriteSchema = schemaChange &&
-        !DataType.equalsIgnoreNullability(
-          StructType(head.metadata.schema.fields.flatMap(f => schema.find(_.name == f.name))),
-          head.metadata.schema
-        )
+      val acknowledged  = MvStateLag.readVersion(meta, source)
+      val schema        = spark.table(sqlIdent(name)).schema
+      val reclaim       = creating && retake && !attached && props.contains(InitialCut)
+      val schemaChange  = reclaim && !DataType.equalsIgnoreNullability(schema, head.metadata.schema)
+      val rewriteSchema = schemaChange && needsRewrite(schema, head.metadata.schema)
       lazy val managed = emptyStart && LakehouseRoots.managedTablesRoot(spark, target.database).nonEmpty &&
         normalizePath(spark, new Path(mvLocation(spark, target))) == path
       def unclaimed =

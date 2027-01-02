@@ -104,6 +104,20 @@ class SourceFreePinnedClockSpec extends IvmParitySpecBase("source-free-pinned-cl
     }
   }
 
+  it("emits only the net deletion for a shrinking duplicate bag at the application clock and emits just one delete") {
+    val name  = "sfpc_shrink"
+    val at    = java.time.Instant.ofEpochMilli(spark.sparkContext.startTime).toString
+    val query = s"SELECT 7 AS k UNION ALL SELECT 7 AS k WHERE CURRENT_TIMESTAMP() = TIMESTAMP '$at'"
+    sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val before   = mvDataVersion(name)
+    val original = "SELECT 7 AS k UNION ALL SELECT 7 AS k"
+    assertMvCorrect(name, original)
+    restartSpark(extraSparkConf)
+    refreshMv(name)
+    assertMvCorrect(name, "SELECT 7 AS k")
+    checkFeed(name, before + 1L, original, "SELECT 7 AS k")
+  }
+
   it("keeps a lone timestamp column pinned and publishes its exact change after a cold restart") {
     val name                     = "sfpc_clock_only"
     val query                    = "SELECT CURRENT_TIMESTAMP() AS ingestion_utc_time"

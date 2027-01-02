@@ -168,7 +168,12 @@ The first replacement of an unowned table and CREATE after a drop can change
 the destination schema without changing its Delta table ID or location. Additions
 are nullable and count as NULL in old rows; reordering alone does not rewrite
 data. Dropping, renaming, or retyping columns rewrites the data and schema in one
-commit, retaining layout settings that still apply. Existing STRICT readers
+commit, retaining layout settings that still apply. CREATE refuses before registering
+the publisher if the retained partition or clustering keys cannot describe the new
+schema, or a nested addition or reorder cannot preserve the destination's exact
+change feed. Use a compatible schema or publish to a new destination. Declared
+statistics columns and deletion-vector settings apply to the takeover itself.
+Existing STRICT readers
 may need to rebuild after an incompatible schema change. After a column reorder,
 rebuild readers that use `WITH`, `SELECT *`, set operations or positional column
 aliases: OpenIVM cannot prove those readers bind the same columns by name.

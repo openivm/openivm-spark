@@ -138,7 +138,7 @@ private[commands] object PublishedChanges {
         val canVectorize =
           spark.sessionState.conf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&
             spark.sessionState.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
-            DeletionVectorUtils.deletionVectorsWritable(head)
+            DeletionVectorUtils.deletionVectorsWritable(txn.protocol, txn.metadata)
         // filterFiles drops the row counts required to distinguish partial from complete file retirement.
         val files = if (canVectorize) {
           val tracked = head.allFiles.collect().toSeq
