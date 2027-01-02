@@ -34,7 +34,7 @@ class SlidingProjectionCdfSpec extends IvmParitySpecBase("sliding-projection") w
     sql(s"DELETE FROM $source WHERE id=0")
     sql(s"INSERT INTO $source SELECT * FROM $source WHERE id=1")
     val accepted = s"(SELECT * FROM $source UNION ALL SELECT 0L, '2026-03-29 06:00:00','202603') accepted"
-    def slide(time: String, images: Int): Unit = {
+    def slide(time: String, expectedStep: (String, String)): Unit = {
       val refresh = EvaluationClock.withFixedClock(Instant.parse(s"2026-04-01T${time}Z")) {
         sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getString(4)
       }
@@ -44,12 +44,12 @@ class SlidingProjectionCdfSpec extends IvmParitySpecBase("sliding-projection") w
         .filter(r => r.refreshId == refresh && r.stepName.startsWith("clock_window_"))
         .map(r => r.stepName -> r.detail)
         .toMap
-      withClue(steps) { steps.get("clock_window_signed_projection") shouldBe Some(s"signed_rows=$images") }
+      withClue(steps) { steps.get(expectedStep._1) shouldBe Some(expectedStep._2) }
     }
-    slide("00:30:00", 4)
+    slide("00:30:00", "clock_window_signed_projection" -> "signed_rows=4")
     sql(s"INSERT INTO $source SELECT * FROM $source WHERE id=2")
-    slide("01:01:00", 2)
-    slide("02:01:00", 0)
+    slide("01:01:00", "clock_window_range_expiry" -> "column=`t`;inputs=1")
+    slide("02:01:00", "clock_window_range_expiry" -> "column=`t`;inputs=0")
   }
 
   it("slides unchanged UNION ALL inputs without revisiting their interior") {
