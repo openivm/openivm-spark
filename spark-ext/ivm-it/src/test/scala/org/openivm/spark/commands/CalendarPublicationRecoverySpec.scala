@@ -3,14 +3,21 @@ package org.openivm.spark.commands
 import java.time.Instant
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{CdfWatermarkCatalog, MvCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog}
+import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class CalendarPublicationRecoverySpec extends IvmParitySpecBase("calendar-publication-recovery") with CdfMode {
-  override protected def extraSparkConf: Map[String, String] =
-    Map("spark.sql.session.timeZone" -> "UTC", "spark.openivm.delta.enableDeletionVectors" -> "true")
+  private def root = new java.io.File(warehouseDir, "calendar-root").getAbsoluteFile.toPath
 
-  for (mode <- Seq("adopt", "foreign", "unmarked")) it(s"preserves raw calendar CDF across $mode recovery") {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.sql.session.timeZone"                -> "UTC",
+    "spark.openivm.delta.enableDeletionVectors" -> "true",
+    FeatureGate.StateSyncUriKey                 -> root.toUri.toString,
+    FeatureGate.StateSyncAsyncEnabledKey        -> "false"
+  )
+
+  for (mode <- Seq("adopt", "fenced", "foreign", "unmarked")) it(s"preserves raw calendar CDF across $mode recovery") {
     val src       = s"cpr_${mode}_source"
     val mv        = s"cpr_${mode}_view"
     val createAt  = Instant.parse("2026-03-08T00:00:00Z")
@@ -59,28 +66,31 @@ class CalendarPublicationRecoverySpec extends IvmParitySpecBase("calendar-public
       expected.exceptAll(feed(end)).count() shouldBe 0
     }
     exact(published)
-    if (mode == "adopt") {
+    if (mode == "adopt" || mode == "fenced") {
+      // The new holder of the writer lease commits its takeover, which changes no row, to the view's table.
+      val head = if (mode == "fenced") published + 1 else published
+      if (mode == "fenced") StateSyncWriterLeaseSpec.loseDriver(root)
       intercept[Stop](CommandConcurrencyInjection.withBeforeRefreshPublication(throw new Stop)(refresh()))
       state shouldBe recorded
-      mvDataVersion(mv) shouldBe published
+      mvDataVersion(mv) shouldBe head
       intercept[Stop](CommandConcurrencyInjection.withAfterRefreshCollect(throw new Stop)(refresh()))
       val acknowledged = state
-      acknowledged._1 shouldBe published
+      acknowledged._1 shouldBe head
       ClockedCdf.recordedInstant(meta) shouldBe Some(refreshAt)
       acknowledged._4.values.toSet shouldBe Set(org.openivm.spark.common.DeltaTableVersion.requireLatest(spark, src))
       refresh()
       state shouldBe acknowledged
-      // A reader checkpointed at published has no later target version to consume.
-      mvDataVersion(mv) shouldBe published
+      // A reader checkpointed at published has no later row change to consume.
+      mvDataVersion(mv) shouldBe head
       exact(mvDataVersion(mv))
       assertMvCorrect(mv, query("DATE '2026-03-08'"))
       sql(s"INSERT INTO $src VALUES (DATE '2026-03-08',9,999,999)")
       refresh()
-      mvDataVersion(mv) shouldBe published + 1
+      mvDataVersion(mv) shouldBe head + 1
       val next = spark.read
         .format("delta")
         .option("readChangeFeed", "true")
-        .option("startingVersion", published + 1)
+        .option("startingVersion", head + 1)
         .load(mvDataLocation(mv))
       next.selectExpr("id", "r", "_change_type").collect().toSeq shouldBe Seq(
         org.apache.spark.sql.Row(999, 11, "insert")

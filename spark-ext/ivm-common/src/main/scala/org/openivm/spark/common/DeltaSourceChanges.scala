@@ -896,9 +896,13 @@ object DeltaSourceChanges {
     contract(before) == contract(after)
   }
 
-  // Each governs retention, checkpoint/statistics layout, future write behavior, or file layout. None changes the
-  // values in a version; a file continues to decode under the same logical schema.
+  /** The writer-lease takeover that a view's table was last fenced for (see `WriterTakeover`). */
+  private[spark] val WriterTakeover = "ivm.writer.takeover"
+
+  // Each governs retention, checkpoint/statistics layout, future write behavior, or file layout, or fences writers.
+  // None changes the values in a version; a file continues to decode under the same logical schema.
   private[spark] val ReadNeutralProperties: Set[String] = Set(
+    WriterTakeover,
     "delta.logRetentionDuration",
     "delta.deletedFileRetentionDuration",
     "delta.checkpointRetentionDuration",

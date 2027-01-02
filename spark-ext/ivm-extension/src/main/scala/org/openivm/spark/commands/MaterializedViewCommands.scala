@@ -5129,7 +5129,9 @@ case class CreateMaterializedViewCommand(
     EvaluationClock.scoped(spark) {
       org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext) {
         CreateKeyPublication.scoped {
-          LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
+          WriterTakeover.guarded(spark) {
+            LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
+          }
         }
       }
     }
@@ -9299,7 +9301,8 @@ case class RefreshMaterializedViewCommand(
 
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
-  override def run(spark: SparkSession): Seq[Row] = EvaluationClock.scoped(spark)(refreshStatement(spark))
+  override def run(spark: SparkSession): Seq[Row] =
+    EvaluationClock.scoped(spark)(WriterTakeover.guarded(spark)(refreshStatement(spark)))
 
   private def refreshStatement(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
     // After a CREATE IF NOT EXISTS that restated the view while refreshes of it were stopped, this refresh publishes,
@@ -9553,6 +9556,7 @@ case class RefreshMaterializedViewCommand(
         }
       }
       val rows = underLocks {
+        initialMeta.foreach(WriterTakeover.fence(spark, _))
         StatementSnapshots.planning()
         timeLockPhase("lock_group_commit")(groupCommitArrival.ready())
         val currentMeta = timeLockPhase("lock_catalog_lookup")(MvCatalog.lookupForRelation(spark, name))

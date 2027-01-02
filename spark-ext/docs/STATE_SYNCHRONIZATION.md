@@ -1016,6 +1016,26 @@ A refresh also stamps the token on its last write to a view's table, so the
 next refresh publishes that write after a stop only under the same lease or a
 later one (see [Materialized views](MATERIALIZED_VIEWS.md)).
 
+The lease alone cannot stop a Delta commit. A driver that loses it, such as one
+that hung for minutes, can still have a write of a view's table open, which
+would land behind the new holder's back. A takeover therefore reaches the
+tables too:
+
+- A lease record names the newest takeover from a holder that never released
+  the lease, or released it while a CREATE or REFRESH still ran. Every later
+  holder repeats it.
+- The first refresh of each view under such a lease commits that takeover to the
+  view's table as the property `ivm.writer.takeover`, before it reads the view's
+  state. Delta fails every write that was open on a table whose properties
+  changed, also one of an earlier release. The commit changes no row and its
+  change feed is empty. A published table gets a commit of its own.
+- Every write of a CREATE or REFRESH confirms the lease once it has read its
+  table, so a driver that lost the lease starts no new write.
+
+Without a takeover there is no such commit, and a view created after the
+takeover needs none. Run the same release in every application that writes a
+root: an earlier one does not repeat the takeover.
+
 The lease lives in the root's folder, not in the text of its URI. Applications
 that name one folder differently, such as a lakehouse's GUID form and its name
 form or either OneLake host, share one lease. So do applications that set no
