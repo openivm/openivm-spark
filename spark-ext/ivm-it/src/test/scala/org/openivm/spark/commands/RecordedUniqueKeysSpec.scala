@@ -140,7 +140,8 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
       Seq(left, middle, reader).foreach(refreshMv)
       assertMvCorrect(reader, query)
       create("ruk_keyless", "SELECT * FROM ruk_src")
-      writtenFindings(byValue("ruk_keyless")) should contain(TieOrder.WindowCode)
+      val keyless = sql(byValue("ruk_keyless")).queryExecution.analyzed
+      TieOrder.findings(spark, keyless).map(_.code) should contain(TieOrder.WindowCode)
     }
 
     it("rebuilds a missing recorded key by dropping and recreating the middle view and reader") {
