@@ -1,6 +1,8 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.FeatureGate
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.common.{FeatureGate, StatementSnapshots}
 
 import java.io.{File, IOException}
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -59,6 +61,27 @@ class LookupCacheSpec extends LookupCacheTwins("lookup-cache") {
     }
   }
 
+  it("publishes what a refresh without it publishes") {
+    same("published", setUp = createPublished) { p =>
+      change(p)
+      Seq(
+        refresh(p),
+        refresh(p),
+        { repeatRow(s"${p}_out"); change(p); refresh(p) },
+        { change(p); refresh(p) }
+      )
+    }
+    // The CREATE stopped after its first publication, before it recorded that.
+    def stopped(p: String): Unit = {
+      import CommandConcurrencyInjection._
+      intercept[SimulatedCrash](
+        withPublicationPoint(committed => if (committed) throw new SimulatedCrash("publication"))(createPublished(p))
+      )
+      ()
+    }
+    same("unrecorded", setUp = stopped)(p => Seq(refresh(p), { change(p); refresh(p) }, refresh(p)))
+  }
+
   it("asks for the user's rights to its inputs in every refresh") {
     for (table <- Seq("fact", "dim")) same(s"rights_$table") { p =>
       change(p)
@@ -76,6 +99,25 @@ class LookupCacheSpec extends LookupCacheTwins("lookup-cache") {
         Seq(refresh(p), { again(p); refresh(p) }, { change(p); refresh(p) })
       }
     }
+  }
+
+  it("takes the files of a table from its commits only where the log lists each of them") {
+    sql("CREATE TABLE lc_late USING DELTA AS SELECT 1L AS id")
+    sql("INSERT OVERWRITE lc_late SELECT 2L AS id")
+    val snapshot = DeltaLog.forTable(spark, new Path(warehouseDir, "lc_late")).update()
+    spark.conf.set(FeatureGate.LookupCacheEnabledKey, "true")
+    try {
+      def files = LockedDeltaScan.committedFiles(snapshot, spark.sessionState.conf, whole = true).map(_.map(_.path))
+      for (
+        listing <- Seq[(=> Option[Seq[String]]) => Option[Seq[String]]](
+          identity(_),
+          LookupCacheTwins.withLateListings(_)
+        )
+      )
+        StatementSnapshots.refreshing(uses = true)(listing(files)) shouldBe Some(
+          snapshot.allFiles.collect().map(_.path).toSeq
+        )
+    } finally spark.conf.unset(FeatureGate.LookupCacheEnabledKey)
   }
 
   it("reads a commit once for every view over its table, and again where a look ahead failed") {

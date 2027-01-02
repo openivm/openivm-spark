@@ -324,7 +324,7 @@ object DeltaTableVersion {
         if (asked.isEmpty) Nil
         else
           try spark.sessionState.catalog.getTablesByName(asked)
-          catch { case NonFatal(_) => return Nil }
+          catch { case NonFatal(_) => Nil }
       read.foreach(table => StatementSnapshots.rememberEntry(spark, table.identifier, table))
       known.values ++ read
     }

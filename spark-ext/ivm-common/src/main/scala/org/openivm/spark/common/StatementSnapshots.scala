@@ -1,10 +1,11 @@
 package org.openivm.spark.common
 
 import org.apache.hadoop.fs.FileStatus
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, CTESubstitution, TimeTravelSpec, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{Command, InsertIntoStatement, LogicalPlan, View}
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
@@ -16,7 +17,7 @@ import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
 
 import scala.collection.mutable
 import scala.util.Try
-import scala.util.control.ControlThrowable
+import scala.util.control.{ControlThrowable, NonFatal}
 
 /** One look for new commits of each Delta table per statement.
   *
@@ -36,7 +37,7 @@ import scala.util.control.ControlThrowable
   * hold a read's options, so a read with options, such as a change feed, neither stands in for another read of its
   * table nor has one stand in for it, in a view's or a CTE's body as in the query itself.
   */
-object StatementSnapshots {
+object StatementSnapshots extends Logging {
   private type Relations = mutable.Map[(Seq[String], Option[TimeTravelSpec]), LogicalPlan]
 
   private final class Scope(var since: Long, val scansLatest: Boolean) {
@@ -55,16 +56,17 @@ object StatementSnapshots {
     val tables    = mutable.Map.empty[(String, Long), String]
     val counts    = mutable.Map.empty[String, Long]
     var admitted  = false
-    // While the statement plans (see [[planning]]), and whether it tried to write then (see [[writes]]).
-    var looks: Option[Looks] = None
-    var startsOver           = false
+    // While the statement plans (see [[planning]]), and why it must start over (see [[refreshing]]).
+    var looks: Option[Looks]       = None
+    var startsOver: Option[String] = None
   }
 
-  /** What a statement found since `since`, while it plans: catalog entries and, by log, the commits listed from a
-    * version on.
+  /** What a statement found since `since`, while it plans: catalog entries and, by log, the ID of its table, None when
+    * it has none, and the commits listed from a version on.
     */
   private final class Looks(val since: Long) {
     val entries  = mutable.Map.empty[(AnyRef, TableIdentifier), CatalogTable]
+    val tables   = mutable.Map.empty[String, (DeltaLog, Option[String])]
     val listings = mutable.Map.empty[String, Listing]
     val files    = new java.util.IdentityHashMap[FileStatus, LookupCache.Lookup[Vector[Action]]]()
   }
@@ -90,8 +92,8 @@ object StatementSnapshots {
   private[spark] def remembers: Boolean = Option(scope.get).exists(_.remembers)
 
   /** Runs `body`, a refresh, as one statement: with the [[LookupCache]] if the session enables it and the refresh `uses`
-    * it. One that is about to write while it still plans (see [[writes]]) has changed nothing yet, and runs again as a
-    * new statement without the cache.
+    * it. One that reads another table than it planned with (see [[planned]]) or is about to write while it still plans
+    * (see [[writes]]) has changed nothing yet, and runs again as a new statement without the cache.
     */
   private[spark] def refreshing[T](uses: => Boolean)(body: => T): T = apply {
     val current = scope.get
@@ -107,17 +109,24 @@ object StatementSnapshots {
             current.looks = None
             current.frames.clear()
           }
-        if (current.startsOver) throw StartsOver
+        if (current.startsOver.isDefined) throw StartsOver
         result
       } catch {
-        case StartsOver =>
-          current.startsOver = false
+        // Also where something on the way put its own failure in place of this one.
+        case failure: Throwable if current.startsOver.isDefined && ((failure eq StartsOver) || NonFatal(failure)) =>
+          logInfo(s"[openivm] a refresh starts over without the lookup cache: ${current.startsOver.getOrElse("")}")
+          current.startsOver = None
           startsOverForTesting()
           without(current)(apply(body))
       }
   }
 
   private object StartsOver extends ControlThrowable
+
+  private def startOver(current: Scope, reason: String): Nothing = {
+    current.startsOver = Some(reason)
+    throw StartsOver
+  }
 
   /** Runs `body`, a test's stand-in for another session, outside the refresh on this thread that uses the
     * [[LookupCache]]: what `body` writes is not the refresh's own.
@@ -161,8 +170,8 @@ object StatementSnapshots {
     current.looks = None
   }
 
-  /** From here to [[looksAgain]] a statement that uses the [[LookupCache]] only plans: it looks at each catalog entry,
-    * and lists each log, once, and not before this point.
+  /** From here to [[planned]] a statement that uses the [[LookupCache]] only plans: it looks at each catalog entry, and
+    * lists each log, once, and not before this point.
     */
   private[spark] def planning(): Unit = Option(scope.get).filter(_.remembers).foreach { current =>
     current.relations.clear()
@@ -170,20 +179,42 @@ object StatementSnapshots {
   }
 
   /** Ends what [[planning]] began, before the checks that precede a write: from here on the statement looks wherever one
-    * without the [[LookupCache]] does, and nothing it found before counts as its [[latest]] look.
+    * without the [[LookupCache]] does, and nothing it found before counts as its [[latest]] look. It looks again, at the
+    * same time, at each table and catalog entry it planned with, and starts over if one is not the same by now.
     */
-  private[spark] def looksAgain(): Unit = Option(scope.get).filter(_.looks.isDefined).foreach { current =>
-    current.since = System.currentTimeMillis() + 1L
-    current.looks = None
-  }
+  private[spark] def planned(spark: SparkSession): Unit =
+    for (current <- Option(scope.get); looks <- current.looks) {
+      current.since = System.currentTimeMillis() + 1L
+      current.looks = None
+      while (System.currentTimeMillis() < current.since) Thread.onSpinWait()
+      val tables = looks.tables.toSeq.map { case (path, (log, id)) =>
+        path -> LookupCache.start(spark)(tableId(log.update(checkIfUpdatedSinceTs = Some(current.since))) == id)
+      }
+      val entries = looks.entries.toSeq.map { case ((_, id), table) =>
+        id.unquotedString ->
+          LookupCache.start(spark)(leadsTo(SessionCatalogLookup.getTableMetadata(spark, id)) == leadsTo(table))
+      }
+      (tables ++ entries).filterNot(_._2.answer().contains(true)).map(_._1).sorted match {
+        case Seq()   => ()
+        case changed => startOver(current, s"it read another table than it planned with: ${changed.mkString(", ")}")
+      }
+    }
+
+  private def tableId(snapshot: Snapshot): Option[String] =
+    if (snapshot.version < 0L) None else Some(snapshot.metadata.id)
+
+  // What a catalog entry makes of its name, without what a commit or a comment changes.
+  private def leadsTo(table: CatalogTable): Seq[Any] =
+    if (table.tableType == CatalogTableType.VIEW)
+      Seq(table.viewText, table.viewCatalogAndNamespace, table.viewQueryColumnNames, table.schema)
+    else Seq(table.tableType, table.provider, table.storage.locationUri)
 
   /** The statement is about to write to a table, the catalog or OpenIVM's state. One that still plans has not checked
     * what it writes against a new look, so it starts over (see [[refreshing]]), also where a caller drops the failure.
     */
   private[spark] def writes(): Unit =
-    Option(scope.get).filter(current => current.looks.isDefined || current.startsOver).foreach { current =>
-      current.startsOver = true
-      throw StartsOver
+    Option(scope.get).filter(current => current.looks.isDefined || current.startsOver.isDefined).foreach { current =>
+      startOver(current, current.startsOver.getOrElse("it is about to write while it plans"))
     }
 
   private def looks: Option[Looks] = Option(scope.get).flatMap(_.looks)
@@ -234,7 +265,12 @@ object StatementSnapshots {
     * statement plans.
     */
   private[spark] def head(log: DeltaLog, asked: Option[Long] = None): Snapshot =
-    log.update(checkIfUpdatedSinceTs = looks.map(_.since).orElse(asked))
+    saw(log, log.update(checkIfUpdatedSinceTs = looks.map(_.since).orElse(asked)))
+
+  private def saw(log: DeltaLog, snapshot: Snapshot): Snapshot = {
+    looks.foreach(_.tables.getOrElseUpdate(log.dataPath.toString, log -> tableId(snapshot)))
+    snapshot
+  }
 
   /** The commit files of `log` from version `start` on, as `log.getChangeLogFiles` lists them, listed once while the
     * statement plans.
@@ -243,18 +279,19 @@ object StatementSnapshots {
     def live                                           = log.getChangeLogFiles(start, failOnDataLoss = failOnDataLoss)
     def consecutive(files: Vector[(Long, FileStatus)]) = files.indices.forall(i => files(i)._1 == start + i)
     // A listing stands for the log of its own table only, and once that has more commits it is made again.
-    def kept(current: Looks): Option[Vector[(Long, FileStatus)]] =
+    def known(current: Looks): Option[Vector[(Long, FileStatus)]] =
       for {
         listing <- current.listings.get(log.dataPath.toString).filter(_.start <= start)
         head = latest(log)
         files <- listing.files.answer().map(_.dropWhile(_._1 < start))
         if listing.tableId == head.metadata.id && files.lastOption.fold(start - 1L)(_._1) >= head.version
-      } yield {
-        count("listings_kept")
-        files
-      }
+      } yield files
     looks
-      .flatMap(current => kept(current).orElse(list(current, log, start).files.answer()))
+      .flatMap { current =>
+        val kept = known(current)
+        if (kept.isDefined) count("listings_kept") else list(current, log, start)
+        kept.orElse(known(current))
+      }
       // Delta's own listing reports the commit that is missing.
       .filter(files => !failOnDataLoss || consecutive(files))
       .fold(live)(_.iterator)
@@ -331,7 +368,7 @@ object StatementSnapshots {
     val snapshot =
       Option(scope.get).fold(log.update())(current => log.update(checkIfUpdatedSinceTs = Some(current.since)))
     afterReadForTesting(log)
-    snapshot
+    saw(log, snapshot)
   }
 
   /** `log.getSnapshotAt(version)`, which a statement that uses the [[LookupCache]] loads once (see [[at]]). */

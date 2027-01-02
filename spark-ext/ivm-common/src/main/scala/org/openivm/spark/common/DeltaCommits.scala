@@ -28,13 +28,19 @@ private[spark] object DeltaCommits {
       if (StatementSnapshots.remembers) read(log, StatementSnapshots.commitFiles(log, start, failOnDataLoss))
       else log.getChanges(start, failOnDataLoss = failOnDataLoss)
 
-    /** [[commits]] through version `end`. */
-    def commits(start: Long, end: Long): Iterator[(Long, Seq[Action])] = {
-      def within(version: Long) = version <= end
-      if (StatementSnapshots.remembers)
-        read(log, StatementSnapshots.commitFiles(log, start, failOnDataLoss = false).takeWhile(file => within(file._1)))
-      else log.getChanges(start, failOnDataLoss = false).takeWhile(commit => within(commit._1))
-    }
+    /** [[commits]] through version `end`. A range that the listing does not hold whole is left to Delta. */
+    def commits(start: Long, end: Long): Iterator[(Long, Seq[Action])] =
+      listed(start, end).getOrElse(log.getChanges(start, failOnDataLoss = false).takeWhile(_._1 <= end))
+
+    /** The commits from `start` through `end` with the [[LookupCache]], or None without it and unless the log lists each
+      * of them.
+      */
+    def listed(start: Long, end: Long): Option[Iterator[(Long, Seq[Action])]] =
+      if (!StatementSnapshots.remembers) None
+      else {
+        val files = StatementSnapshots.commitFiles(log, start, failOnDataLoss = false).takeWhile(_._1 <= end).toVector
+        if (files.map(_._1) == (start to end)) Some(read(log, files.iterator)) else None
+      }
   }
 
   // Parsed, a commit takes about twice the bytes of its file. Without an ETag its content counts for its listing only.

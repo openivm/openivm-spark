@@ -9206,10 +9206,12 @@ case class RefreshMaterializedViewCommand(
     }
   }
 
-  // Only a refresh that applies its inputs' change feeds, and changes nothing else about its view, uses the lookup cache.
+  // Only a refresh that applies its inputs' change feeds, and changes nothing else about its view, uses the lookup
+  // cache. OpenIVM's state in Delta tables is created when it is first read, a write while the refresh plans.
   private def ordinary(spark: SparkSession): Boolean =
     sourceVersionAdvance.isEmpty && policyChange.isEmpty && !full && reconciled.isEmpty && !resumeInputs &&
-      !explicitResume && declaration.isEmpty && ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf
+      !explicitResume && declaration.isEmpty && !FeatureGate.deltaCatalogEnabled(spark) &&
+      ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
@@ -11193,7 +11195,7 @@ case class RefreshMaterializedViewCommand(
             "SNAPSHOT has no input to re-cut. No source cursor or target rows were advanced."
         )
       if (meta.properties.contains(DeltaSourcePolicy.Property)) {
-        StatementSnapshots.looksAgain()
+        StatementSnapshots.planned(spark)
         if (explicitResume || resumeInputs)
           DeltaInputs.requireHistory(sqlIdent(name), meta.properties(DeltaSourcePolicy.Property))
         require(
@@ -11756,8 +11758,7 @@ case class RefreshMaterializedViewCommand(
           "Ambiguous joined CDF input names"
         )
       }
-      // A refresh that turns out to have nothing to do looks again only before it acknowledges that.
-      if (collectedChangeBatches.nonEmpty || clocked) StatementSnapshots.looksAgain()
+      StatementSnapshots.planned(spark)
       CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
       clockedCut.values.foreach(CollectedChangeFeed.verifyIdentity(spark, _))
       if (collectedChangeBatches.nonEmpty) {
@@ -12447,7 +12448,6 @@ case class RefreshMaterializedViewCommand(
 
       val normalizedSettings = WindowPartitionKeys.normalizedSettings(spark, meta, scopeQuery)
       def finalizeNoPending(clock: Map[String, String] = Map.empty): Unit = {
-        StatementSnapshots.looksAgain()
         def publish(properties: Map[String, String]): Unit =
           if (!properties.forall { case (k, v) => meta.properties.get(k).contains(v) })
             MvCatalog.updateProperties(spark, name, MvCatalog.lookup(spark, name).get.properties ++ properties)
@@ -12539,7 +12539,6 @@ case class RefreshMaterializedViewCommand(
         emitEnd("no_pending_deltas", meta.refreshTypeName, 0)
         return Seq.empty
       }
-      StatementSnapshots.looksAgain()
 
       // A FULL recompute of unchanged Delta sources would reproduce the view's rows exactly. REFRESH ... FULL, and a
       // rebuild with this build's projection, recompute them anyway.

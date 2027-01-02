@@ -97,12 +97,12 @@ private[commands] object LockedDeltaScan {
     if (!paths.zipWithIndex.forall { case (p, v) => FileNames.isDeltaFile(p) && FileNames.deltaVersion(p) == v.toLong })
       return None
     // The pinned snapshot already lists these commits. Re-listing the live
-    // table here adds a directory scan per input and can see a later head. With the lookup cache the listing is the one
-    // the refresh has, or the only call, and a commit that it does not have leaves the stock scan in place below.
-    lazy val hadoopConf = log.newDeltaHadoopConf()
-    val commits =
-      if (StatementSnapshots.remembers) log.commits(0L, snapshot.version).map(_._2)
-      else paths.iterator.map(path => log.store.read(path, hadoopConf).map(Action.fromJson))
+    // table here adds a directory scan per input and can see a later head. With the lookup cache the refresh has that
+    // listing, or this is its only call.
+    val commits = log.listed(0L, snapshot.version).map(_.map(_._2)).getOrElse {
+      val hadoopConf = log.newDeltaHadoopConf()
+      paths.iterator.map(path => log.store.read(path, hadoopConf).map(Action.fromJson))
+    }
     commits.foreach { files =>
       // A deletion-vector update removes and adds the same data path in
       // one commit. Match the old descriptor before installing the new one.

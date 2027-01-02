@@ -34,12 +34,18 @@ abstract class LookupCacheTwins(slug: String) extends IvmParitySpecBase(slug) wi
   protected def query(p: String): String =
     s"SELECT f.id, f.amount, d.v FROM ${p}_fact AS f LEFT JOIN ${p}_dim AS d ON f.k = d.k"
 
-  protected def create(p: String): Unit = {
+  protected def create(p: String): Unit = create(p, query(p))
+
+  /** [[create]] of a view that OpenIVM publishes as the table `_out`. */
+  protected def createPublished(p: String): Unit =
+    create(p, query(p), s",'openivm.publish.table'='${p}_out','openivm.publish.replace'='true'")
+
+  protected def create(p: String, body: String, properties: String = ""): Unit = {
     sql(s"CREATE TABLE ${p}_fact USING DELTA AS SELECT id, id % 4 AS k, id * 10 AS amount FROM range(20)")
     sql(s"CREATE TABLE ${p}_dim USING DELTA AS SELECT id AS k, id * 100 AS v FROM range(4)")
     sql(
-      s"CREATE MATERIALIZED VIEW ${p}_view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-        s"REFRESH POLICY INCREMENTAL STRICT AS ${query(p)}"
+      s"CREATE MATERIALIZED VIEW ${p}_view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash'" +
+        s"$properties) REFRESH POLICY INCREMENTAL STRICT AS $body"
     )
   }
 
@@ -52,30 +58,28 @@ abstract class LookupCacheTwins(slug: String) extends IvmParitySpecBase(slug) wi
         s"${e.getClass.getSimpleName}: ${text.linesIterator.find(_.trim.nonEmpty).getOrElse("").take(200)}"
     }
 
-  /** What `refreshes` returns for a view without the cache. With it, they return the same, and start over without it
-    * only to recover (`recovers`). A change that lands `meanwhile` may find the refresh at another point: this or the
-    * next one applies a commit, and one refuses another table before or after it read the changes.
+  /** What `refreshes` returns for a view without the cache. With it, they return the same, and one of them starts over
+    * without it only where that is expected (`startsOver`). A commit that lands `meanwhile` is applied by this refresh or
+    * by the next one.
     */
-  protected def same(name: String, recovers: Boolean = false, meanwhile: Boolean = false)(
-      refreshes: String => Seq[String]
-  ): Seq[String] = {
+  protected def same(
+      name: String,
+      startsOver: Boolean = false,
+      meanwhile: Boolean = false,
+      setUp: String => Unit = create
+  )(refreshes: String => Seq[String]): Seq[String] = {
     val Seq(off, on) = Seq("off", "on").map { mode =>
       val p = s"${prefix}_${name}_$mode"
-      create(p)
+      setUp(p)
       var startedOver = false
       StatementSnapshots.startsOverForTesting = () => startedOver = true
       spark.conf.set(FeatureGate.LookupCacheEnabledKey, (mode == "on").toString)
       try {
         val outcomes = refreshes(p)
-        if (!outcomes.last.contains(":")) assertMvCorrect(s"${p}_view", query(p))
-        withClue(s"$p starts over: ")(startedOver shouldBe (recovers && mode == "on"))
-        if (!meanwhile) outcomes
-        else
-          outcomes.map {
-            case "no_pending_deltas"              => "incremental_executed"
-            case refused if refused.contains(":") => "refused"
-            case outcome                          => outcome
-          }
+        if (!outcomes.last.contains(":"))
+          Seq(s"${p}_view", s"${p}_out").filter(spark.catalog.tableExists).foreach(assertMvCorrect(_, query(p)))
+        withClue(s"$p starts over: ")(startedOver shouldBe (startsOver && mode == "on"))
+        if (meanwhile) outcomes.map(o => if (o == "no_pending_deltas") "incremental_executed" else o) else outcomes
       } finally {
         spark.conf.unset(FeatureGate.LookupCacheEnabledKey)
         StatementSnapshots.startsOverForTesting = () => ()
@@ -111,16 +115,18 @@ abstract class LookupCacheTwins(slug: String) extends IvmParitySpecBase(slug) wi
   }
 
   /** Another writer repeats a row of the view's own table. */
-  protected def foreign(p: String): Unit = {
-    val path = MvCatalog.lookup(spark, TableIdentifier(s"${p}_view")).get.location
-    spark.newSession().sql(s"INSERT INTO delta.`$path` SELECT * FROM delta.`$path` LIMIT 1").collect()
-  }
+  protected def foreign(p: String): Unit =
+    repeatRow(s"delta.`${MvCatalog.lookup(spark, TableIdentifier(s"${p}_view")).get.location}`")
+
+  protected def repeatRow(table: String): Unit =
+    spark.newSession().sql(s"INSERT INTO $table SELECT * FROM $table LIMIT 1").collect()
 }
 
 object LookupCacheTwins {
   @volatile private var denied             = Set.empty[String]
   @volatile private var seen: Path => Unit = (_: Path) => ()
   @volatile private var tags               = true
+  @volatile private var late               = false
 
   /** Runs `body` while `look` is told of each file that is opened and each folder that is listed, and can refuse it. */
   def seeing[A](look: Path => Unit)(body: => A): A = {
@@ -135,6 +141,13 @@ object LookupCacheTwins {
     finally denied = Set.empty
   }
 
+  /** Runs `body` while the listings of a log that the lookup cache asks for lack its newest commit. */
+  def withLateListings[A](body: => A): A = {
+    late = true
+    try body
+    finally late = false
+  }
+
   def withoutTags[A](body: => A): A = {
     tags = false
     try body
@@ -144,7 +157,15 @@ object LookupCacheTwins {
   class Files extends LocalFileSystem {
     override def open(path: Path, bufferSize: Int): FSDataInputStream = { seen(path); super.open(path, bufferSize) }
     override def getFileStatus(path: Path): FileStatus                = tagged(super.getFileStatus(path))
-    override def listStatus(path: Path): Array[FileStatus] = { seen(path); super.listStatus(path).map(tagged) }
+    override def listStatus(path: Path): Array[FileStatus] = {
+      seen(path)
+      val files = super.listStatus(path).map(tagged)
+      if (!late || !Thread.currentThread().getStackTrace.exists(_.getMethodName.contains("commitFiles"))) files
+      else {
+        val newest = files.map(_.getPath.getName).filter(_.matches("[0-9]{20}\\.json")).sorted.lastOption
+        files.filterNot(file => newest.contains(file.getPath.getName))
+      }
+    }
   }
 
   private def tagged(file: FileStatus): FileStatus = if (tags && file.isFile) new Tagged(file) else file

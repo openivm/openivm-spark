@@ -23,7 +23,7 @@ private[commands] object RefreshLookups {
   /** Under the view's locks: the catalog entries, the relations and the latest commits that the checks before planning
     * read.
     */
-  def held(spark: SparkSession, name: TableIdentifier, view: MvMetadata): Unit = ahead {
+  def held(spark: SparkSession, name: TableIdentifier, view: MvMetadata): Unit = ahead(spark) {
     val public    = MvCatalog.qualifiedName(spark, name)
     val backing   = if (view.usesBackingDataTable) Seq(dataTableId(public)) else Nil
     val published = view.properties.get(PublishedTable.Table).map(_ => PublishedTable.sibling(spark, view)).toSeq
@@ -49,7 +49,12 @@ private[commands] object RefreshLookups {
   /** Before planning: a query of each relation a refresh in session `spark` reads, which asks for the user's rights to
     * it as every refresh does, and, for each source, a listing of its commits since the version the view last read.
     */
-  def planning(spark: SparkSession, name: TableIdentifier, view: MvMetadata, cursors: Map[String, Long]): Unit = ahead {
+  def planning(
+      spark: SparkSession,
+      name: TableIdentifier,
+      view: MvMetadata,
+      cursors: Map[String, Long]
+  ): Unit = ahead(spark) {
     if (StatementRelations.lookAhead(spark, view.sourceTables.distinct :+ sqlIdent(name))) StatementSnapshots.admit()
     cursors.foreach { case (source, cursor) =>
       DeltaTableVersion
@@ -59,8 +64,8 @@ private[commands] object RefreshLookups {
   }
 
   // A refresh that cannot look ahead looks as one without the cache does.
-  private def ahead(look: => Unit): Unit =
+  private def ahead(spark: SparkSession)(look: => Unit): Unit =
     if (StatementSnapshots.remembers)
       try look
-      catch { case NonFatal(_) | _: LinkageError => StatementSnapshots.looksAgain() }
+      catch { case NonFatal(_) | _: LinkageError => StatementSnapshots.planned(spark) }
 }
