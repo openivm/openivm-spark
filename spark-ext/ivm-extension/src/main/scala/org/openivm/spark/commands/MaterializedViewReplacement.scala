@@ -866,7 +866,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
         ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf &&
         approval.isEmpty && !DeltaInputPlan.required(spark)
       if (
-        guarded && !stated(meta) && cmd.sourceOptions.isEmpty && cmd.refreshPolicy == meta.refreshPolicy &&
+        guarded && !stated(meta) && !WindowPartitionKeys
+          .lacksSettings(meta) && cmd.sourceOptions.isEmpty && cmd.refreshPolicy == meta.refreshPolicy &&
         !meta.properties.contains(JournalKey) && !meta.properties.contains(DeltaSourcePolicy.Property) &&
         meta.timeTravelPins.isEmpty && Try(
           sameStatement(spark, cmd, meta, declaring = true) &&
@@ -1025,6 +1026,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     * place (Left), or rebuild an INCREMENTAL STRICT one once with the REFRESH ... FULL that each refusal names (Right),
     * recording the reason that refusal names. A refresh refuses, as it checks them:
     *   - a projection an earlier build recorded (#451, #480), at the version a stopped refresh's journal restores;
+    *   - SQL settings an earlier build did not record (#834);
     *   - a column the view reads whose type changed while every column it read is still there (#476), and each source
     *     is still the one the view subscribed to;
     *   - in Delta CDF mode, a source that is no longer the table the view recorded, whose change rows the view has not
@@ -1048,6 +1050,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         case Some(rederived)                                               => Some(Left(rederived))
         case None if meta.refreshPolicy != RefreshPolicy.IncrementalStrict => None
         case None if drift.nonEmpty                                        => rebuild(RecordedProjection.Reason)
+        case None if WindowPartitionKeys.lacksSettings(meta) => rebuild(WindowPartitionKeys.MissingSettings)
         case None if !typesChecked && SourceFingerprint.retypedCommitted(spark, meta) =>
           rebuild(SourceFingerprint.RetypedReason)
         case None =>

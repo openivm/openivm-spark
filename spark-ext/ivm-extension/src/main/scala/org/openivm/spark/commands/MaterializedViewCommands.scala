@@ -9057,6 +9057,7 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
                 !RecordedProjection.rebuildsInPlace(spark, meta, rederived)
             }
           ) decline(RecordedProjection.Reason, policy)
+          else if (WindowPartitionKeys.lacksSettings(meta)) decline(WindowPartitionKeys.MissingSettings, policy)
           else
             InputViews.blocking(spark, meta) match {
               case Nil if FeatureGate.stateSyncAsyncEnabled(spark) => decline("async_unsupported", policy)
@@ -9376,7 +9377,11 @@ case class RefreshMaterializedViewCommand(
           MaterializedViewReplacement.requireEquivalent(spark, cmd, live)
         }
         currentMeta.foreach(MaterializedViewLifecycle.requireAttached(spark, name, _))
-        currentMeta.filter(_.properties.contains(PublishedTable.Table)).foreach(PublishedTable.beforeRefresh(spark, _))
+        // A CREATE that recovers the view with this refresh, or after an ALTER rebuilt it, records and publishes it.
+        currentMeta
+          .filter(_.properties.contains(PublishedTable.Table))
+          .filter(meta => PublishedTable.recorded(meta) || onCompleted.isEmpty && policyChange.isEmpty)
+          .foreach(PublishedTable.beforeRefresh(spark, _))
         if (expectedQueryHash.isEmpty && sourceVersionAdvance.isEmpty && policyChange.isEmpty) {
           // The direct map includes both the lock keys and the physical identities they protect.
           if (upstreamMvDependencies(viewMeta, currentMeta) != upstreamMvDeps)
@@ -9543,7 +9548,7 @@ case class RefreshMaterializedViewCommand(
                       .lookupForRelation(cloned, name)
                       .foreach { view =>
                         ViewExtendedStats.stamp(cloned, view)
-                        if (view.properties.contains(PublishedTable.Table)) publication = Some(view)
+                        if (PublishedTable.recorded(view)) publication = Some(view)
                       }
                     refreshed
                   }
@@ -10852,7 +10857,7 @@ case class RefreshMaterializedViewCommand(
       // the session settings before accepting retained rows. FULL -> STRICT establishes a new baseline below.
       if (
         meta.refreshPolicy == RefreshPolicy.IncrementalStrict && meta.refreshType == RefreshTypeCode.WindowPartition &&
-        !clocked && !initializingPolicy
+        !clocked && !initializingPolicy && !full
       ) checkSqlSettings(WindowPartitionKeys.requireWindowBaseline(meta))
 
       preparedSourceAdvance = sourceVersionAdvance.map(prepareSourceVersionAdvance(spark, meta, _, refreshStartHeads))

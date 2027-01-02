@@ -155,6 +155,9 @@ takeover still has its original unowned destination at the authorized UUID and
 version, `SHOW OPENIVM REFRESH ELIGIBILITY` returns `lifecycle_required` with
 `public_relation_missing`. The probe does not publish or renew a stale guard.
 Repeat the identical CREATE IF NOT EXISTS to finish publication before REFRESH.
+The same answer and repair apply to a view that an older build created without
+publishing it, because it didn't know `openivm.publish.table`. Until then REFRESH
+refuses and names that statement.
 For a new destination reserved while empty, this retry can commit version zero
 without reading or deleting staged Parquet files or Delta's version-zero
 rename temporaries. A temporary file is never treated as a committed version.
@@ -391,6 +394,7 @@ evidence:
 | Reason | Cause |
 | --- | --- |
 | `projection_changed` | An earlier build recorded another projection for the view's rows (see below). |
+| `sql_settings_missing` | An older build created the view without recording its SQL settings. |
 | `source_schema_changed` | A column the view reads changed type or nullability while every column it read is still there, as after type widening, a source rewritten with `overwriteSchema`, or a column dropped and added back with another type. |
 | `cdf_rebaseline` | In Delta CDF mode, a source lost change rows the view has not read, is no longer the table the view recorded, or was overwritten. The rebuild's refresh profile names each such source with its code in a `cdf_rebaseline` step, as a refresh that finds them does (see [Opt-in STRICT correctness repair](#opt-in-strict-correctness-repair)). |
 
