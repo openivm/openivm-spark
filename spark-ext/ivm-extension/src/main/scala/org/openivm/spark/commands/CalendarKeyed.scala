@@ -618,7 +618,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         .filter { head =>
           val prior = StatementClockProjection.previousRows(spark, meta)
           val (affected, total) = input.profile.timeStep("ordered_history_coverage") {
-            (UnionRepairKeys.restrict(prior, keys).count(), prior.count())
+            val scoped = UnionRepairKeys.restrict(prior, keys)
+            val count = ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(scoped.queryExecution.analyzed)) {
+              scoped.count()
+            }
+            (count, prior.count())
           }
           val dense = affected > total / 2
           input.profile.appendStep(
@@ -634,8 +638,10 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             () => {
               val rows   = input.pinned.initialRows(spark, frozen)
               val sizing = WriteSizing.loadConf(spark, head.metadata.configuration, rows.queryExecution.optimizedPlan)
-              MvCommandHelper.withSessionConf(spark, sizing) {
-                CompactCdfWrite.publishWindowReplacement(rows, meta, head.version, None)
+              ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(rows.queryExecution.analyzed)) {
+                MvCommandHelper.withSessionConf(spark, sizing) {
+                  CompactCdfWrite.publishWindowReplacement(rows, meta, head.version, None)
+                }
               }
             }
           )
