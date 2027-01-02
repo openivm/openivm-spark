@@ -266,6 +266,27 @@ private[commands] object AppendState extends Logging {
     })
   }
 
+  private def replayableRank(input: LogicalPlan): Boolean =
+    !input.exists {
+      case p: Project =>
+        !p.projectList.forall {
+          case a: Alias => replayable(a.child)
+          case e        => replayable(e)
+        }
+      case f: Filter => !replayable(f.condition)
+      case _         => false
+    }
+
+  def admitsRank(spark: SparkSession, query: LogicalPlan, source: String): Boolean =
+    FeatureGate.appendStateEnabled(spark) && WindowRefreshSources.resolve(spark, Seq(source)).exists { sourceOf =>
+      analyze(InlineCTE(alwaysInline = true)(query), sourceOf).exists {
+        case shape: Ranked =>
+          shape.stored.size == query.output.size &&
+          WindowPartitionKeys.comparableResult(query.schema, shape.keys) && replayableRank(shape.input)
+        case _ => false
+      }
+    }
+
   private def mixedRank(input: Inputs, shape: Ranked, target: Snapshot): Either[String, () => Unit] = {
     val spark = input.spark
     for {
@@ -276,18 +297,7 @@ private[commands] object AppendState extends Logging {
           WindowPartitionKeys.comparableResult(target.metadata.schema, shape.keys),
         "mixed_target"
       )
-      _ <- check(
-        !shape.input.exists {
-          case p: Project =>
-            !p.projectList.forall {
-              case a: Alias => replayable(a.child)
-              case e        => replayable(e)
-            }
-          case f: Filter => !replayable(f.condition)
-          case _         => false
-        },
-        "mixed_input"
-      )
+      _    <- check(replayableRank(shape.input), "mixed_input")
       read <- input.rankChanges.toRight("mixed_feed")
       batch <- input.batches match {
         case Seq(one) => Right(one)
@@ -492,7 +502,7 @@ private[commands] object AppendState extends Logging {
     descend(root, stored, stored.size == root.output.size, None)
   }
 
-  private def firstRow(condition: Expression, rank: Attribute): Boolean = {
+  private[commands] def firstRow(condition: Expression, rank: Attribute): Boolean = {
     def ranks(e: Expression): Boolean = e match {
       case a: Attribute => a.exprId == rank.exprId
       case _            => false
