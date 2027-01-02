@@ -362,6 +362,19 @@ private[commands] object CalendarProjection extends PredicateHelper {
 
     def changes(input: Inputs): Option[Update] = expiry(input).orElse(standardChanges(input))
 
+    def retainedReadableChanges(input: Inputs): Option[ClockedCdf.Result] = {
+      if (!static || EvaluationClock.dependsOn(query) || query.exists(_.expressions.exists(!_.deterministic))) None
+      else if (input.batches.isEmpty) Some(ClockedCdf.Unchanged)
+      else
+        projectedFeed(input, frozen).map { feed =>
+          Update(
+            "retained_projection_append",
+            () => WriteSizing.append(feed.drop(SignColumn), input.meta.location),
+            keepsHistory = true
+          )
+        }
+    }
+
     def retainedChanges(
         input: Inputs,
         proofs: Map[String, RetainedProjectionDays],

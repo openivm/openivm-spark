@@ -1010,7 +1010,8 @@ private[commands] object DeltaInputs extends Logging {
       since: Option[Long] = None,
       held: Boolean = false,
       rawCopy: Boolean = false,
-      days: Option[RetainedProjectionDays] = None
+      days: Option[RetainedProjectionDays] = None,
+      projectionSeed: Option[Long] = None
   ) {
     val name: String = source.name
     require(
@@ -1400,6 +1401,7 @@ private[commands] object DeltaInputs extends Logging {
         proof.put("added_files", reset.addedFiles)
       }
       days.flatMap(_.advance(change)).foreach(_.record(node))
+      projectionSeed.filter(_ => change.forall(_.overwrites.isEmpty)).foreach(node.put("projection_seed", _))
       replacement.foreach(_.record(node))
       node
     }
@@ -1482,6 +1484,14 @@ private[commands] object DeltaInputs extends Logging {
       state,
       raw,
       days = RetainedProjectionDays.recorded(node),
+      projectionSeed = Option(node.get("projection_seed")).map { at =>
+        require(
+          at.isIntegralNumber && at.canConvertToLong && at.asLong() >= node.path("baseline_version").asLong() &&
+            at.asLong() <= source.version,
+          "Invalid retained projection seed"
+        )
+        at.asLong()
+      },
       snapshot = snapshot,
       since = since,
       held = held,
@@ -3111,7 +3121,7 @@ private[commands] object DeltaInputs extends Logging {
       program.proofQuery.isEmpty && winner.isEmpty && checkWinner.isEmpty &&
       points.forall(p =>
         p.rule.policy.skip && p.rule.policy.mode == "log" && !p.rule.managed && p.snapshot &&
-          p.days.nonEmpty
+          p.projectionSeed.nonEmpty
       )
     val changes =
       try {
@@ -3369,7 +3379,23 @@ private[commands] object DeltaInputs extends Logging {
         _ => false,
         calendarFeedTarget = Some(target)
       )
-      val instruction = plan.asInstanceOf[CalendarProjection.Projection].retainedChanges(inputs, proofs, changes)
+      val projection = plan.asInstanceOf[CalendarProjection.Projection]
+      val instruction = if (projection.static && changes.values.forall(_.missingAppendFiles.exists(_.isEmpty))) {
+        val feeds = changes.map { case (name, change) =>
+          name -> MvProjectionSource.project(
+            change.read(spark, byteExact = true),
+            old(name).source.schema,
+            Seq("_change_type"),
+            MvProjectionSource.outputNames(spark, name)
+          )
+        }
+        projection.retainedReadableChanges(
+          inputs.copy(
+            batches = intervals.filter(b => changes.get(b.baseTable).exists(_.accepted.nonEmpty)),
+            read = b => feeds(b.baseTable)
+          )
+        )
+      } else projection.retainedChanges(inputs, proofs, changes)
       instruction match {
         case None =>
           throw new OpenIvmInputRebaselineRequiredException(
