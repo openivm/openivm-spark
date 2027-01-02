@@ -810,6 +810,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   private val MaxFilterKeys = 4000000L
   // Each task that builds part of a filter sends all of its bits to the one task that merges them.
   private val KeysPerFilterTask = 250000L
+  // Microsoft Spark 3.5 writes partial filters in words but restores only complete 256-bit blocks.
+  private val FilterBlockBits = 256L
 
   /** A staged key set too large to broadcast, with its row count for the filter that stands in for the broadcast. */
   private def unmeasuredKeys(frame: DataFrame, count: Long): DataFrame = {
@@ -1284,9 +1286,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private val shared                  = mutable.Map.empty[LogicalPlan, LogicalPlan]
     private def rows(plan: LogicalPlan) = StreamingDatasetAccess.ofRows(spark, filterProbes(plan))
 
+    private lazy val maxFilterBlocks =
+      spark.sessionState.conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS) / FilterBlockBits
+
     /** The row count of a staged key set that is too large to broadcast and small enough to filter by. */
     private def filterable(keys: LogicalPlan): Option[Long] =
-      if (!spark.sessionState.conf.runtimeFilterBloomFilterEnabled || broadcastable(keys)) None
+      if (!spark.sessionState.conf.runtimeFilterBloomFilterEnabled || broadcastable(keys) || maxFilterBlocks < 1L) None
       else keyCount(keys).filter(n => n > 0L && n <= MaxFilterKeys)
 
     /** Drops most rows no key matches ahead of the shuffle that joins an input to a key set too large to broadcast. The
@@ -1300,9 +1305,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             term -> key
         }
         filterable(keys).filter(_ => pairs.nonEmpty).fold[LogicalPlan](j) { count =>
-          val bits  = BloomFilter.create(count, 0.03).bitSize()
-          val bloom = new BloomFilterAggregate(new XxHash64(pairs.map(_._2)), Literal(count), Literal(bits))
-          val tasks = ((count - 1L) / KeysPerFilterTask + 1L).toInt
+          val blocks = (BloomFilter.optimalNumOfBits(count, 0.03) + FilterBlockBits - 1L) / FilterBlockBits
+          val bits   = blocks.min(maxFilterBlocks) * FilterBlockBits
+          val bloom  = new BloomFilterAggregate(new XxHash64(pairs.map(_._2)), Literal(count), Literal(bits))
+          val tasks  = ((count - 1L) / KeysPerFilterTask + 1L).toInt
           val built = Aggregate(
             Nil,
             Seq(Alias(bloom.toAggregateExpression(), "openivm_key_filter")()),
