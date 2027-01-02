@@ -9,16 +9,39 @@ import scala.concurrent.duration.FiniteDuration
   * @param slots  the mean task slots that were needed in it
   * @param jobs   the Spark jobs that had started by then
   * @param marks  where the run was when each step of the pipeline began
+  * @param held   the executors it had
   */
 private[autoscaler] final case class RunRecord(
     stepMs: Long,
     slots: IndexedSeq[Int],
     jobs: IndexedSeq[Int],
-    marks: Map[String, Mark]
+    marks: Map[String, Mark],
+    held: IndexedSeq[Int] = IndexedSeq.empty
 ) {
 
   /** Whether it filled its views for the first time. What follows it is a refresh, which needs far less. */
   val firstLoad: Boolean = marks.keys.count(_.startsWith(DemandListener.FirstLoad)) * 3 > marks.size
+
+  /** The fewest executors, `most` at most, with which the run takes `slowdown` longer than with as many as it had work
+    * for.
+    *
+    * Work for twice the slots there are takes twice as long, and everything else as long as before. That's the most fewer
+    * executors can cost: work that waits often fits into a quieter moment.
+    *
+    * @param each the task slots of an executor
+    */
+  def enough(slowdown: Double, each: Int, most: Int): Int = {
+    val work = slots.indices.map { step =>
+      val had = held.lift(step).fold(Double.MaxValue)(_.toDouble * each)
+      // Where the run had too few executors itself, more would have shortened it.
+      if (had == 0) (0, 1.0) else (slots(step), (had / slots(step).max(1)).min(1.0))
+    }
+    val longest = work.map(_._2).sum * (1 + slowdown)
+    def takes(executors: Int) = work.map { case (need, time) =>
+      time * (need.toDouble / (executors * each)).max(1.0)
+    }.sum
+    (1 until most).find(takes(_) <= longest).getOrElse(most)
+  }
 
   /** When so many jobs had started. The run's end where they never did. */
   def reachedMs(started: Int): Long = {
@@ -56,6 +79,7 @@ private[autoscaler] final class Forecast(earlier: Seq[RunRecord], settings: Sett
   private var jobs      = 0
   private var held      = Option.empty[(Long, Long)] // where it waits for the next job, and since when
   private val accuracy  = mutable.Queue.empty[(Long, Double, Double)]
+  private val limits    = mutable.HashMap.empty[Boolean, Int]
 
   /** A step of this run started. */
   def started(name: String, now: Mark): Unit = synchronized {
@@ -95,6 +119,16 @@ private[autoscaler] final class Forecast(earlier: Seq[RunRecord], settings: Sett
       accuracy.enqueue((atMs, slots, run.slots.lift((compared / run.stepMs).toInt).getOrElse(0).toDouble))
     }
     while (accuracy.headOption.exists(_._1 <= atMs - TrustMs)) accuracy.dequeue()
+  }
+
+  /** The executors that were enough for every one of the earlier runs of this kind. None where there is none. */
+  def enough(slowdown: Double, each: Int, most: Int): Option[Int] = synchronized {
+    basis.map { run =>
+      limits.getOrElseUpdate(
+        run.firstLoad,
+        earlier.filter(_.firstLoad == run.firstLoad).map(_.enough(slowdown, each, most)).max
+      )
+    }
   }
 
   /** What is needed from `atMs` on. None where no earlier run says. */

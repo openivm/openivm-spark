@@ -16,8 +16,10 @@ import scala.util.Try
   * @param comeback  how long it takes after the cluster has shrunk, which can be much longer
   * @param deltaStates whether an executor may be retired that holds cached states of Delta tables and nothing else
   * @param tasksPerSecond tasks the driver starts and finishes in a second. More executors than that keeps busy only wait.
-  * @param limitOnly whether only the maximum moves, to `maximum`, and Spark does everything else. The configured maximum
-  *                  stays as it is for everyone who reads it, such as the engine that files its measured times under it.
+  * @param slowdown  how much longer a run may take than with as many executors as it has work for: 0.1 is a tenth. The
+  *                  maximum is then learned from earlier runs. None leaves it alone.
+  * @param limitOnly whether only the maximum moves and Spark does everything else. The configured maximum stays as it is
+  *                  for everyone who reads it, such as the engine that files its measured times under it.
   */
 private[autoscaler] final case class Settings(
     minimum: Int,
@@ -27,6 +29,7 @@ private[autoscaler] final case class Settings(
     comeback: FiniteDuration,
     deltaStates: Boolean,
     tasksPerSecond: Double,
+    slowdown: Option[Double] = None,
     limitOnly: Boolean = false,
     failAfter: Option[FiniteDuration] = None
 ) {
@@ -61,6 +64,7 @@ private[autoscaler] object Settings {
   val ComebackKey: String  = Prefix + "comebackTime"
   val StatesKey: String    = Prefix + "retireDeltaStates.enabled"
   val TaskRateKey: String  = Prefix + "tasksPerSecond"
+  val SlowdownKey: String  = Prefix + "slowdown"
   val LimitOnlyKey: String = Prefix + "limitOnly"
   val FailAfterKey: String = Prefix + "test.failAfter"
 
@@ -86,6 +90,7 @@ private[autoscaler] object Settings {
       comeback = conf.getTimeAsSeconds(ComebackKey, "15m").max(1L).seconds,
       deltaStates = conf.getBoolean(StatesKey, defaultValue = false),
       tasksPerSecond = conf.getDouble(TaskRateKey, 2000).max(1),
+      slowdown = text(SlowdownKey).map(_ => conf.getDouble(SlowdownKey, 0).max(0)),
       limitOnly = conf.getBoolean(LimitOnlyKey, defaultValue = false),
       failAfter = text(FailAfterKey).map(_ => conf.getTimeAsSeconds(FailAfterKey).seconds)
     )

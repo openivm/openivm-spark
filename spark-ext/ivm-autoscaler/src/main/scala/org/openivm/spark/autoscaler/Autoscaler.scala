@@ -66,6 +66,7 @@ private[autoscaler] final class Autoscaler private (context: SparkContext, setti
       taskCores
     )
     val unprotected = mutable.HashMap.empty[Int, Long]
+    var enough      = Option.empty[Int]
   }
 
   private def begin(): Unit = {
@@ -138,17 +139,14 @@ private[autoscaler] final class Autoscaler private (context: SparkContext, setti
     val at    = elapsedMs
     val nowMs = startedMs + at
     if (settings.failAfter.exists(_.toMillis <= at)) throw new IllegalStateException("failure requested by a test")
+    learn(s)
+    val most = Range(0, s.enough.getOrElse(Int.MaxValue))
     ExecutorLimits.unseenEvents(context) match {
       case _ if settings.limitOnly => // Holds, whatever the listener sees.
-        s.limits.set(s.fixed)
-        s.log.add(
-          at,
-          listener.demand(nowMs, settings.tasksPerSecond),
-          listener.startedJobs,
-          s.fixed,
-          s.limits.target,
-          0.0
-        )
+        val range = s.fixed.within(most)
+        s.limits.set(range)
+        val now = listener.demand(nowMs, settings.tasksPerSecond)
+        s.log.add(at, now, listener.startedJobs, range, s.limits.target, 0.0)
       case None                                 => end("Spark dropped events it counts tasks by")
       case Some(unseen) if unseen > LaggingFrom => s.limits.set(s.limits.configured) // Blind until it has caught up.
       case Some(_) if !s.limits.oneProfile      => end("a job brought its own resource profile")
@@ -158,7 +156,7 @@ private[autoscaler] final class Autoscaler private (context: SparkContext, setti
         forecast.observe(at, jobs, now.cores)
         val next   = forecast.foreseen(at)
         val target = s.limits.target
-        val range  = s.policy.decide(at, now, next, target)
+        val range  = s.policy.decide(at, now, next, target).within(most)
         s.limits.set(range)
         s.log.add(at, now, jobs, range, target, next.fold(0.0)(_.soon))
         if (settings.deltaStates && at / 1000L % StatesEvery == 0L && now.executors > range.minimum.max(target))
@@ -167,6 +165,20 @@ private[autoscaler] final class Autoscaler private (context: SparkContext, setti
           val names = ExecutorLimits.cachedRdds(context)
           s.log.holders(listener.holders.map { case (rdd, on) => names.getOrElse(rdd, s"RDD $rdd") -> on })
         }
+    }
+  }
+
+  /** The maximum from earlier runs. It changes when this run turns out to be of another kind than it looked. */
+  private def learn(s: State): Unit = settings.slowdown.foreach { slowdown =>
+    val enough = forecast.enough(slowdown, s.slots, s.bounds.maximum)
+    if (enough != s.enough) {
+      s.enough = enough
+      val longer = f"${slowdown * 100}%.0f%%"
+      logWarning(
+        enough.fold("OpenIVM's autoscaler has no earlier run to learn the maximum from.")(most =>
+          s"OpenIVM's autoscaler holds at most $most executors: no earlier run would have taken over $longer longer."
+        )
+      )
     }
   }
 

@@ -158,6 +158,28 @@ class AutoscalerSpec extends AnyFunSpec with Matchers with Eventually {
     }
   }
 
+  it("learns the maximum from the last run") {
+    val folder = Files.createTempDirectory("autoscaler")
+    val on = Seq("spark.openivm.autoscaler.enabled" -> "true", "spark.openivm.autoscaler.historyUri" -> folder.toString)
+    application(on: _*) { spark =>
+      spark.sparkContext.setJobDescription("model.project.step")
+      spark.sql("SELECT 1").collect()
+      sleep(spark, tasks = 4, seconds = 15)
+    }
+    records(folder) should have size 1
+    application(
+      on ++ Seq("spark.openivm.autoscaler.limitOnly" -> "true", "spark.openivm.autoscaler.slowdown" -> "0"): _*
+    ) { spark =>
+      Thread.sleep(8000L)
+      val job = new Thread(() => sleep(spark, tasks = 48, seconds = 2))
+      job.start()
+      eventually(executors(spark) shouldBe 2)
+      Thread.sleep(8000L)
+      executors(spark) shouldBe 2
+      job.join()
+    }
+  }
+
   it("orders executors before the application has run anything") {
     application() { spark =>
       ExecutorLimits.of(spark.sparkContext).get.set(Range(4, 4))

@@ -136,4 +136,29 @@ class ForecastSpec extends AnyFunSpec with Matchers {
       }
     }
   }
+
+  it("finds the fewest executors a run can do with, and never less than it costs") {
+    // Sixty steps that fit, and sixty that need 100 executors of ten slots.
+    run.enough(slowdown = 0, each = 10, most = 199) shouldBe 100
+    run.enough(slowdown = 0.1, each = 10, most = 199) shouldBe 84
+    run.enough(slowdown = 1, each = 10, most = 199) shouldBe 34
+    run.enough(slowdown = 0.1, each = 10, most = 50) shouldBe 50
+  }
+
+  it("asks for more executors than a run had that was held back by them") {
+    val halved = run.copy(held = IndexedSeq.fill(120)(50))
+    halved.enough(slowdown = 0, each = 10, most = 199) shouldBe 100
+    halved.enough(slowdown = 0.1, each = 10, most = 199) shouldBe 77
+  }
+
+  it("holds what was enough for every earlier run of the same kind") {
+    val load    = run.copy(marks = run.marks ++ run.marks.map { case (step, mark) => s"create $step" -> mark })
+    val small   = run.copy(slots = IndexedSeq.fill(120)(300))
+    val large   = run.copy(slots = IndexedSeq.fill(120)(500))
+    val refresh = new Forecast(Seq(small, large, load), settings)
+    refresh.enough(slowdown = 0, each = 10, most = 199) shouldBe Some(50)
+    Seq("create first", "first").foreach(refresh.started(_, Mark(0L, 0)))
+    refresh.enough(slowdown = 0, each = 10, most = 199) shouldBe Some(100)
+    new Forecast(Nil, settings).enough(slowdown = 0, each = 10, most = 199) shouldBe None
+  }
 }

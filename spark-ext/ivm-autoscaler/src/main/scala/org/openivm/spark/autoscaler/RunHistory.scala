@@ -117,7 +117,8 @@ private[autoscaler] object RunLog {
           root.path("step_ms").asLong(),
           ints(root.path("needed_slots")),
           ints(root.path("jobs")),
-          marks.result()
+          marks.result(),
+          ints(root.path("executors"))
         )
       )
         .filter(run => run.stepMs > 0 && run.marks.nonEmpty && run.slots.nonEmpty)
