@@ -13,11 +13,13 @@ import java.time.format.DateTimeFormatter
   */
 class ClockWindowMaintainedDeltaSpec extends IvmParitySpecBase("clock-window-maintained-delta") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.ProfileRefreshKey            -> "true",
-    FeatureGate.StateSyncAsyncEnabledKey     -> "false",
-    FeatureGate.ClockWindowMaxLookupBytesKey -> "1",
-    FeatureGate.MaintainedDeltasEnabledKey   -> "true",
-    "spark.sql.session.timeZone"             -> "UTC"
+    FeatureGate.ProfileRefreshKey                   -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey            -> "false",
+    FeatureGate.ClockWindowMaxLookupBytesKey        -> "1",
+    "spark.databricks.delta.history.metricsEnabled" -> "true",
+    "spark.sql.files.maxPartitionBytes"             -> "1024",
+    "spark.sql.files.openCostInBytes"               -> "1024",
+    "spark.sql.session.timeZone"                    -> "UTC"
   )
 
   private val json      = new ObjectMapper()
@@ -163,6 +165,12 @@ class ClockWindowMaintainedDeltaSpec extends IvmParitySpecBase("clock-window-mai
     refreshed("cwmd_share_v", query, days(2)) shouldBe Map("cwmd_share_t" -> "updated delta:6@1")
     sql("INSERT INTO cwmd_share_t SELECT concat('k', CAST(id AS STRING)), id FROM range(6, 11)")
     refreshed("cwmd_share_v", query, days(3)) shouldBe Map("cwmd_share_t" -> "updated compacted")
+    // Dense replacements compact even without net group growth, then a sparse refresh starts a new chain.
+    sql("UPDATE cwmd_share_t SET x = x + 1")
+    refreshed("cwmd_share_v", query, days(4)) shouldBe Map("cwmd_share_t" -> "updated compacted")
+    sql("INSERT INTO cwmd_share_t VALUES ('k1', 1000)")
+    refreshed("cwmd_share_v", query, days(5)) shouldBe Map("cwmd_share_t" -> "updated delta:1@1")
+    held("cwmd_share_v") shouldBe Seq('v' -> 40L, 'd' -> 1L)
   }
 
   it("rebuilds its state for a deleted extremum, then writes deltas on the rebuilt one") {
