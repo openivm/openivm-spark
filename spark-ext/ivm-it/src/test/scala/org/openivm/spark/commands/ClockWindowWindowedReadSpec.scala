@@ -19,7 +19,9 @@ class ClockWindowWindowedReadSpec extends IvmParitySpecBase("clock-window-window
 
   it("repairs touched entity windows under a generator and retains the exact cut across recovery") {
     Seq("cwwr_l", "cwwr_r").foreach(t => sql(s"CREATE TABLE $t (kind INT, entity INT, lo INT, hi INT) USING DELTA"))
-    sql("INSERT INTO cwwr_l VALUES (1,1,1,5),(1,1,1,5),(1,2,1,4),(2,1,6,7)")
+    sql("INSERT INTO cwwr_l SELECT 3, 1, CAST(id AS INT), CAST(id + 4 AS INT) FROM range(8192)")
+    sql("INSERT INTO cwwr_l VALUES (1,1,1,5),(1,1,1,5),(1,1,1,3),(1,2,1,4),(2,1,6,7)")
+    sql("DESCRIBE DETAIL cwwr_l").head().getAs[Long]("sizeInBytes") should be > 4096L
     sql("INSERT INTO cwwr_r VALUES (1,1,2,6),(2,1,3,5)")
     val hash = "24bc24bc24bc24bc24bc24bc24bc24bc"
     val query = """WITH versions AS (SELECT * FROM cwwr_l UNION ALL SELECT * FROM cwwr_r),
@@ -34,7 +36,10 @@ class ClockWindowWindowedReadSpec extends IvmParitySpecBase("clock-window-window
         s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT AS $q"
       ).collect(); ()
     }
-    create("cwwr_v", query)
+    // STRICT completes the tied ROWS order, so this is a maintained window rather than a size-limited lookup.
+    val authored = query.replace("ORDER BY lo,hi", "ORDER BY lo")
+    create("cwwr_v", authored)
+    assertMvCorrect("cwwr_v", query.replace("current_timestamp()", "TIMESTAMP '2026-03-10'"))
     def refresh(day: Int): String = {
       val date = f"2026-03-$day%02d"
       val read = EvaluationClock.withFixedClock(Instant.parse(s"${date}T00:00:00Z")) {
@@ -85,9 +90,11 @@ class ClockWindowWindowedReadSpec extends IvmParitySpecBase("clock-window-window
       sql("REFRESH MATERIALIZED VIEW cwwr_v").collect()
     }
     assertMvCorrect("cwwr_v", query.replace("current_timestamp()", "TIMESTAMP '2026-03-14'"))
-    intercept[AnalysisException](
-      create("cwwr_refused", query.replace("ORDER BY lo,hi", "ORDER BY lo"))
-    ).getMessage should include("CLOCK_WINDOW_LOOKUP_TOO_LARGE")
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.ClockWindowMaintainedReadsEnabledKey -> "false")) {
+      intercept[AnalysisException](create("cwwr_refused", authored)).getMessage should include(
+        "CLOCK_WINDOW_LOOKUP_TOO_LARGE"
+      )
+    }
   }
 
   it("keeps the accepted history for a clock-bounded calendar when log-mode changes are skipped") {
