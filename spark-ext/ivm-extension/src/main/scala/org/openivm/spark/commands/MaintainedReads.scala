@@ -1576,8 +1576,8 @@ private[commands] object MaintainedReads extends Logging {
       }
       // Whole-mode readers also need two whole generations, even if the preceding refresh wrote a delta.
       val (later, upTo) = layered(fs, dir).partition(_._1.version > version)
-      val wholeRoots   = if (deltas) Nil else upTo.filterNot(_._2).take(2)
-      val roots        = (later ++ upTo.take(2) ++ wholeRoots).map(_._1) ++ base.map(_._1)
+      val wholeRoots    = if (deltas) Nil else upTo.filterNot(_._2).take(2)
+      val roots         = (later ++ upTo.take(2) ++ wholeRoots).map(_._1) ++ base.map(_._1)
       readBy(spark, dir, roots.map(_.path.getName) ++ current.map(_.getName)).foreach { kept =>
         upTo.filterNot { case (g, _) => kept(g.path.getName) }.foreach { case (g, _) => delete(spark, fs, g.path) }
       }
