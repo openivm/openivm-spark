@@ -1686,9 +1686,14 @@ object MvCatalog {
       case Some(id) => spark.sessionState.catalog.isTempView(id) || SessionCatalogLookup.tableExists(spark, id)
       case None if StatementRelations.registered(spark, Seq(sqlName)).nonEmpty => true
       case None =>
-        try spark.catalog.tableExists(sqlName)
+        try resolves(spark, sqlName) || spark.catalog.tableExists(sqlName)
         catch { case _: AnalysisException if sessionRegistered(spark, sqlName) => true }
     }
+
+  // `spark.catalog.tableExists` starts a query for a name it has to analyze. A statement that uses the lookup cache
+  // takes the analysis it keeps or makes, and leaves any other answer than "it exists" to Spark.
+  private def resolves(spark: SparkSession, sqlName: String): Boolean =
+    StatementSnapshots.remembers && Try(StatementRelations.analysis(spark, sqlName)).isSuccess
 
   private def sessionRegistered(spark: SparkSession, sqlName: String): Boolean =
     Try {

@@ -8,6 +8,8 @@ import org.apache.spark.sql.delta.{
   TransactionExecutionObserver
 }
 
+import org.openivm.spark.common.StatementSnapshots
+
 import java.util.concurrent.ConcurrentHashMap
 import scala.jdk.CollectionConverters._
 
@@ -70,6 +72,7 @@ private[spark] object DeltaWriteTransactions {
     val logs = new ConcurrentHashMap[String, DeltaLog]()
 
     override def startingTransaction(f: => OptimisticTransaction): OptimisticTransaction = {
+      StatementSnapshots.writes()
       val txn = previous.startingTransaction(prepare(f))
       logs.put(txn.txnId, txn.deltaLog)
       txn

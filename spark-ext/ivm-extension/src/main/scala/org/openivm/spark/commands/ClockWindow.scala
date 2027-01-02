@@ -1121,7 +1121,7 @@ private[commands] object ClockWindow extends PredicateHelper {
     ) match {
       case Some(saved) => Some(saved.proof.holds)
       case None =>
-        val inlined = InlineCTE(alwaysInline = true)(spark.sql(meta.querySql).queryExecution.analyzed)
+        val inlined = InlineCTE(alwaysInline = true)(StatementSnapshots.analysis(spark, meta.querySql))
         WindowRefreshSources.resolve(spark, meta.sourceTables).map { sourceOf =>
           val constants = clockConstants(inlined)
           val proof = WindowAdmissionBindings.capture(spark, meta.querySql, inlined, live).flatMap { bindings =>

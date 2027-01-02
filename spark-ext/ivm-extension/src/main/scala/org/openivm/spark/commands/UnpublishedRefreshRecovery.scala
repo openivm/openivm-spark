@@ -437,11 +437,11 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
     val owner          = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
     val blocked        = !recoverable(spark, name, meta) || !owner.owned || !owner.dataTableId.contains(stop.tableId)
     lazy val unchanged = DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, stop.head).isDefined
-    lazy val head      = log.getSnapshotAt(stop.head)
+    lazy val head      = StatementSnapshots.version(log, stop.head)
     // Cleanup can leave no way back to the recorded version: log cleanup can remove it, even the cleanup after a
     // checkpoint of the stopped refresh's own commits (#337), and VACUUM can delete files a restore would re-add. The
     // lag handling then recomputes the view instead, as for any history it cannot prove, and STRICT refuses.
-    val recorded = if (blocked) None else Try(log.getSnapshotAt(meta.lastVersion)).toOption
+    val recorded = if (blocked) None else Try(StatementSnapshots.version(log, meta.lastVersion)).toOption
     val unrestorable =
       if (blocked) None
       else

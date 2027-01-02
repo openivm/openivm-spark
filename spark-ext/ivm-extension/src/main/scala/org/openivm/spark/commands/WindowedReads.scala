@@ -23,6 +23,7 @@ import org.apache.spark.sql.functions.{col, xxhash64}
 import org.apache.spark.sql.types._
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common.{CdfChangeAvailability, DeltaSourceChanges, MvProjectionSource}
+import org.openivm.spark.common.DeltaCommits._
 
 import java.util.UUID
 import scala.collection.mutable
@@ -312,7 +313,7 @@ private[commands] object WindowedReads {
                 .option("userMetadata", token)
                 .save(path.toString)
               val expected = cp.version + 1
-              val committed = log.getChanges(expected, failOnDataLoss = true).take(1).exists { case (v, actions) =>
+              val committed = log.commits(expected, failOnDataLoss = true).take(1).exists { case (v, actions) =>
                 v == expected && actions.exists {
                   case info: CommitInfo => info.userMetadata.contains(token); case _ => false
                 }
