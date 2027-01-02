@@ -4521,6 +4521,14 @@ The probe requires one exact registered CDF range per changed source and a
 matching, unambiguous schema. If it cannot prove the public row bag is
 unchanged, the normal refresh continues. Terminal windows do not run the probe.
 
+## Runtime broadcast joins
+
+OpenIVM measures candidate build inputs and the serialized hash table before
+broadcasting them. Admitted joins run through Spark's whole-stage code generation,
+including residual predicates. Already prepared inputs retain their execution
+boundaries; native codegen opt-outs still apply. Size limits, bounded collection
+and the shuffle fallback are unchanged.
+
 ## Concentrated range-join inputs
 
 A large Parquet row group can put nearly all rows in a few tasks even when Spark
