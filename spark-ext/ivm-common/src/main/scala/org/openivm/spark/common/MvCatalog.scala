@@ -1083,8 +1083,10 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     // them against authoritative per-MV metadata, so an interrupted update
     // can leave a harmless extra entry but cannot hide a real dependency.
     newSources.toSeq.sorted.foreach { sourceTable =>
-      ReverseIndexWriteInjection.beforeWrite()
-      withSourceDependencyDb(spark, sourceTable)(db => putDependents(db, Seq(serializedName)))
+      if (dependency(spark, sourceTable, serializedName).isEmpty) {
+        ReverseIndexWriteInjection.beforeWrite()
+        withSourceDependencyDb(spark, sourceTable)(db => putDependents(db, Seq(serializedName)))
+      }
     }
 
     perMvDb.withSession {

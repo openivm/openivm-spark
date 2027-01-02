@@ -4,7 +4,12 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.types._
-import org.openivm.spark.common.rocksdb.{OpenIvmMetadataSnapshot, OpenIvmRocksDBRegistry, RocksDBCodec}
+import org.openivm.spark.common.rocksdb.{
+  OpenIvmMetadataSnapshot,
+  OpenIvmRocksDBRegistry,
+  OpenIvmRocksDBTelemetry,
+  RocksDBCodec
+}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funspec.AnyFunSpec
@@ -270,6 +275,37 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
         MvCatalog.protectsLoad(spark, name, Seq(source), edge) shouldBe true
         RocksDbMvCatalogBackend.currentReaders(spark, source) shouldBe None
       } finally lease.release()
+    }
+
+    it("advances metadata without reopening writers for unchanged source edges") {
+      val sources = (0 until 12).map(i => s"unchanged_edge_source_$i")
+      val entry   = sampleMeta("unchanged_edges", sources)
+      MvCatalog.upsert(spark, entry)
+      val updated   = entry.copy(lastVersion = 8L, properties = Map("owner" -> "bob"))
+      val telemetry = OpenIvmRocksDBTelemetry.start()
+      val timings =
+        try {
+          MvCatalog.upsert(spark, updated)
+          telemetry.finish()
+        } finally telemetry.finish()
+      timings.filter(_.dbScope == "source").map(_.nativeOpenNanos).sum shouldBe 0L
+      MvCatalog.lookup(spark, entry.name).get.lastVersion shouldBe 8L
+      MvCatalog.lookup(spark, entry.name).get.properties("owner") shouldBe "bob"
+      sources.foreach(source =>
+        RocksDbMvCatalogBackend.indexedDependents(spark, source) should contain(serialized(entry))
+      )
+    }
+
+    it("repairs a missing source edge without overwriting a concurrent load preparation") {
+      val source = "upsert_repair_source"
+      val entry  = sampleMeta("upsert_repair", Seq(source))
+      MvCatalog.upsert(spark, entry)
+      dropShard(source)
+      assertEdgeSurvives(entry.name, source)(MvCatalog.protectLoad(spark, entry.name, Seq(source), _)) {
+        MvCatalog.upsert(spark, entry.copy(lastVersion = 1L))
+      }
+      MvCatalog.lookup(spark, entry.name).get.lastVersion shouldBe 1L
+      RocksDbMvCatalogBackend.indexedDependents(spark, source) should contain(serialized(entry))
     }
 
     it("keeps a load edge written while a dependency lookup backfills a legacy source") {
