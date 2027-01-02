@@ -24,6 +24,29 @@ class SiblingWindowCdfSpec extends IvmParitySpecBase("sibling-window") with CdfM
       .head()
       .getAs[String]("plan")
 
+  it("uses one winner for a ranked CTE read both directly and through an aggregate") {
+    sql("CREATE TABLE ssk_shared (k INT, g INT, y INT, h INT, a STRING) USING DELTA")
+    sql("INSERT INTO ssk_shared VALUES (1,1,8,2,'b'),(1,1,8,2,'a'),(1,2,9,2,'c')")
+    val query =
+      """WITH r AS (
+        |  SELECT k,g,a,y FROM (
+        |    SELECT *, row_number() OVER (PARTITION BY k,g ORDER BY y DESC,h DESC) rn FROM (
+        |      SELECT *, CAST(concat('x',a) AS INT) unused FROM ssk_shared
+        |    ) s
+        |  ) ranked WHERE rn=1
+        |)
+        |SELECT x.k,x.g,x.a,z.m FROM r x LEFT JOIN (SELECT k,max(y) m FROM r GROUP BY k) z ON x.k=z.k""".stripMargin
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "true")) {
+      val view = "ssk_shared_mv"
+      explained(view, query) should include("The Materialized View can be incrementally refreshed.")
+      create(view, "INCREMENTAL STRICT", query)
+      assertMvCorrect(view, "SELECT * FROM VALUES (1,1,'a',9),(1,2,'c',9) t(k,g,a,m)")
+      sql("INSERT INTO ssk_shared VALUES (1,1,11,2,'z'),(1,1,11,2,'d')")
+      refresh(view).getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect(view, "SELECT * FROM VALUES (1,1,'d',11),(1,2,'c',11) t(k,g,a,m)")
+    }
+  }
+
   it("completes tied sibling-window orders at CREATE and EXPLAIN but never rewrites an existing view at ALTER") {
     sql("CREATE TABLE ssk_s (k STRING, t TIMESTAMP, v INT, x STRING) USING DELTA")
     sql("CREATE TABLE ssk_f (k STRING, t TIMESTAMP, v INT, x STRING) USING DELTA")

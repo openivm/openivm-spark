@@ -153,16 +153,22 @@ private[commands] object TieOrder {
 
   def findings(spark: SparkSession, plan: LogicalPlan, memo: UniqueKeys.Memo = new UniqueKeys.Memo): Seq[Finding] = {
     val keys = new UniqueKeys(spark, memo)
-    // An inlined CTE repeats once per reference: check each distinct operator once.
-    val checked                           = mutable.HashSet.empty[LogicalPlan]
-    def first(node: LogicalPlan): Boolean = checked.add(Try(node.canonicalized).getOrElse(node))
-    val inlined                           = inline(plan)
+    // A proof over just the observed values of an inlined CTE must cover each reader's columns.
+    val checked = mutable.HashSet.empty[(LogicalPlan, Seq[Int])]
+    def first(node: LogicalPlan, columns: Seq[Int] = Nil): Boolean =
+      checked.add(Try(node.canonicalized).getOrElse(node) -> columns)
+    val inlined = inline(plan)
     keys.registerCtes(inlined)
     // Beside a partitioned window, a STRICT refresh renumbers rows over all rows only by plain columns.
     val plainOnly = WindowPartitionKeys.partitioned(inlined)
     lazy val live = UsedAttributes(inlined)
     (inlined.collectWithSubqueries {
-      case window: Window if first(window) =>
+      case window: Window
+          if first(
+            window,
+            if (memo.storedMapOrder) window.child.output.indices.filter(i => live(window.child.output(i).exprId))
+            else Nil
+          ) =>
         windowFinding(
           window,
           keys,
@@ -668,7 +674,7 @@ private[commands] final class UniqueKeys(
       case struct: CreateNamedStruct                  => struct.valExprs.flatMap(expand)
       // Unlike sorting only the entries, the array in its original order can reconstruct the entire observable map.
       case e @ org.apache.spark.sql.catalyst.expressions.MapEntries(a: Attribute)
-          if memo.storedMapOrder && exact(a.dataType) && StrictWindowOrder.storedMap(input, a) =>
+          if memo.storedMapOrder && exact(a.dataType) && StrictWindowOrder.storedColumn(input, a) =>
         e +: expand(a)
       case other => Seq(other)
     }

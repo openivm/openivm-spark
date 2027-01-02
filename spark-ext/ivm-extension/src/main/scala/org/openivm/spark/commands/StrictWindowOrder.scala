@@ -92,20 +92,19 @@ private[commands] object StrictWindowOrder {
         .toMap
   }
 
-  // A computed map need not replay its entry iteration order, even when its logical key/value pairs replay.
-  private[commands] def storedMap(p: LogicalPlan, a: Attribute): Boolean =
+  private[commands] def storedColumn(p: LogicalPlan, a: Attribute): Boolean =
     p.outputSet.contains(a) && (p match {
       case _: LogicalRelation | _: DataSourceV2Relation => MvCommandHelper.relationDeltaLogs(p).exists(_.nonEmpty)
       case Project(list, child) =>
         list.find(_.exprId == a.exprId).exists {
-          case x: Attribute           => storedMap(child, x)
-          case Alias(x: Attribute, _) => storedMap(child, x)
+          case x: Attribute           => storedColumn(child, x)
+          case Alias(x: Attribute, _) => storedColumn(child, x)
           case _                      => false
         }
-      case s: SubqueryAlias => storedMap(s.child, a)
-      case f: Filter        => storedMap(f.child, a)
-      case w: Window        => storedMap(w.child, a)
-      case j: Join          => j.children.count(c => storedMap(c, a)) == 1
+      case s: SubqueryAlias => storedColumn(s.child, a)
+      case f: Filter        => storedColumn(f.child, a)
+      case w: Window        => storedColumn(w.child, a)
+      case j: Join          => j.children.count(c => storedColumn(c, a)) == 1
       case _                => false
     })
 
@@ -156,13 +155,37 @@ private[commands] object StrictWindowOrder {
           a.dataType match {
             case m: MapType
                 if UniqueKeys.exact(m) && UniqueKeys.orderable(m.keyType) &&
-                  UniqueKeys.orderable(m.valueType) && storedMap(input, a) =>
+                  UniqueKeys.orderable(m.valueType) && storedColumn(input, a) =>
               Some(s"sort_array(map_entries($id)), map_entries($id)")
             case t if UniqueKeys.orderable(t) => Some(id)
             case _                            => return None
           }
         }
     Some((ordered ++ raw.flatten.flatten).mkString(", ") -> selected)
+  }
+
+  // A CTE has one authored order even when inlining gives each reader its own ExprIds. A field read by
+  // another consumer may extend this copy's order only if reading it forces no otherwise pruned computation.
+  private def sharedTerms(
+      windows: Seq[Window],
+      saved: Option[Seq[String]],
+      live: Set[ExprId],
+      legacy: Boolean
+  ): Option[(String, Seq[String])] = {
+    if (windows.size == 1) return terms(windows.head, saved, live, legacy)
+    val inputs = windows.map(w => from(w.child))
+    val schema = inputs.head.schema
+    if (!inputs.forall(_.schema == schema)) return None
+    val used = schema.fields.indices.filter(i => inputs.exists(p => live(p.output(i).exprId)))
+    val choices = windows.zip(inputs).map { case (w, p) =>
+      val columns = used.map(p.output)
+      if (!legacy && columns.exists(a => !live(a.exprId) && !storedColumn(p, a))) None
+      else terms(w, saved, columns.iterator.map(_.exprId).toSet, legacy)
+    }
+    choices.distinct match {
+      case Seq(one) => one
+      case _        => None
+    }
   }
 
   private def rows(w: WindowExpression): Boolean = w.windowSpec.frameSpecification match {
@@ -294,23 +317,21 @@ private[commands] object StrictWindowOrder {
       val targets = inlined
         .collectWithSubqueries { case w: Window =>
           val sensitive = w.windowExpressions.flatMap(_.collect { case e: WindowExpression if rows(e) => e })
-          if (
-            sensitive.isEmpty || (forced.isEmpty && keys
-              .gap(w.child, w.partitionSpec ++ w.orderSpec.map(_.child), star = false)
-              .isEmpty)
-          ) Nil
-          else
-            for {
-              e  <- sensitive
-              at <- src.span(e)
-              if forced.forall(_(at.start))
-              key <- terms(w, savedColumns.get(at.start), live, legacy)
-            } yield at -> key
+          lazy val needs =
+            forced.isDefined || keys.gap(w.child, w.partitionSpec ++ w.orderSpec.map(_.child), star = false).nonEmpty
+          for {
+            e  <- sensitive
+            at <- src.span(e)
+            if forced.forall(_(at.start))
+          } yield at -> (w -> needs)
         }
         .flatten
-        .distinct
         .groupBy(_._1)
-        .collect { case (at, Seq((_, key))) => at -> key }
+        .flatMap { case (at, occurrences) =>
+          if (occurrences.exists(_._2._2))
+            sharedTerms(occurrences.map(_._2._1), savedColumns.get(at.start), live, legacy).map(at -> _)
+          else None
+        }
       if (targets.isEmpty) return unchanged
 
       // Spark extracts just one occurrence of repeated expressions in a SELECT. Edit the equivalent calls within
