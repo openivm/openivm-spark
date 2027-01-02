@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.OpenIvmCostCountBus
-import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart, SparkListenerTaskEnd}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, V2WriteCommand}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -172,6 +172,55 @@ class SliceOverwriteCdfSpec extends IvmParitySpecBase("slice-overwrite-cdf") wit
     finally spark.conf.unset(ansi)
     sameBag(spark.table("sou_t"), spark.sql(query))
   }
+
+  it("keeps different aggregate demands separate across disjoint filters under ANSI") {
+    spark.sql("CREATE TABLE soa_src (kind INT, raw STRING) USING DELTA")
+    spark.sql("INSERT INTO soa_src VALUES (1, '7'), (2, 'bad')")
+    spark.sql("CREATE TABLE soa_t (value BIGINT) USING DELTA")
+    val query =
+      """WITH g AS (SELECT kind, SUM(CAST(raw AS INT)) AS s, COUNT(*) AS n FROM soa_src GROUP BY kind)
+        |SELECT s AS value FROM g WHERE kind = 1 UNION ALL SELECT n AS value FROM g WHERE kind = 2""".stripMargin
+    MvCommandHelper.withSessionConf(spark, Map(SQLConf.ANSI_ENABLED.key -> "true")) {
+      overwrite("soa_t", spark.sql(query), "true")
+      sameBag(spark.table("soa_t"), spark.sql("SELECT 7L AS value UNION ALL SELECT 1L AS value"))
+    }
+  }
+
+  it("stages one shared group under legacy casts without widening a throwing expression") {
+    spark.sql("CREATE TABLE sol_src (kind INT, raw STRING) USING DELTA")
+    spark.sql("INSERT INTO sol_src VALUES (1, '7'), (2, 'bad')")
+    def query(input: String, projection: String) = spark.sql(
+      s"""WITH g AS (SELECT kind, SUM($input) AS s, COUNT(*) AS n FROM sol_src GROUP BY kind)
+         |SELECT s AS v FROM g WHERE kind = 1 UNION ALL SELECT $projection AS v FROM g WHERE kind = 2""".stripMargin
+    )
+    def stagingJobs(frame: DataFrame): Int = {
+      val sc   = spark.sparkContext
+      val jobs = new AtomicLong()
+      val listener = new SparkListener {
+        override def onJobStart(event: SparkListenerJobStart): Unit =
+          if (event.stageInfos.exists(_.name.contains("SharedCtes.scala"))) jobs.incrementAndGet()
+      }
+      OpenIvmCostCountBus.drain(sc)
+      sc.addSparkListener(listener)
+      try {
+        SharedCtes.withShared(frame) { staged =>
+          OpenIvmCostCountBus.drain(sc)
+          val count = jobs.get().toInt
+          sameBag(staged, frame)
+          count
+        }
+      } finally sc.removeSparkListener(listener)
+    }
+    MvCommandHelper.withSessionConf(spark, Map(SQLConf.ANSI_ENABLED.key -> "false")) {
+      val cast   = "CAST(raw AS INT)"
+      val shared = stagingJobs(query(cast, "s"))
+      shared should be > 0
+      stagingJobs(query(cast, "n")) shouldBe shared
+      val partial = "IF(raw = 'bad', CAST(raise_error('unused group') AS INT), CAST(raw AS INT))"
+      stagingJobs(query(partial, "n")) shouldBe 0
+    }
+  }
+
   it("evaluates only the columns that readers of nested shared CTEs read") {
     spark.sql(
       "CREATE TABLE son_src USING DELTA AS SELECT id AS k, concat('v', CAST(id AS STRING)) AS v FROM range(100)"
