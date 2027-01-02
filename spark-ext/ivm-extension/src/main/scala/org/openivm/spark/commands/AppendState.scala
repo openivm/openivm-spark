@@ -693,10 +693,11 @@ private[commands] object AppendState extends Logging {
     val distance = value.cast("double") - lit(if (median.isNullAt(0)) 0d else median.getDouble(0))
     val found = rows
       .groupBy((signum(distance) * floor(log2(abs(distance) + 1) * MaxRanges)).as("bucket"))
-      .agg(min(value), max(value))
+      .agg(min(value).as("lo"), max(value).as("hi"))
+      .select("lo", "hi")
       .collect()
-    val (none, held) = found.partition(_.isNullAt(1))
-    val spans        = held.map(r => (r.getAs[Number](1).longValue, r.getAs[Number](2).longValue)).sorted
+    val (none, held) = found.partition(_.isNullAt(0))
+    val spans        = held.map(r => (r.getAs[Number](0).longValue, r.getAs[Number](1).longValue)).sorted
     val splits =
       spans.indices.drop(1).sortBy(i => BigInt(spans(i - 1)._2) - spans(i)._1).take(MaxRanges - 1).toSet
     val ranges = spans.indices.foldLeft(Vector.empty[(Long, Long)]) { (done, i) =>

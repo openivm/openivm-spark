@@ -192,15 +192,17 @@ private[commands] object RecomputeDiff {
       sum(when(weight > 0, 1L).otherwise(0L)).as(NewRows),
       sum(when(weight < 0, 1L).otherwise(0L)).as(OldRows)
     )
-    // A floating-point column groups by its bits and keeps its value alongside.
-    val values = floating.toSeq.map(f => first(col(quote(f.name))).as(f.name))
+    val fields = schema.fields.toSeq.zipWithIndex
+    val values = fields.map { case (f, i) =>
+      val input = col(quote(f.name))
+      (if (floating.contains(f)) first(input) else input).as(s"openivm_diff_value_$i")
+    }
     signed
       .groupBy(keys: _*)
       .agg(counts.head, counts.tail ++ values: _*)
       .where(col(NewRows) =!= col(OldRows))
-      .select(schema.fields.toSeq.map { f =>
-        if (floating.contains(f)) col(quote(f.name))
-        else col(quote(s"openivm_diff_key_${f.name}")).as(f.name)
+      .select(fields.map { case (f, i) =>
+        col(s"openivm_diff_value_$i").as(f.name)
       } ++ Seq(col(NewRows), col(OldRows)): _*)
   }
 
