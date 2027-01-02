@@ -10,6 +10,7 @@ import org.openivm.spark.common.{
   RefreshPolicy,
   RefreshProfileCatalog,
   RefreshTypeCode,
+  RetainedDeltaRows,
   SqlSettingsDigestInput
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -426,6 +427,50 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
       }
       meta(view.name) shouldBe before
       mvDataVersion(view.name) shouldBe before.lastVersion
+    }
+  }
+
+  it("recovers a subscription interrupted after publishing its upgraded clock") {
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.CatalogBackendKey -> "delta")) {
+      val src = "lfr_clock_resume_src"
+      sql(
+        s"CREATE TABLE $src (k INT, t TIMESTAMP) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+      )
+      sql(s"INSERT INTO $src VALUES (1, timestamp'2026-01-01 01:00:00')")
+      val query = s"SELECT k, to_date(t) AS d FROM $src"
+      val input = " WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+      val view  = View("lfr_clock_resume", "INCREMENTAL STRICT", query + input, subscribed = true)
+      MvCommandHelper.withSessionConf(spark, Map(FeatureGate.ClockWindowEnabledKey -> "false")) {
+        ClockedCdf.legacySettingsForTesting.withValue(true)(view.create())
+      }
+      val before = meta(view.name)
+      before.properties(ClockedCdf.Property) should include(":effective:")
+      val source = before.sourceTables.head
+      def cursor = CdfWatermarkCatalog.get(spark, view.name, source)
+      def pending = RetainedDeltaRows.pending(spark, view.name)
+      val consumed = cursor
+      sql(s"INSERT INTO $src VALUES (2, timestamp'2026-01-01 03:00:00')")
+      val head = DeltaTableVersion.requireLatest(spark, src)
+
+      val interrupted = intercept[IllegalStateException] {
+        CommandConcurrencyInjection.afterCatalogAdvance.withValue(
+          Some(() => throw new IllegalStateException("interrupted after catalog advance"))
+        )(sql(view.refresh).collect())
+      }
+      interrupted.getMessage should include("interrupted after catalog advance")
+      val published = meta(view.name)
+      published.properties(ClockedCdf.Property) should include(":semantic:")
+      published.changeWatermarks(source) shouldBe ChangeWatermark.DeltaVersion(head)
+      published.lastVersion should be > before.lastVersion
+      cursor shouldBe consumed
+      pending shouldBe defined
+
+      sql(view.refresh).collect()
+      mvDataVersion(view.name) shouldBe published.lastVersion
+      meta(view.name).properties(ClockedCdf.Property) shouldBe published.properties(ClockedCdf.Property)
+      cursor shouldBe Some(head)
+      pending shouldBe None
+      assertMvCorrect(view.name, query)
     }
   }
 
