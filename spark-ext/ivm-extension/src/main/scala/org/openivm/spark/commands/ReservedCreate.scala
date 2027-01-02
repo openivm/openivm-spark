@@ -360,14 +360,16 @@ private[commands] object ReservedCreate {
       val files  = filesPath(intent)
       val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
       if (fs.exists(marker) || fs.exists(files) || fs.exists(intent)) {
-        val first = head.deltaLog.getChanges(0L, failOnDataLoss = true).take(1).toList
+        val first = head.deltaLog.getChanges(0L, failOnDataLoss = false).take(1).toList
         val metadata = first.collect { case (0L, actions) =>
           actions.collect { case m: Metadata => m }
         }.flatten
         require(
           metadata.size == 1 && metadata.head.id == head.metadata.id &&
             metadata.head.configuration.get(CreateCommitReceipt.TokenKey).contains(token),
-          "Missing original registered CREATE generation; keeping its reservation"
+          s"Cannot verify the original Delta version zero at $path; the CREATE reservation is unchanged. " +
+            "Restore the original log from backup before retrying DROP. The current table ID alone " +
+            "does not identify the external reservation files."
         )
         val binding = metadata.head.configuration.getOrElse(
           Key,

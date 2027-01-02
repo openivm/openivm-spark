@@ -183,13 +183,18 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
       val intent = fs.pathToFile(files.head.getPath).toPath
       val seal   = Files.readAllBytes(intent)
       val other  = seal.updated(0, (seal.head ^ 1).toByte)
-      Files.write(intent, other)
+      def replaceIntent(bytes: Array[Byte]): Unit = {
+        val out = fs.create(files.head.getPath, true)
+        try out.write(bytes)
+        finally out.close()
+      }
+      replaceIntent(other)
       try {
         intercept[IllegalArgumentException](
           spark.sql(s"DROP MATERIALIZED VIEW $skipView").collect()
         ).getMessage should include("reservation changed before DROP")
         Files.readAllBytes(intent).toSeq shouldBe other.toSeq
-      } finally Files.write(intent, seal)
+      } finally replaceIntent(seal)
       spark.sql(s"DROP MATERIALIZED VIEW $skipView").collect()
       val corrected = skipQuery.replace("WHERE ok", "WHERE NOT ok")
       spark.sql(skipDdl.replace(skipQuery, corrected)).collect()

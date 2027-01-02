@@ -6720,8 +6720,10 @@ case class CreateMaterializedViewCommand(
       require(
         ReservedCreate.emptyTarget(spark, path) || DeltaTable.isDeltaTable(spark, dataLocation) ||
           (ifNotExists && ReservedCreate.retryable(spark, dataLocation)),
-        "Unmarked skipped-input CREATE location: data without a committed file inventory is not " +
-          "evidence of ownership. Its files were not modified."
+        s"Unmarked skipped-input CREATE location: $dataLocation. No files were modified. Stop all writers; " +
+          "only if no relation claims the location and no committed history was lost, move the entire " +
+          "uncommitted directory aside intact and retry the original CREATE. Otherwise use a fresh " +
+          "view name and location; do not delete individual files."
       )
     }
     if (!replacingTarget && archived.isEmpty && recovery.isEmpty && !skipCreate && !unfinishedDeclaration)
