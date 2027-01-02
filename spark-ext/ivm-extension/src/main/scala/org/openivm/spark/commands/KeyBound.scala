@@ -83,11 +83,16 @@ private[commands] object KeyBound {
       case _             => value
     }
     def long(v: Any): Long = v.asInstanceOf[Number].longValue()
-    val groups             = keys.groupBy(day.as("day")).agg(min(value), max(value)).limit(MaxRanges + 2).collect()
+    val groups = keys
+      .groupBy(day.as("day"))
+      .agg(min(value).as("lo"), max(value).as("hi"))
+      .select("lo", "hi")
+      .limit(MaxRanges + 2)
+      .collect()
     val (ranges, nulls) =
       if (groups.length <= MaxRanges + 1)
-        groups.filterNot(_.isNullAt(1)).map(r => r.get(1) -> r.get(2)).sortBy(r => long(r._1)).toSeq ->
-          groups.exists(_.isNullAt(1))
+        groups.filterNot(_.isNullAt(0)).map(r => r.get(0) -> r.get(1)).sortBy(r => long(r._1)).toSeq ->
+          groups.exists(_.isNullAt(0))
       else {
         val all = keys.agg(min(value), max(value), count(when(col(name).isNull, 1))).head()
         Seq(all.get(0) -> all.get(1)) -> (all.getLong(2) > 0L)

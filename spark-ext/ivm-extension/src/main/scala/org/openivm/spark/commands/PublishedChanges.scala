@@ -240,7 +240,7 @@ private[commands] object PublishedChanges {
               // Without deletion vectors, rewrite only files holding the requested copies, not the whole table.
               val counts = observed("publish_read") {
                 ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(selected.queryExecution.analyzed)) {
-                  selected.groupBy(col(File)).count().collect()
+                  LocatedReplace.countsByFile(selected).collect()
                 }
               }
               if (counts.iterator.map(_.getLong(1)).sum != stats.getLong(1)) throw new MissingPublishedCopies

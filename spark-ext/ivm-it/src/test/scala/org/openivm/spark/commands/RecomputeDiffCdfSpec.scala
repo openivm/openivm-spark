@@ -81,6 +81,23 @@ class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfM
     sources.foreach { case (name, _) => refreshMv(s"${p}_$name") }
   }
 
+  it("keeps changed tuples and their day bounds when Dataset grouping columns are omitted") {
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.retainGroupColumns" -> "false")) {
+      val prior = sql("SELECT * FROM VALUES (1,'a'),(1,'a'),(2,NULL) AS t(k,v)")
+      val fresh = sql("SELECT * FROM VALUES (1,'a'),(2,NULL),(3,'b'),(NULL,'missing') AS t(k,v)")
+      val bound = KeyBound.of(fresh, Seq("k")).head
+      bound.nulls shouldBe true
+      bound.ranges shouldBe Seq(1 -> 1, 2 -> 2, 3 -> 3)
+      val actual = RecomputeDiff.changes(fresh, prior, fresh.schema)
+      val expected = sql(
+        """SELECT * FROM VALUES (1,'a',1L,2L),(3,'b',1L,0L),(NULL,'missing',1L,0L)
+          |AS t(k,v,openivm_diff_new_rows,openivm_diff_old_rows)""".stripMargin
+      )
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
+    }
+  }
+
   Seq("clock", "projection").foreach { mode =>
     it(s"keeps large $mode inserts out of the delete join and commits duplicate images with the marker") {
       val name = s"mixed_$mode"

@@ -25,7 +25,7 @@ import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.DeltaFileOperations
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.metric.SQLMetrics
-import org.apache.spark.sql.functions.{array, col, explode, lit}
+import org.apache.spark.sql.functions.{array, col, count, explode, lit}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 
 /** Replaces stored rows whose positions a refresh already knows.
@@ -37,6 +37,9 @@ import org.apache.spark.sql.openivm.StreamingDatasetAccess
 private[commands] object LocatedReplace extends PredicateHelper {
   private[commands] val File     = "openivm_stored_file"
   private[commands] val Position = "openivm_stored_position"
+
+  def countsByFile(rows: DataFrame): DataFrame =
+    rows.groupBy(col(File)).agg(col(File).as("path"), count(lit(1)).as("copies")).select("path", "copies")
 
   // The stored rows of the keys are kept beside the recomputed ones, and the file list is collected on the driver.
   // Beyond these sizes the scans are a small part of a MERGE that rewrites its files. Deletion vectors remove rows by
@@ -359,7 +362,7 @@ private[commands] object LocatedReplace extends PredicateHelper {
       if (count == 0L) Nil else Seq(files.headOption.filter(_.numPhysicalRecords.exists(_ >= count)).map(_ -> count))
     } else {
       val byName = DMLWithDeletionVectorsHelper.generateCandidateFileMap(log.dataPath, files)
-      val counts = removed.groupBy(col(File)).count().limit((MaxFiles + 1).toInt).collect().toSeq
+      val counts = countsByFile(removed).limit((MaxFiles + 1).toInt).collect().toSeq
       if (counts.size > MaxFiles) return None
       counts.map { row =>
         val file = byName.get(DeltaFileOperations.absolutePath(log.dataPath.toString, row.getString(0)).toString)
