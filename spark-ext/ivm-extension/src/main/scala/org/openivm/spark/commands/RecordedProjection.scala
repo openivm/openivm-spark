@@ -208,13 +208,13 @@ private[commands] object RecordedProjection {
     if (!meta.usesBackingDataTable) None
     else
       Try {
-        val log        = DeltaLog.forTable(spark, new Path(meta.location))
-        val stored     = restoring.fold(StatementSnapshots.latest(log))(StatementSnapshots.version(log, _)).metadata.schema
-        val public     = MvCommandHelper.sqlIdent(name)
-        val visible    = StatementRelations.tables(spark, Seq(public), live = false)(public).schema
-        val ranked     = rankedColumns(definition, meta, visible, stored)
-        val drifted    = retypedColumns(meta, visible, stored, ranked.keySet)
-        val summed     = integralSums(stored)
+        val log     = DeltaLog.forTable(spark, new Path(meta.location))
+        val stored  = restoring.fold(StatementSnapshots.latest(log))(StatementSnapshots.version(log, _)).metadata.schema
+        val public  = MvCommandHelper.sqlIdent(name)
+        val visible = StatementRelations.tables(spark, Seq(public), live = false)(public).schema
+        val ranked  = rankedColumns(definition, meta, visible, stored)
+        val drifted = retypedColumns(meta, visible, stored, ranked.keySet)
+        val summed  = integralSums(stored)
         val recorded   = meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, "")
         val key        = Seq(meta.location, meta.querySql, recorded, stored.json)
         lazy val wraps = wrapsDoubleAverage(meta, definition)
