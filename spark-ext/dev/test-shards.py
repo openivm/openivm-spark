@@ -10,7 +10,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 
 
-MODULES = ("ivm-executor", "ivm-common", "ivm-compiler", "ivm-extension", "ivm-it")
+MODULES = ("ivm-executor", "ivm-common", "ivm-compiler", "ivm-extension", "ivm-autoscaler", "ivm-it")
 
 
 def reports(root):

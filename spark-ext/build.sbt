@@ -1,7 +1,8 @@
-// build.sbt — root project aggregates 5 sub-modules.
+// build.sbt — root project aggregates 6 sub-modules.
 //
 // Module dependency graph:
 //   ivm-it -> ivm-extension -> ivm-compiler -> ivm-common -> ivm-executor
+//   ivm-autoscaler stands alone
 //
 // Cross-module test inheritance via `compile->compile;test->test`.
 //
@@ -37,7 +38,7 @@ Global / concurrentRestrictions := Seq(
 )
 
 lazy val root = (project in file("."))
-  .aggregate(ivmExecutor, ivmCommon, ivmCompiler, ivmExtension, ivmIt)
+  .aggregate(ivmExecutor, ivmCommon, ivmCompiler, ivmExtension, ivmAutoscaler, ivmIt)
   .settings(
     name           := "openivm-spark",
     publish / skip := true,
@@ -47,6 +48,7 @@ lazy val root = (project in file("."))
         (ivmCommon / Test / definedTests).value,
         (ivmCompiler / Test / definedTests).value,
         (ivmExtension / Test / definedTests).value,
+        (ivmAutoscaler / Test / definedTests).value,
         (ivmIt / Test / definedTests).value
       ).flatten.map(_.name).distinct.sorted
       val output = target.value / "test-inventory" / s"${runtimeTarget.id}.txt"
@@ -113,6 +115,13 @@ lazy val ivmExtension = (project in file("ivm-extension"))
       }
     }.taskValue
   )
+
+// A JAR of its own: it needs nothing but Spark, and the engine's JAR stays the same with and without it.
+lazy val ivmAutoscaler = (project in file("ivm-autoscaler"))
+  .settings(moduleName := "openivm-spark-autoscaler")
+  .settings(commonSettings: _*)
+  .settings(libraryDependencies ++= Dependencies.autoscaler)
+  .settings(publish / skip := true)
 
 lazy val ivmIt = (project in file("ivm-it"))
   .dependsOn(ivmExtension % "compile->compile;test->test")

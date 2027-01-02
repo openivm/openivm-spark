@@ -27,5 +27,6 @@ object Dependencies {
   val compiler = Seq(sparkSql, sparkCat, slf4j, collectionCompat, scalaTest, scalaMock)
   val extension =
     Seq(sparkCore, sparkSql, sparkCat, sparkHive, delta, antlr, slf4j, collectionCompat, scalaTest, scalaMock)
-  val it = Seq(sparkCore, sparkSql, sparkCat, sparkHive, delta, collectionCompat, scalaTest)
+  val autoscaler = Seq(sparkCore, sparkSql, sparkCat, scalaTest)
+  val it         = Seq(sparkCore, sparkSql, sparkCat, sparkHive, delta, collectionCompat, scalaTest)
 }
