@@ -159,6 +159,58 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
     assertMvCorrect("swi_evolve_mv", "SELECT * FROM VALUES (1,1,2) v(k,t,v)")
   }
 
+  it("does not choose another winner after a saved ordering field is dropped or renamed") {
+    val mapped = "'delta.columnMapping.mode'='name', 'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5'"
+    for ((edit, i) <- Seq("DROP COLUMN v", "RENAME COLUMN v TO other").zipWithIndex) {
+      val source = s"swi_removed_$i"
+      val name   = s"swi_removed_mv_$i"
+      val body   = s"SELECT * FROM (SELECT *,ROW_NUMBER() OVER(PARTITION BY k ORDER BY t) rn FROM $source) r WHERE rn=1"
+      val declaration = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $name REFRESH POLICY INCREMENTAL STRICT AS $body"
+      sql(s"CREATE TABLE $source (k INT, t INT, v INT, label STRING) USING DELTA TBLPROPERTIES ($mapped)")
+      sql(s"INSERT INTO $source VALUES (1,1,1,'z'),(1,1,2,'a')")
+      sql(declaration)
+      def meta    = MvCatalog.lookupReadOnly(spark, TableIdentifier(name)).get
+      val before  = meta
+      val version = DeltaTableVersion.requireSnapshot(spark, before.location).version
+      assertMvCorrect(name, "SELECT 1 AS k, 1 AS t, 1 AS v, 'z' AS label, 1 AS rn")
+      sql(s"ALTER TABLE $source $edit")
+      sql(body).queryExecution.analyzed.resolved shouldBe true
+      intercept[IllegalArgumentException](sql(declaration).collect()).getMessage should include(
+        "Cannot reproduce the original STRICT window order"
+      )
+      val failed = intercept[Exception](sql(s"REFRESH MATERIALIZED VIEW $name").collect())
+      val reason = Iterator.iterate[Throwable](failed)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString(" ")
+      reason.toLowerCase(
+        java.util.Locale.ROOT
+      ) should fullyMatch regex "(?s).*(unresolved_column|schema|input_signature).*"
+      meta.querySql shouldBe before.querySql
+      meta.changeWatermarks shouldBe before.changeWatermarks
+      DeltaTableVersion.requireSnapshot(spark, before.location).version shouldBe version
+      assertMvCorrect(name, "SELECT 1 AS k, 1 AS t, 1 AS v, 'z' AS label, 1 AS rn")
+    }
+  }
+
+  it("preserves the stored MAP entry order through FULL policy and back to STRICT") {
+    val source = "swi_map_roundtrip"
+    val name   = "swi_map_roundtrip_mv"
+    sql(s"CREATE TABLE $source (k INT, t INT, m MAP<STRING,INT>) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1,1,map('b',2,'a',1)),(1,1,map('a',1,'b',2))")
+    def body(order: String) =
+      s"SELECT k,t,m FROM (SELECT *,ROW_NUMBER() OVER(PARTITION BY k ORDER BY $order) rn FROM $source) r WHERE rn=1"
+    val expected = body("t,sort_array(map_entries(m)),map_entries(m)")
+    sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS " + body("t"))
+    def meta   = MvCatalog.lookupReadOnly(spark, TableIdentifier(name)).get
+    val chosen = meta.querySql
+    assertMvCorrect(name, expected, arrayCols = Set("m"))
+    sql(s"ALTER MATERIALIZED VIEW $name SET REFRESH POLICY FULL")
+    sql(s"ALTER MATERIALIZED VIEW $name SET REFRESH POLICY INCREMENTAL STRICT")
+    meta.querySql shouldBe chosen
+    meta.refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+    sql(s"INSERT INTO $source VALUES (1,0,map('c',3)),(2,1,map('z',0))")
+    sql(s"REFRESH MATERIALIZED VIEW $name")
+    assertMvCorrect(name, expected, arrayCols = Set("m"))
+  }
+
   it("does not evaluate a pruned ANSI cast just to choose among peers") {
     sql("CREATE TABLE swi_dead (k INT, t INT, v INT) USING DELTA")
     sql("INSERT INTO swi_dead VALUES (1,1,4),(1,1,2)")

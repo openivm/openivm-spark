@@ -5,7 +5,12 @@ import org.openivm.spark.analyzer.SparkStrategyCompat
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.SparkPlan
-import org.openivm.spark.common.{ChangePropagationFactory, ExactDecimalAverage, FloatingPointBits, SnapshotReplayPartitions}
+import org.openivm.spark.common.{
+  ChangePropagationFactory,
+  ExactDecimalAverage,
+  FloatingPointBits,
+  SnapshotReplayPartitions
+}
 
 /**
  * Entry point wired into Spark via `spark.sql.extensions`.
