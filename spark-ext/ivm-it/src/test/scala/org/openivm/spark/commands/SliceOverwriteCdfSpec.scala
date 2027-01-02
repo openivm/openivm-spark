@@ -172,6 +172,24 @@ class SliceOverwriteCdfSpec extends IvmParitySpecBase("slice-overwrite-cdf") wit
     finally spark.conf.unset(ansi)
     sameBag(spark.table("sou_t"), spark.sql(query))
   }
+  it("evaluates a shared CTE column only on the branches that demand it") {
+    spark.sql("CREATE TABLE sob_src (k INT, v STRING) USING DELTA")
+    spark.sql("INSERT INTO sob_src VALUES (1, '7'), (2, 'bad'), (2, 'bad')")
+    MvCommandHelper.withSessionConf(spark, Map(SQLConf.ANSI_ENABLED.key -> "true")) {
+      val joined = "SELECT a.k, CAST(a.v AS INT) AS n FROM sob_src a JOIN sob_src b ON a.k = b.k"
+      for (definitions <- Seq(s"j AS ($joined)", s"base AS ($joined), j AS (SELECT k AS k, n AS n FROM base)")) {
+        val query = spark.sql(
+          s"WITH $definitions SELECT k, n FROM j WHERE k = 1 UNION ALL SELECT k, 0 AS n FROM j WHERE k = 2"
+        )
+        val expected = Seq((1, 7), (2, 0), (2, 0), (2, 0), (2, 0))
+        def bag(rows: DataFrame): Seq[(Int, Int)] =
+          rows.collect().toSeq.map(r => (r.getInt(0), r.getInt(1))).sorted
+        bag(query) shouldBe expected
+        SharedCtes.withShared(query)(bag) shouldBe expected
+      }
+    }
+  }
+
   it("evaluates only the columns that readers of nested shared CTEs read") {
     spark.sql(
       "CREATE TABLE son_src USING DELTA AS SELECT id AS k, concat('v', CAST(id AS STRING)) AS v FROM range(100)"
