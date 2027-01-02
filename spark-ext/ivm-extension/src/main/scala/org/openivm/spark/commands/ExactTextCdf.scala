@@ -116,6 +116,9 @@ private[commands] object ExactTextCdf {
   )
   private val verified = ConcurrentHashMap.newKeySet[Key]()
 
+  /** What the `stored_rows_proof` step reports for rows left unproven by a refresh that applies nothing to them. */
+  val Deferred: String = "outcome=deferred;reason=no_changed_rows"
+
   /** The rows a view stores at `version` are not the rows its definition gives at the input versions its last
     * refresh recorded, such as rows an earlier build derived differently (#363). Raised before any write.
     */
@@ -454,7 +457,8 @@ private[commands] object ExactTextCdf {
         query: LogicalPlan,
         view: String,
         batches: Seq[CdfChangeBatch],
-        targetVersion: Long = meta.lastVersion
+        targetVersion: Long = meta.lastVersion,
+        deferrable: => Boolean = false
     ): String = {
       val changed = batches.map(b => source(b).name -> b.startVersionExclusive).toMap
       require(changed.size == batches.size, "Duplicate CDF text input range")
@@ -474,16 +478,22 @@ private[commands] object ExactTextCdf {
           "CDF text input does not match the collected watermark"
         )
       }
-      verify(spark, query, targetVersion, quiet ++ changed)
+      verify(spark, query, targetVersion, quiet ++ changed, deferrable)
     }
 
     /** Proves that `targetVersion` of the view's table holds the rows its definition gives at `versions` of its inputs
       * (#363), and returns how, as the refresh profile's `stored_rows_proof` step reports it: the cut is the one CREATE
       * loaded; this driver, or a refresh of this build, already proved that version or an earlier one whose rows it
       * still holds; or the stored rows were compared with the definition's. Raises [[StoredRowsChanged]] before any
-      * write when they differ.
+      * write when they differ. A `deferrable` comparison is left, as [[Deferred]], to a later refresh.
       */
-    def verify(spark: SparkSession, query: LogicalPlan, targetVersion: Long, versions: Map[String, Long]): String = {
+    def verify(
+        spark: SparkSession,
+        query: LogicalPlan,
+        targetVersion: Long,
+        versions: Map[String, Long],
+        deferrable: => Boolean = false
+    ): String = {
       signed(spark)
       require(
         versions.keySet == inputs.keySet && versions.forall { case (name, v) =>
@@ -515,6 +525,7 @@ private[commands] object ExactTextCdf {
           return s"outcome=reused;from=recorded;version=$version"
         case None => ()
       }
+      if (deferrable) return Deferred
       val rows = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = targetVersion))
       // Spark adds the values of a FLOAT or DOUBLE SUM or AVG in no fixed order, so CREATE, a refresh that sums a
       // changed group again and this derivation can each store other last digits (#563). Such a value of a group of n

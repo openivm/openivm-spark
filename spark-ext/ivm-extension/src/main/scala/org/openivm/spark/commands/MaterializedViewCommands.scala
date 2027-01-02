@@ -11947,12 +11947,14 @@ case class RefreshMaterializedViewCommand(
       // there are lost history: AUTO and INCREMENTAL rebuild the view from current snapshots, and INCREMENTAL STRICT
       // refuses that recompute (#413).
       var unreadableCut = Map.empty[String, String]
-      def proveTextCut(batches: Seq[CdfChangeBatch]): Unit = {
-        try
-          profile.timeObservedStepWith("stored_rows_proof", "") {
-            directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, batches, textTargetVersion)
+      var proofDeferred = false
+      def proveTextCut(batches: Seq[CdfChangeBatch], deferrable: => Boolean = false): Unit = {
+        try {
+          val proof = profile.timeObservedStepWith("stored_rows_proof", "") {
+            directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, batches, textTargetVersion, deferrable)
           }(identity)
-        catch {
+          proofDeferred = proof == ExactTextCdf.Deferred
+        } catch {
           // A column the view reads changed type or name since that cut, so its rows cannot be read there. The source
           // fingerprint check below refuses the refresh; REFRESH ... FULL or a switch to FULL rebuilds it (#476).
           case _: CdfCreateSnapshots.SchemaChanged => ()
@@ -12495,8 +12497,18 @@ case class RefreshMaterializedViewCommand(
             source -> (if (rewrittenHistory.contains(source)) "source_identity_changed (source_history_changed)"
                        else s"source_identity_changed (${identityChange(source)})")
           }
+      // Inputs that only took maintenance or empty commits leave nothing to apply, so a comparison of the stored rows
+      // waits for the first refresh that builds on them.
+      def appliesNothing: Boolean =
+        provesTextCut && FeatureGate.noopFastExitEnabled(spark) && stateLag.isEmpty && !sqlSettingsChanged &&
+          meta.refreshType != RefreshTypeCode.FullRefresh && cdfChangeBatches.size == changeBatches.size &&
+          checkedCdf.appends.isEmpty && replacedSources.isEmpty && connectedReplacements.isEmpty &&
+          (maintenanceOnly || cdfChangeBatches.groupBy(_.baseTable).forall { case (source, batches) =>
+            Try(classifyCommits(source, batches.map(_.startVersionExclusive).min)).toOption.contains(BatchVerdict.Noop)
+          })
       // A view that rebuilds from current snapshots needs no proof of its rows at a cut whose history is gone (#413).
-      if ((provesTextCut || exactDecimals && provesCut) && lostHistory.isEmpty) proveTextCut(cdfChangeBatches)
+      if ((provesTextCut || exactDecimals && provesCut) && lostHistory.isEmpty)
+        proveTextCut(cdfChangeBatches, deferrable = appliesNothing)
       val cdfRebaselineReasons: Map[String, String] = storedRowsChanged ++ unreadableCut ++ lostHistory
       def refuseLostHistory(input: String, error: Throwable): Nothing = {
         decisionReason = Some("cdf_rebaseline")
@@ -12699,7 +12711,8 @@ case class RefreshMaterializedViewCommand(
             .getOrElse(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed)
       )
       // Proven before the rebaseline decision, above.
-      val textCut          = if (provesTextCut && cdfRebaselineReasons.isEmpty) Some(directTextCut) else None
+      val textCut =
+        if (provesTextCut && !proofDeferred && cdfRebaselineReasons.isEmpty) Some(directTextCut) else None
       lazy val textSchemas = ClockedCdf.projectedSchemas(spark, scopeQuery, meta.sourceTables)
       def preparedChanges(batch: CdfChangeBatch): Option[DataFrame] = textCut
         .map { cut =>
@@ -12836,7 +12849,8 @@ case class RefreshMaterializedViewCommand(
         else Some(present)
       }
       val noWriteOutcome =
-        if (checkedUnionAppends.nonEmpty) None // These bounded CDF ranges contain inserts.
+        if (proofDeferred) Some("noop_fast_exit")
+        else if (checkedUnionAppends.nonEmpty) None // These bounded CDF ranges contain inserts.
         else if (
           canConsumeCdfWithoutWrite && FeatureGate.noopFastExitEnabled(spark) &&
           cdfBatchVerdicts.values.forall(_ == BatchVerdict.Noop)

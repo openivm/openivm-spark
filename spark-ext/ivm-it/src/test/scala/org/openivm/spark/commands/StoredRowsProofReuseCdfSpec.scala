@@ -309,4 +309,57 @@ class StoredRowsProofReuseCdfSpec extends IvmParitySpecBase("stored-rows-proof-r
     refresh(view)._3 should startWith("outcome=reused;from=recorded")
     assertMvCorrect(view, changed)
   }
+
+  it("leaves the comparison to the first refresh that applies rows, which still finds rows that are wrong") {
+    val (src, dim)           = ("pru_idle_src", "pru_idle_dim")
+    val (strict, auto, join) = ("pru_idle_strict", "pru_idle_auto", "pru_idle_join")
+    val joined               = s"SELECT s.id AS dim_key, s.name, s.g, d.label FROM $src s LEFT JOIN $dim d ON s.g = d.g"
+    seed(src, 50)
+    sql(s"CREATE TABLE $dim (g STRING, label STRING) USING DELTA")
+    (1 to 2).foreach(n => sql(s"INSERT INTO $dim VALUES ('g$n', 'l$n')"))
+    create(strict, "INCREMENTAL STRICT", aggregate(src))
+    create(auto, "AUTO", aggregate(src))
+    create(join, "INCREMENTAL STRICT", joined)
+    val views = Seq(strict, auto, join)
+    def idle(): Unit = {
+      val before = DeltaLog.forTable(spark, ident(src)).update().version
+      change(src)
+      views.foreach(refresh(_)._1 shouldBe "incremental_executed")
+      sql(s"OPTIMIZE $src").collect()
+      DeltaLog.forTable(spark, ident(src)).update().version shouldBe before + 2
+    }
+    def idleProof(view: String): String = {
+      val version             = backingVersion(view)
+      val (outcome, _, proof) = refresh(view)
+      outcome should not be "incremental_executed"
+      backingVersion(view) shouldBe version
+      proof
+    }
+    idle()
+    newDriver()
+    views.foreach(idleProof(_) should startWith("outcome=reused;from=recorded"))
+    newDriver()
+    change(src)
+    views.foreach(refresh(_)._3 should startWith("outcome=reused;from=recorded"))
+
+    idle()
+    Seq(strict, auto).foreach(rounded(_, src))
+    withBuild("replaced") {
+      newDriver()
+      views.foreach(idleProof(_) shouldBe ExactTextCdf.Deferred)
+      change(src)
+      def refused(): Unit = {
+        val before = (backingVersion(strict), meta(strict))
+        intercept[AnalysisException](refresh(strict)).getMessage should include("historical CDF text cut")
+        (backingVersion(strict), meta(strict)) shouldBe before
+      }
+      refused()
+      newDriver()
+      refused()
+      refresh(auto) shouldBe (("full_refresh_executed", "cdf_rebaseline", "failed"))
+      proved(join)
+      assertMvCorrect(auto, aggregate(src))
+      assertMvCorrect(join, joined)
+    }
+  }
 }
