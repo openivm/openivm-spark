@@ -121,6 +121,8 @@ class OrdinalSuffixCdfSpec extends IvmParitySpecBase("ordinal-suffix") with CdfM
     sql(s"INSERT INTO $src VALUES (1,'',2,2,25)")
     refreshMv(mv)
     assertMvCorrect(mv, oracle)
+    sql(s"REFRESH MATERIALIZED VIEW $mv FULL")
+    assertMvCorrect(mv, oracle)
     sql(s"DELETE FROM $src WHERE tag IS NULL")
     refreshMv(mv)
     assertMvCorrect(mv, oracle)

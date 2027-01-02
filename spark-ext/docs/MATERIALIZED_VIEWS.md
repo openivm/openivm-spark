@@ -1138,6 +1138,13 @@ than force a cast that one reader would not evaluate. A declared but otherwise
 unread identity does not enter a new order. If the
 remaining terms do not determine the result for **every** reader, STRICT refuses.
 
+For a global `ROW_NUMBER` beside a partitioned window, a scoped refresh must
+also be able to renumber its stored rows. When an unrelated measure would
+require a raw-bit tie-breaker, a new view can instead complete the order with
+plain columns of a proven, exactly sortable key. For a grouped join that key
+can include columns from **both** sides. The authored sort terms still come
+first, and a restated CREATE keeps its saved choice.
+
 Completing the order selects one result the authored query already permits.
 Rows identical in every observable field are interchangeable.
 The registered query includes the tie-breaker, so refresh
