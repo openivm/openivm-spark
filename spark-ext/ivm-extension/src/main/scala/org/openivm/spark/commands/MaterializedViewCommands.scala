@@ -17081,7 +17081,7 @@ case class RefreshMaterializedViewCommand(
         materializedWindowAffectedView = None
       }
 
-      val registeredLogPresence = scala.collection.mutable.Map.empty[String, Boolean]
+      val registeredLogPresence = scala.collection.mutable.Map.empty[String, CdfChangeAvailability.PresenceCheck]
       val recomputed = CommandLocalState.withDmlBypassOrRecompute(reason => executeFull(reason)) {
         try {
           // Register a delta temp view for every source table.  Tables that have
@@ -17155,7 +17155,7 @@ case class RefreshMaterializedViewCommand(
                                 end   <- feedEnds.get(qualTable)
                                 if end.version == batch.endVersionInclusive && end.metadata.id == proof.tableId &&
                                   end.deltaLog.dataPath.toString == proof.dataPath
-                              } registeredLogPresence(qualTable) = proof.hasRows
+                              } registeredLogPresence(qualTable) = proof
                             }
                         case _ =>
                           val sql = propagation.registerSourceDeltaView(
@@ -17294,7 +17294,7 @@ case class RefreshMaterializedViewCommand(
                   )
               val unresolved = Vector.newBuilder[String]
               val knownPresent = meta.sourceTables.exists { qualTable =>
-                val fromLog = registeredLogPresence.get(qualTable)
+                val fromLog = registeredLogPresence.get(qualTable).flatMap(_.hasRows())
                 val presence = fromLog.orElse {
                   if (useStageStats)
                     StagingDeltaView.sourceHasRowsFromStats(spark, byTable.getOrElse(qualTable, Seq.empty))

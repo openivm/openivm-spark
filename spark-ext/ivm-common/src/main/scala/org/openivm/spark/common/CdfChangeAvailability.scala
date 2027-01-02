@@ -167,13 +167,13 @@ object CdfChangeAvailability {
     )().left.toOption.map(_.detail)
 
   private[spark] final case class ProvenAppend(dataPath: String, tableId: String)
-  private[spark] final case class ProvenPresence(dataPath: String, tableId: String, hasRows: Boolean)
+  private[spark] final case class PresenceCheck(dataPath: String, tableId: String, hasRows: () => Option[Boolean])
   private[spark] final case class Checked(
       reasons: Map[String, String],
       appends: Map[String, ProvenAppend],
-      presence: Map[CdfChangeBatch, ProvenPresence] = Map.empty
+      presence: Map[CdfChangeBatch, PresenceCheck] = Map.empty
   )
-  private final case class Proofs(append: Option[ProvenAppend], presence: Option[ProvenPresence])
+  private final case class Proofs(append: Option[ProvenAppend], presence: Option[PresenceCheck])
 
   /** Why a range's change rows cannot be applied to rows read at its start. */
   private final case class Gap(code: String, detail: String) {
@@ -209,7 +209,7 @@ object CdfChangeAvailability {
   ): Checked = {
     val reasons  = Map.newBuilder[String, String]
     val appends  = Map.newBuilder[String, ProvenAppend]
-    val presence = Map.newBuilder[CdfChangeBatch, ProvenPresence]
+    val presence = Map.newBuilder[CdfChangeBatch, PresenceCheck]
     batches.groupBy(_.baseTable).toSeq.grouped(ProbeParallelism).foreach { group =>
       val checks = group.map { case (source, sourceBatches) =>
         val result =
@@ -430,7 +430,10 @@ object CdfChangeAvailability {
               else None
             val presence =
               if (logRead || diffed || snapshot.version != endVersionInclusive || metadataChanges.nonEmpty) None
-              else signedRowPresence(range).map(ProvenPresence(deltaLog.dataPath.toString, tableId, _))
+              else
+                Some(
+                  PresenceCheck(deltaLog.dataPath.toString, tableId, () => signedRowPresence(deltaLog, tableId, range))
+                )
             Right(Proofs(proof, presence))
           } else
             Left(
@@ -443,25 +446,41 @@ object CdfChangeAvailability {
     }
   }
 
-  private def signedRowPresence(commits: Vector[(Long, Vector[Action])]): Option[Boolean] = {
+  private def signedRowPresence(
+      log: DeltaLog,
+      tableId: String,
+      commits: Vector[(Long, Vector[Action])]
+  ): Option[Boolean] = {
     var balance = 0L
     var changed = false
+    val missing = Vector.newBuilder[String]
     for ((_, actions) <- commits) {
-      val operation = actions.collect { case info: CommitInfo => info.operation }
+      val info  = actions.collect { case i: CommitInfo => i }
+      val write = info.map(_.operation) == Seq("WRITE")
+      val overwrite = commits.size == 1 && write && info.head.operationParameters.get("mode").exists { mode =>
+        mode.stripPrefix("\"").stripSuffix("\"").equalsIgnoreCase("Overwrite")
+      }
       for (action <- actions) {
         val rows = action match {
           case _: CommitInfo => Some(0L)
           case file: AddFile if file.deletionVector == null =>
             if (!file.dataChange) Some(0L)
-            else if (operation == Seq("WRITE")) {
+            else if (write) {
               changed = true
-              Try(file.numLogicalRecords).toOption.flatten.filter(_ >= 0L)
+              DeltaCommitClassifier.numRecords(file.stats).filter(_ >= 0L)
             } else None
           case file: RemoveFile if file.deletionVector == null =>
             if (!file.dataChange) Some(0L)
-            else if (operation == Seq("WRITE")) {
+            else if (write) {
               changed = true
-              Try(file.numLogicalRecords).toOption.flatten.filter(_ >= 0L).map(-_)
+              val count = DeltaCommitClassifier.numRecords(file.stats).filter(_ >= 0L)
+              count.map(-_).orElse {
+                if (!overwrite) None
+                else {
+                  missing += file.path
+                  Some(0L)
+                }
+              }
             } else None
           case _ => None
         }
@@ -472,7 +491,41 @@ object CdfChangeAvailability {
       }
     }
     // Equal counts can still change values; a nonzero signed total survives image cancellation.
-    if (balance != 0L) Some(true) else if (!changed) Some(false) else None
+    if (!changed) Some(false)
+    else {
+      val paths = missing.result()
+      val net =
+        if (paths.isEmpty) Some(balance) else overwriteBalance(log, tableId, commits.head._1 - 1L, paths, balance)
+      net.filter(_ != 0L).map(_ => true)
+    }
+  }
+
+  private def overwriteBalance(
+      log: DeltaLog,
+      tableId: String,
+      version: Long,
+      paths: Vector[String],
+      balance: Long
+  ): Option[Long] = {
+    val wanted = paths.toSet
+    if (wanted.size != paths.size) return None
+    try {
+      val before = StatementSnapshots.at(log, version)
+      if (before.version != version || before.metadata.id != tableId) return None
+      // Delta's overwrite writer may drop stats from tombstones; the active AddFiles still carry them.
+      val files = before.allFiles.rdd.filter(file => wanted(file.path)).collect()
+      if (files.length != wanted.size || files.iterator.map(_.path).toSet != wanted) return None
+      files.foldLeft(Option(balance)) { (total, file) =>
+        for {
+          sum <- total
+          if file.deletionVector == null
+          n      <- DeltaCommitClassifier.numRecords(file.stats).filter(_ >= 0L)
+          result <- Try(Math.subtractExact(sum, n)).toOption
+        } yield result
+      }
+    } catch {
+      case NonFatal(error) if isChangeDataUnavailable(error) => None
+    }
   }
 
   /** Files Delta's change-feed reader opens for one commit, or the log reader of a log input when `logRead`. */

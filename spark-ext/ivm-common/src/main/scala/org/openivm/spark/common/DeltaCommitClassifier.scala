@@ -773,13 +773,13 @@ object DeltaCommitClassifier {
     (removed ++ added).exists(_.isEmpty) || removed.flatten.sum == added.flatten.sum
   }
 
-  private def numRecords(stats: String): Option[Long] =
+  private[spark] def numRecords(stats: String): Option[Long] =
     Option(stats).filter(_.nonEmpty).flatMap { json =>
       scala.util
         .Try(Option(JsonUtils.mapper.readTree(json).get("numRecords")))
         .toOption
         .flatten
-        .filter(_.isIntegralNumber)
+        .filter(n => n.isIntegralNumber && n.canConvertToLong)
         .map(_.asLong)
     }
 
