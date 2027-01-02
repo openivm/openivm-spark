@@ -2033,7 +2033,8 @@ private[commands] object DeltaInputs extends Logging {
       // How the cut replays each input, for state a clock-window view keeps of its whole reads.
       policies: Map[String, MaintainedReads.Policy] = Map.empty,
       preserveTarget: Boolean = false,
-      projectionOverwrite: Boolean = false
+      projectionOverwrite: Boolean = false,
+      appendFiles: Option[Map[String, DeltaSourceChanges.Plan]] = None
   )
 
   /** How a refresh read an input that a table replacement reset: as `feed`, the signed difference between the rows its
@@ -3664,6 +3665,12 @@ private[commands] object DeltaInputs extends Logging {
       reconcile,
       recoveryReason = if (resume) Some(DeltaInputRefresh.Resumed) else None,
       replaced = replaced,
+      appendFiles =
+        if (
+          recomputes && !resume && !sampleFull && !rewriteProjection &&
+          changes.values.forall(_.onlyNewFiles)
+        ) Some(changes)
+        else None,
       policies = old.map { case (name, p) =>
         name -> new MaintainedReads.Policy(
           p.rule.policy.mode,

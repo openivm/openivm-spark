@@ -178,7 +178,7 @@ class ClockWindowClockDeltaSkippedSpec extends IvmParitySpecBase("clock-window-c
     regional(feeds.refresh(view, hours(1, TM)))
     whole(feeds.refresh(view, hours(2, TM))) should include("decides no column")
     feeds.append(0, Seq(feeds.row(0, "april", hours(2.5, TM))))
-    regional(feeds.refresh(view, hours(3, TM)))
+    feeds.refresh(view, hours(3, TM)).keySet should contain("clock_window_range_expiry")
   }
 
   it("reads the rows accepted appends add from their commits, and writes nothing in a quiet part of an hour") {

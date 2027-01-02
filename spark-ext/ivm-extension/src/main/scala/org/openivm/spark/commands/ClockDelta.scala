@@ -6,11 +6,19 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.functions.{col, count, max, min, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
-import org.openivm.spark.common.{CdfChangeBatch, DeltaSourceChanges, DeltaTableVersion, MvMetadata, MvProjectionSource}
+import org.openivm.spark.common.{
+  CdfChangeBatch,
+  DeltaCommitClassifier,
+  DeltaSourceChanges,
+  DeltaTableVersion,
+  MvMetadata,
+  MvProjectionSource
+}
 
 import java.time.{LocalDate, ZoneOffset}
 import java.time.format.DateTimeFormatter
@@ -674,6 +682,146 @@ private[commands] object ClockDelta extends PredicateHelper {
     }
 
   private def quote(name: String): String = "`" + name.replace("`", "``") + "`"
+
+  /** A moving floor on the stored timestamp removes every copy below it. A moving ceiling admits the
+    * current cut above the old ceiling, including previously future rows. Only appended input rows
+    * can contribute inside the overlap, so these two insert bags are disjoint.
+    */
+  def expire(input: ClockedCdf.Inputs, shape: Shape, frozen: LogicalPlan, from: Long, to: Long): Boolean = {
+    val spark   = input.spark
+    val appends = input.appendFiles.getOrElse(return false)
+    if (
+      to <= from || !input.regional || !input.rowsProven || input.checkOutput ||
+      input.originalTables.nonEmpty || input.reconcileOwners || input.agedPrior.nonEmpty ||
+      frozen.exists(_.expressions.exists(SubqueryExpression.hasSubquery)) ||
+      !spark.sessionState.conf.getConf(DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_ENABLED)
+    ) return false
+    val head = input.calendarFeedTarget.getOrElse(return false)
+    if (head.version != input.meta.lastVersion || !ExactTextCdf.losslessGroupLoad(spark, frozen, head)) return false
+    val (key, lower, ceiling) = expiryBounds(spark, shape, from, to).getOrElse(return false)
+    if (!frozen.output.exists(a => a.exprId == key.exprId && a.name == key.name)) return false
+    val name    = quote(key.name)
+    val drivers = drivingInputs(shape, frozen).getOrElse(return false)
+    val active  = input.batches.map(b => b.baseTable -> b).toMap
+    if (active.size != input.batches.size || active.values.exists(!_.hasBaseline) || !active.keySet.subsetOf(drivers))
+      return false
+    val late = appendedRows(input, frozen, drivers, active, appends).getOrElse(return false)
+    val inserts = ceiling match {
+      case Some(old) =>
+        val fresh = input.pinned.initialRows(spark, frozen).where(s"$name > $old")
+        if (active.isEmpty) fresh else fresh.union(late.where(s"$name <= $old"))
+      case None => late
+    }
+    require(
+      DeltaTableVersion.requireLatest(spark, input.meta.location) == head.version,
+      "Clock-window target changed after its rows were proven"
+    )
+    // The insert bag lies outside the delete predicate. Delta must emit both sides in one CDF commit.
+    val settings = Map(
+      DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key    -> "true",
+      "spark.databricks.delta.replaceWhere.constraintCheck.enabled" -> "false"
+    )
+    MvCommandHelper.withSessionConf(spark, settings) {
+      inserts.write
+        .format("delta")
+        .mode("overwrite")
+        .option("replaceWhere", s"$name < $lower")
+        .option("partitionOverwriteMode", "static")
+        .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit))
+        .save(input.meta.location)
+    }
+    input.profile.appendStep("clock_window_region", s"range_expiry=$name", 0L)
+    input.profile.appendStep("clock_window_range_expiry", s"column=$name;inputs=${active.size}", 0L)
+    true
+  }
+
+  private def expiryBounds(
+      spark: SparkSession,
+      shape: Shape,
+      from: Long,
+      to: Long
+  ): Option[(Attribute, String, Option[String])] = {
+    val zone    = spark.sessionState.conf.sessionLocalTimeZone
+    var floor   = Option.empty[(Attribute, String)]
+    var ceiling = Option.empty[(Attribute, String)]
+    val sites   = shape.sites.iterator
+    while (sites.hasNext) {
+      val site   = sites.next()
+      val kind   = site.value.dataType
+      val before = valueAt(spark, site.value, zone, from).getOrElse(return None)
+      val after  = valueAt(spark, site.value, zone, to).getOrElse(return None)
+      if (!Try(same(before, after, kind)).getOrElse(false)) {
+        if (
+          !site.fact || !site.spine || kind != TimestampType || before == null || after == null ||
+          LessThan(Literal(before, kind), Literal(after, kind)).eval() != true
+        ) return None
+        site.compared match {
+          case Some((Ge, a: Attribute)) if floor.isEmpty && a.dataType == TimestampType =>
+            floor = Some(a -> sqlLiteral(Literal(after, kind)).getOrElse(return None))
+          case Some((Le, a: Attribute)) if ceiling.isEmpty && a.dataType == TimestampType =>
+            ceiling = Some(a -> sqlLiteral(Literal(before, kind)).getOrElse(return None))
+          case _ => return None
+        }
+      }
+    }
+    floor.collect { case (key, lower) if ceiling.forall(_._1.exprId == key.exprId) => (key, lower, ceiling.map(_._2)) }
+  }
+
+  private def drivingInputs(shape: Shape, frozen: LogicalPlan): Option[Set[String]] = {
+    // Substitute the feed on every driving branch, including empty branches. Never substitute a
+    // dimension, even if the same relation also appears on the preserved side of a join.
+    def driving(node: LogicalPlan): Option[Set[String]] = shape.sourceOf(node) match {
+      case Some(source) => Some(Set(source))
+      case None =>
+        node match {
+          case _: Project | _: Filter | _: SubqueryAlias | _: View => driving(node.children.head)
+          case u: Union if !u.byName && !u.allowMissingCol =>
+            val branches = u.children.map(driving)
+            if (branches.forall(_.isDefined)) Some(branches.flatten.flatten.toSet) else None
+          case j: Join if j.joinType == LeftOuter || j.joinType == Inner =>
+            driving(j.left)
+          case _ => None
+        }
+    }
+    driving(frozen).filterNot { drivers =>
+      shape.reads.exists(r => drivers(r.input) && !r.spine) ||
+      shape.pairs.exists { case (_, right) => right.exists(drivers) }
+    }
+  }
+
+  private def appendedRows(
+      input: ClockedCdf.Inputs,
+      frozen: LogicalPlan,
+      drivers: Set[String],
+      active: Map[String, CdfChangeBatch],
+      appends: Map[String, DeltaSourceChanges.Plan]
+  ): Option[DataFrame] = {
+    val spark   = input.spark
+    val sources = input.pinned.sources.filter(s => drivers(s.name))
+    if (sources.map(_.name).toSet != drivers || sources.exists(s => MvProjectionSource.isProjection(spark, s.name)))
+      return None
+    var cut = input.pinned
+    val it  = sources.iterator
+    while (it.hasNext) {
+      val source = it.next()
+      val table  = source.name
+      val rows = active.get(table) match {
+        case None =>
+          StreamingDatasetAccess.ofRows(
+            spark,
+            LocalRelation(
+              source.schema.fields.toSeq.map(f => AttributeReference(f.name, f.dataType, f.nullable, f.metadata)())
+            )
+          )
+        case Some(batch) =>
+          if (batch.endVersionInclusive != source.version) return None
+          val plan = appends.getOrElse(table, return None)
+          plan.read(spark, byteExact = true).drop("_change_type", "_commit_version", "_commit_timestamp")
+      }
+      cut = cut.withInput(table, () => rows)
+    }
+    Some(cut.initialRows(spark, frozen))
+  }
 
   /** The rows whose `row` lies between `lower` and `upper`, each with whether it is inclusive, or is null with `nulls`. */
   private def range(

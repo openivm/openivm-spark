@@ -1281,8 +1281,9 @@ private[commands] object ClockWindow extends PredicateHelper {
           write(spark, input.meta, rows, input.profile)
           val change = if (input.batches.isEmpty) "unchanged_source" else "changed_source"
           input.profile.appendStep(step, change, 0L)
-        case None if enabled && slideProjection(input) => ()
-        case None                                      => compare
+        case None if enabled && admission.delta.toOption.exists(ClockDelta.expire(input, _, frozen, from, micros)) => ()
+        case None if enabled && slideProjection(input)                                                             => ()
+        case None => compare
       }
     }
 

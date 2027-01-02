@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.{Instant, ZoneOffset}
@@ -67,6 +67,60 @@ class ClockWindowDeltaInputSpec extends IvmParitySpecBase("clock-window-delta-in
     refreshAt(view, query, T0.plusSeconds(86400L))
     sql(s"INSERT INTO $right VALUES (6, TIMESTAMP '2026-03-17 12:00:00', 'next_week', '202603')")
     refreshAt(view, query, T0.plusSeconds(8L * 86400L))
+  }
+
+  it("expires duplicate images and admits late and formerly future rows in one clock commit") {
+    val (left, right, view) = ("cwd_exp_l", "cwd_exp_r", "cwd_exp_mv")
+    seed(left, right)
+    sql(s"INSERT INTO $left VALUES (5, TIMESTAMP '2026-03-10 12:00:00', 'future', '202603')")
+    sql("CREATE TABLE cwd_labels (label INT) USING DELTA")
+    sql("INSERT INTO cwd_labels VALUES (3)")
+    val events = unionOf(
+      left,
+      right,
+      "t >= date_trunc('HOUR', current_timestamp()) - INTERVAL 12 HOURS AND t <= current_timestamp()"
+    )
+    val query = s"SELECT e.k, e.t AS event_time, d.label FROM ($events) e LEFT JOIN cwd_labels $log AS d ON e.k=d.label"
+    EvaluationClock.withFixedClock(T0) {
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+    }
+    val start = mvDataVersion(view)
+    sql(s"""INSERT INTO $right VALUES (6, TIMESTAMP '2026-03-10 10:30:00', 'late', '202603'),
+           |(6, TIMESTAMP '2026-03-10 10:30:00', 'late', '202603'),
+           |(7, TIMESTAMP '2026-03-10 13:30:00', 'fresh', '202603'),
+           |(8, TIMESTAMP '2026-03-10 01:59:59', 'expired', '202603'), (9, NULL, 'null', '202603'),
+           |(10, TIMESTAMP '2026-03-10 02:00:00', 'floor', '202603')""".stripMargin)
+    refreshAt(view, query, T0.plusSeconds(4L * 3600L))
+    mvDataVersion(view) shouldBe start + 1
+    val feed = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", start + 1)
+      .load(mvDataLocation(view))
+      .select("k", "_change_type")
+    val expected = sql(
+      "SELECT * FROM VALUES (2,'delete'),(2,'delete'),(5,'insert'),(6,'insert'),(6,'insert'),(7,'insert'),(10,'insert') AS c(k,op)"
+    )
+    feed.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(feed).count() shouldBe 0L
+    def expiries = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(view) && r.stepName == "clock_window_range_expiry")
+    expiries shouldBe 1
+    sql("INSERT INTO cwd_labels VALUES (6)")
+    refreshAt(view, query, T0.plusSeconds(5L * 3600L))
+    refreshAt(view, query, T0)
+    expiries shouldBe 1
+    val beforeRetry = mvDataVersion(view)
+    val at          = T0.plusSeconds(14L * 3600L)
+    intercept[IllegalStateException] {
+      CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("after range commit")) {
+        EvaluationClock.withFixedClock(at)(refreshMv(view))
+      }
+    }.getMessage should include("after range commit")
+    mvDataVersion(view) shouldBe beforeRetry + 1
+    refreshAt(view, query, at)
+    mvDataVersion(view) shouldBe beforeRetry + 1
   }
 
   it("binds an hour-exact CURRENT_TIMESTAMP window above a UNION ALL of log-mode reads") {
