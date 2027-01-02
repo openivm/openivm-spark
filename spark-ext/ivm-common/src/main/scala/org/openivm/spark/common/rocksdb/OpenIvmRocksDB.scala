@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import scala.jdk.CollectionConverters._
 import scala.collection.mutable
+import org.openivm.spark.common.StatementSnapshots
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 import org.slf4j.LoggerFactory
 
@@ -1616,7 +1617,12 @@ final class OpenIvmRocksDB(
     }
   }
 
-  def withBatch[A](f: WriteBatch => A): Long = withNativeHandle("with_batch") {
+  def withBatch[A](f: WriteBatch => A): Long = {
+    StatementSnapshots.writes()
+    withNativeHandle("with_batch")(writeBatch(f))
+  }
+
+  private def writeBatch[A](f: WriteBatch => A): Long = {
     resolveUnconfirmedManifest()
     resolveUncleanedCommit()
     val batch = new WriteBatch()

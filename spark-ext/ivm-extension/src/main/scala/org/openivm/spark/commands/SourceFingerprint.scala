@@ -40,6 +40,7 @@ import org.openivm.spark.common.{
   SourceColumns,
   StatementSnapshots
 }
+import org.openivm.spark.common.DeltaCommits._
 
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -72,7 +73,7 @@ private[commands] object SourceFingerprint {
     */
   def retyped(spark: SparkSession, meta: MvMetadata): Boolean =
     try {
-      val analyzed               = StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
+      val analyzed               = StatementSnapshots.plan(spark, meta.querySql)
       val (names, schemas, _, _) = MvCommandHelper.collectSourceSchemas(analyzed)
       val identities = MvCommandHelper.computeUpstreamMvByQual(spark, names).map { case (source, view) =>
         source -> MvCatalog.mvIdentity(view)
@@ -104,7 +105,7 @@ private[commands] object SourceFingerprint {
     try {
       def key(name: String) = MvCommandHelper.qualifiedSourceKey(spark, name)
       val read =
-        MvCommandHelper.collectSourceSchemas(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed)._1
+        MvCommandHelper.collectSourceSchemas(StatementSnapshots.plan(spark, meta.querySql))._1
       val upstreams = MvCommandHelper.readMvDependencyMap(meta.properties).toOption
       upstreams.nonEmpty && read.map(key).toSet == meta.sourceTables.map(key).toSet && meta.sourceTables.forall {
         source =>
@@ -296,7 +297,7 @@ private[commands] object SourceFingerprint {
   def publicationInCut(end: Snapshot, start: Long, order: Option[Seq[String]]): Boolean = {
     if (end.metadata.configuration.contains(PublishedTable.Receipt)) return true
     if (start >= end.version || order.exists(_.sameElements(end.schema.fieldNames))) return false
-    val commits = end.deltaLog.getChanges(start + 1L, failOnDataLoss = true)
+    val commits = end.deltaLog.commits(start + 1L, failOnDataLoss = true)
     var version = start
     while (version < end.version) {
       if (!commits.hasNext) return true

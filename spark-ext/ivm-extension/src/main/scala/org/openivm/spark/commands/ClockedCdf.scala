@@ -790,7 +790,7 @@ private[commands] object ClockedCdf {
           profile.timeStep("stored_rows_proof") {
             verifyBaseline(
               spark,
-              spark.sql(meta.querySql).queryExecution.analyzed,
+              StatementSnapshots.analysis(spark, meta.querySql),
               last,
               baselineRows,
               head,
@@ -1021,7 +1021,7 @@ private[commands] object ClockedCdf {
         require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Byte-exact CDF requires strict file reads")
         val log =
           locked.get(source.name).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, source.dataPath)).get
-        val end = log.getSnapshotAt(source.version)
+        val end = StatementSnapshots.version(log, source.version)
         require(end.version == source.version && end.metadata.id == source.tableId)
         CollectedChangeFeed.changes(
           spark,
