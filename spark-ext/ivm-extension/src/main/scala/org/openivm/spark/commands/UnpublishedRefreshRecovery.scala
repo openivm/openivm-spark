@@ -119,7 +119,7 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
             CommandConcurrencyInjection.maybePauseBeforeRefreshPublication()
             val properties = for {
               source <- meta.sourceTables.headOption if meta.sourceTables.size == 1 &&
-                proven.runs == 1 && head.version == meta.lastVersion + 1 &&
+                proven.runs == 1 && proven.through == meta.lastVersion + 1 &&
                 proven.fields.get("b").contains(binding) && proven.fields.get("mv") == tableId &&
                 proven.fields.get(DeltaCommitClassifier.FinalCommitField).contains("1")
               start   <- cursors.get(source)

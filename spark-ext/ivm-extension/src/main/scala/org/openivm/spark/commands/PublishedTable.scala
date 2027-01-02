@@ -716,7 +716,7 @@ private[commands] object PublishedTable {
           (if (retake) Some("openivm.publication.reason" -> "replace_takeover") else None)
         lazy val rows =
           RefreshPolicyTransition.publicSnapshot(spark, meta, schema, PublicOutputNames.of(props), source.version)
-        val txn = new OptimisticTransaction(log, None, head)
+        val txn = log.startTransaction(None, Some(head))
         txn.readWholeTable()
         // Use the declaration, not the backing table's engine-managed properties.
         val declared = declaration.fold(Map.empty[String, String]) { cmd =>

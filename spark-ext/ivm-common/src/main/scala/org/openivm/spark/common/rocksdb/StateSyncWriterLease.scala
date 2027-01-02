@@ -289,6 +289,11 @@ private[rocksdb] final class StateSyncWriterLease(
 
   def held: Boolean = synchronized(current.nonEmpty)
 
+  /** The newest takeover that the held lease names, as `<epoch ms>-<id>`: an earlier tenure ended without a release, so
+    * its driver may still have a table write open (see `WriterTakeover`). Each later tenure names it too.
+    */
+  def takeover: Option[String] = synchronized(current.flatMap(_.takeover))
+
   /** Whether the lease is held with more than a margin of validity left, without storage access. */
   def usable: Boolean = lostReason.isEmpty && clock() + marginMs < validUntilMs
 
@@ -356,7 +361,8 @@ private[rocksdb] final class StateSyncWriterLease(
         throw StateSyncWriterException.conflict(root, holder.holder)
       }
       val sequence = newest.fold(1L)(_.sequence + 1L)
-      val next     = record(sequence, sequence, held = true, now, fence)
+      val takeover = newest.flatMap(r => if (r.held) Some(newTakeover(now)) else r.takeover)
+      val next     = record(sequence, sequence, held = true, now, fence, takeover)
       if (store.createIfAbsent(sequence, encode(next))) {
         newest.filter(r => r.held && r.owner != owner.id).foreach { previous =>
           log.warn(
@@ -387,7 +393,7 @@ private[rocksdb] final class StateSyncWriterLease(
     current.foreach { mine =>
       val now = clock()
       requireNewest(mine, outcome)
-      val next = record(mine.sequence + 1L, mine.tenure, held = true, now, mine.fence)
+      val next = record(mine.sequence + 1L, mine.tenure, held = true, now, mine.fence, mine.takeover)
       if (store.createIfAbsent(next.sequence, encode(next))) {
         current = Some(next)
         validUntilMs = next.expiresAtMs
@@ -448,6 +454,22 @@ private[rocksdb] final class StateSyncWriterLease(
     */
   def beforeDelete(): Unit = synchronized(requireHeld("Nothing was deleted."))
 
+  /** Just after a write transaction read its table: the lease must still be of the tenure `token` its command started
+    * under. This reads storage only with less than a margin of validity left.
+    */
+  def beforeWrite(token: Long): Unit = if (!usable || lastTenure != token) synchronized {
+    val outcome = "Nothing was written."
+    if (!usable) requireHeld(outcome)
+    if (lastTenure != token)
+      throw StateSyncWriterException.leaseLost(
+        root,
+        token,
+        s"it took the lease again, with token $lastTenure, after the command started",
+        None,
+        outcome
+      )
+  }
+
   private def requireHeld(outcome: String): Unit = {
     val mine = current.getOrElse(throw lost(lostReason.getOrElse("it was released"), outcome))
     if (clock() + marginMs >= validUntilMs) extend(outcome)
@@ -483,12 +505,16 @@ private[rocksdb] final class StateSyncWriterLease(
       )
   }
 
-  /** Releases a held lease, so the next writer need not wait for it to expire. Never throws. */
-  def release(): Unit = synchronized {
+  /** Releases a held lease, so the next writer need not wait for it to expire. Never throws. With `writing`, a command
+    * can still have a table write open, which the next writer has to fence as after a takeover.
+    */
+  def release(writing: Boolean = false): Unit = synchronized {
     current.foreach { mine =>
       try {
         if (newestRecord().exists(same(_, mine))) {
-          val next = record(mine.sequence + 1L, mine.tenure, held = false, clock(), mine.fence)
+          val now      = clock()
+          val takeover = if (writing) Some(newTakeover(now)) else mine.takeover
+          val next     = record(mine.sequence + 1L, mine.tenure, held = false, now, mine.fence, takeover)
           if (!store.createIfAbsent(next.sequence, encode(next)))
             log.warn(s"openivm state-sync: another application took the writer lease of $root before its release")
         }
@@ -532,7 +558,16 @@ private[rocksdb] final class StateSyncWriterLease(
   private def lost(reason: String, outcome: String): StateSyncWriterException =
     StateSyncWriterException.leaseLost(root, lastTenure, reason, lostToHolder, outcome)
 
-  private def record(sequence: Long, tenure: Long, held: Boolean, now: Long, fence: Option[String]): Record =
+  private def newTakeover(now: Long): String = s"$now-${UUID.randomUUID()}"
+
+  private def record(
+      sequence: Long,
+      tenure: Long,
+      held: Boolean,
+      now: Long,
+      fence: Option[String],
+      takeover: Option[String]
+  ): Record =
     Record(
       sequence,
       tenure,
@@ -547,7 +582,8 @@ private[rocksdb] final class StateSyncWriterLease(
       owner.applicationName,
       owner.host,
       owner.pid,
-      owner.localRoot
+      owner.localRoot,
+      takeover
     )
 
   private def readRecord(sequence: Long): Option[Record] =
@@ -640,7 +676,8 @@ private[rocksdb] object StateSyncWriterLease {
       applicationName: String,
       host: String,
       pid: Long,
-      localRoot: String
+      localRoot: String,
+      takeover: Option[String]
   ) {
     def holder: StateSyncWriterHolder =
       StateSyncWriterHolder(
@@ -690,7 +727,8 @@ private[rocksdb] object StateSyncWriterLease {
       s"application_name=${clean(r.applicationName)}",
       s"host=${clean(r.host)}",
       s"pid=${r.pid}",
-      s"local_root=${clean(r.localRoot)}"
+      s"local_root=${clean(r.localRoot)}",
+      s"takeover=${r.takeover.getOrElse("")}"
     ).mkString("", "\n", "\n").getBytes(UTF_8)
 
   private[rocksdb] def decode(bytes: Array[Byte], sequence: Long, location: String): Record = {
@@ -735,7 +773,9 @@ private[rocksdb] object StateSyncWriterLease {
       text("application_name"),
       text("host"),
       number("pid"),
-      text("local_root")
+      text("local_root"),
+      // Releases before #844 write none.
+      fields.get("takeover").filter(_.nonEmpty)
     )
     if (record.sequence != sequence || record.tenure < 1L || record.tenure > record.sequence || record.ttlMs < 1L)
       invalid()

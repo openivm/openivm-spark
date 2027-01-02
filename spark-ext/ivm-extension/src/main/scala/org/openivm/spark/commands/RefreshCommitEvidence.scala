@@ -342,6 +342,7 @@ private[commands] object RefreshCommitEvidence extends Logging {
     * @param refresh id of the last of them
     * @param fields  evidence of its final commit
     * @param runs    how many runs of one binding each the chain holds
+    * @param through the last commit of the chain, which only maintenance follows
     */
   final case class Adoptable(
       state: MvMetadata,
@@ -349,6 +350,7 @@ private[commands] object RefreshCommitEvidence extends Logging {
       refresh: String,
       fields: Map[String, String],
       runs: Int,
+      through: Long,
       writer: Option[String] = None
   )
 
@@ -384,6 +386,7 @@ private[commands] object RefreshCommitEvidence extends Logging {
             id,
             run.last._2,
             proven.runs.size,
+            through,
             mine.reverseIterator
               .map(_._2)
               .find(_.contains(DeltaCommitClassifier.FinalCommitField))

@@ -31,7 +31,7 @@ import java.util.concurrent.{
   ScheduledThreadPoolExecutor,
   TimeUnit
 }
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import java.util.concurrent.locks.ReentrantLock
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
@@ -1488,6 +1488,42 @@ object OpenIvmStateSync {
         writerBindingAliases.put(alias, writerBinding(spark, qualifyStateSyncUri(spark, configured), root))
     }
 
+  // The writer lease the running command writes tables under, with its tenure, once the command needs it.
+  private final class TableWriter { var held = Option.empty[(StateSyncWriterLease, Long)] }
+  private val tableWriter  = new ThreadLocal[TableWriter]
+  private val tableWriters = new AtomicInteger()
+
+  /** Runs a command that writes tables, whose write transactions call [[beforeTableWrite]]. */
+  private[openivm] def writingTables[A](body: => A): A =
+    if (tableWriter.get != null) body
+    else {
+      tableWriter.set(new TableWriter)
+      tableWriters.incrementAndGet()
+      try body
+      finally {
+        tableWriters.decrementAndGet()
+        tableWriter.remove()
+      }
+    }
+
+  /** Takes the writer lease for the running command at its first call, and fails once the application no longer holds
+    * it under that tenure. A write transaction calls this after it read its table: a takeover that it does not see yet
+    * then commits to the table before the new holder relies on it, which fails the transaction's commit.
+    */
+  private[openivm] def beforeTableWrite(spark: SparkSession): Unit = Option(tableWriter.get).foreach { command =>
+    if (command.held.isEmpty) {
+      requireWriter(spark)
+      command.held = writerBindingOf(spark).map(_.lease).filter(_.held).map(lease => lease -> lease.tenure)
+    }
+    command.held.foreach { case (lease, tenure) => lease.beforeWrite(tenure) }
+  }
+
+  /** The newest takeover that the running command's writer lease names (see [[StateSyncWriterLease.takeover]]). */
+  private[openivm] def writerTakeover(spark: SparkSession): Option[String] = {
+    beforeTableWrite(spark)
+    Option(tableWriter.get).flatMap(_.held).flatMap(_._1.takeover)
+  }
+
   private def writerLeaseFor(spark: SparkSession, uri: String, acquire: Boolean = true): Option[StateSyncWriterLease] =
     if (!writerLeaseApplies(spark)) None
     else Some(writerBinding(spark, uri, OpenIvmStateBarrier.root(spark), publishing = true, acquire).lease)
@@ -1636,7 +1672,7 @@ object OpenIvmStateSync {
       val binding = entry.getValue
       if (applicationId.forall(_ == binding.applicationId) && writerBindings.remove(entry.getKey, binding)) {
         Option(binding.renewal).foreach(_.cancel(false))
-        binding.lease.release()
+        binding.lease.release(writing = tableWriters.get() > 0)
       }
     }
     writerBindingAliases.entrySet().asScala.toVector.foreach { entry =>
