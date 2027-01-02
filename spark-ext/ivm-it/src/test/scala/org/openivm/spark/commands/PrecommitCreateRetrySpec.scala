@@ -44,6 +44,16 @@ private[commands] object PrecommitCreateStop {
   def skipLocation(spark: SparkSession): String =
     MvCommandHelper.mvLocation(spark, TableIdentifier("pcr765_view", Some("default")))
 
+  def setupSkip(spark: SparkSession): Unit = {
+    spark.conf.set(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey, skipDb)
+    spark.sql(s"CREATE DATABASE $skipDb")
+    spark.sql(
+      s"CREATE TABLE $skipInput (v INT, ok BOOLEAN) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    spark.sql(s"INSERT INTO $skipInput VALUES (7,true),(7,true),(8,false)")
+    OpenIvmStateSync.backupNow(spark)
+  }
+
   def setup(spark: SparkSession): Unit = {
     spark.sql(s"CREATE TABLE $source (k INT, v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     spark.sql(s"INSERT INTO $source VALUES (1, 2)")
@@ -81,13 +91,7 @@ private[commands] object PrecommitCreateStop {
       System.setProperty("spark.hadoop.fs.AbstractFileSystem.file.impl", classOf[FirstCommitStopFs].getName)
     val spark = ColdCreateProof.start(root, epoch)
     if (args.lift(1).contains("skip")) {
-      spark.conf.set(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey, skipDb)
-      spark.sql(s"CREATE DATABASE $skipDb")
-      spark.sql(
-        s"CREATE TABLE $skipInput (v INT, ok BOOLEAN) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
-      )
-      spark.sql(s"INSERT INTO $skipInput VALUES (7,true),(7,true),(8,false)")
-      OpenIvmStateSync.backupNow(spark)
+      setupSkip(spark)
       val target = new HadoopPath(skipLocation(spark))
       val fs     = target.getFileSystem(spark.sessionState.newHadoopConf()).asInstanceOf[CreateProofPublicationLocalFs]
       CreateProofPublication.haltOnParquetBelow = Some(fs.pathToFile(target).toPath.toAbsolutePath.normalize())
@@ -137,6 +141,13 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
         } finally stream.close()
       old.valuesIterator.exists(_.nonEmpty) shouldBe true
       Files.exists(path.resolve("_delta_log/00000000000000000000.json")) shouldBe false
+      val reservations = new HadoopPath(LakehouseRoots.workRoot(spark), "_ivm/create-reservations")
+      val pendingRoot  = fs.listStatus(reservations).head.getPath
+      val orphan       = new HadoopPath(pendingRoot, s"${UUID.randomUUID()}.files")
+      val orphanBytes  = new Array[Byte](64)
+      val out          = fs.create(orphan, false)
+      try out.write(orphanBytes)
+      finally out.close()
       spark
         .sql(s"SHOW OPENIVM REFRESH ELIGIBILITY $skipView EXPECT QUERY HASH '$skipHash'")
         .head()
@@ -156,9 +167,78 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
       committed.version shouldBe 0L
       committed.allFiles.collect().map(_.path).toSet.intersect(old.keySet.map(_.getFileName.toString)) shouldBe empty
       old.foreach { case (file, bytes) => Files.readAllBytes(file).toSeq shouldBe bytes }
+      Files.readAllBytes(fs.pathToFile(orphan).toPath).toSeq shouldBe orphanBytes.toSeq
       sameBag(spark.table(skipView), spark.sql(skipQuery))
       spark.sql(s"INSERT INTO $skipInput VALUES (9,true)")
       spark.sql(s"REFRESH MATERIALIZED VIEW $skipView").collect()
+      sameBag(spark.table(skipView), spark.sql(skipQuery))
+    }
+  }
+
+  it("retires a registered skipped-input reservation before DROP and recreate") {
+    for ((suffix, legacy) <- Seq("pending-v1" -> false, "pending-v1" -> true, ".files" -> false))
+      session(root(s"skip-retirement-$suffix-$legacy")) { spark =>
+        setupSkip(spark)
+        StreamingPathFault.install(spark)
+        var failed = Option.empty[String]
+        StreamingPathFault.failNextDelete { path =>
+          val matches = path.contains("/_ivm/create-reservations/") && path.endsWith(suffix)
+          if (matches) failed = Some(path)
+          matches
+        }
+        try
+          intercept[IOException](spark.sql(skipDdl).collect()).getMessage should include("Injected failure")
+        finally StreamingPathFault.disarm()
+        val name = spark.sessionState.sqlParser.parseTableIdentifier(skipView)
+        MvCatalog.lookupStored(spark, name).isDefined shouldBe true
+        val target   = new HadoopPath(skipLocation(spark))
+        val snapshot = DeltaTableVersion.requireSnapshot(spark, target.toString)
+        val marker   = new HadoopPath(new HadoopPath(failed.get).getParent, "pending-v1")
+        val fs       = marker.getFileSystem(spark.sessionState.newHadoopConf())
+        fs.exists(marker) shouldBe (suffix == "pending-v1")
+        if (legacy) {
+          val out = fs.create(marker, true)
+          try
+            out.write(
+              snapshot.metadata.configuration(ReservedCreate.Key).getBytes(java.nio.charset.StandardCharsets.UTF_8)
+            )
+          finally out.close()
+        }
+        spark.sql(skipDdl).collect()
+        sameBag(spark.table(skipView), spark.sql(skipQuery))
+        spark.sql(s"DROP MATERIALIZED VIEW $skipView").collect()
+        fs.exists(target) shouldBe false
+        spark.sql(skipDdl).collect()
+        DeltaTableVersion.requireSnapshot(spark, target.toString).metadata.id should not be snapshot.metadata.id
+        sameBag(spark.table(skipView), spark.sql(skipQuery))
+      }
+  }
+
+  it("recreates an empty target after reservation retirement failed during CREATE rollback") {
+    session(root("skip-rollback-retirement")) { spark =>
+      setupSkip(spark)
+      StreamingPathFault.install(spark)
+      var failed = Option.empty[String]
+      StreamingPathFault.failNextDelete { path =>
+        val matches = path.contains("/_ivm/create-reservations/") && path.endsWith("/pending-v1")
+        if (matches) failed = Some(path)
+        matches
+      }
+      try
+        intercept[IOException] {
+          CommandConcurrencyInjection.withAfterCreateDataWrite {
+            throw new IOException("stop before registration")
+          }(spark.sql(skipDdl).collect())
+        }.getMessage shouldBe "stop before registration"
+      finally StreamingPathFault.disarm()
+      val target = new HadoopPath(skipLocation(spark))
+      val marker = new HadoopPath(failed.get)
+      val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
+      MvCatalog.lookupStored(spark, spark.sessionState.sqlParser.parseTableIdentifier(skipView)) shouldBe None
+      ReservedCreate.emptyTarget(spark, target) shouldBe true
+      fs.exists(marker) shouldBe true
+      fs.listStatus(marker.getParent).exists(_.getPath.getName.endsWith(".files")) shouldBe true
+      spark.sql(skipDdl).collect()
       sameBag(spark.table(skipView), spark.sql(skipQuery))
     }
   }

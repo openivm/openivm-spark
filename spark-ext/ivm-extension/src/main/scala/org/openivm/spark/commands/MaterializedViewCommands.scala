@@ -8840,7 +8840,7 @@ case class CreateMaterializedViewCommand(
                   if (skipCreate) {
                     val path = new Path(dataLocation)
                     if (!path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path))
-                      ReservedCreate.retire(spark, dataLocation, createWriteToken)
+                      ReservedCreate.retire(spark, dataLocation, createWriteToken, skipReservation)
                   }
                 }
                 try discardIfRolledBack()
@@ -8873,7 +8873,7 @@ case class CreateMaterializedViewCommand(
           existingLoad
             .filter(_.metadata.configuration.contains(ReservedCreate.Key))
             .flatMap(_.metadata.configuration.get(CreateCommitReceipt.TokenKey))
-      token.foreach(ReservedCreate.retire(spark, dataLocation, _))
+      token.foreach(ReservedCreate.retire(spark, dataLocation, _, skipReservation))
     }
     replaced.foreach(RangeAggregateState.retireStored(spark, _))
     replaced.foreach(old => MaintainedReads.retire(spark, old.location))
@@ -25201,8 +25201,15 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
         val generation =
           if (replacedBacking) meta.properties.get(MvMetadata.TargetDeltaTableIdKey) else ownership.dataTableId
         generation.foreach(recordDeletion(spark, meta, _))
-        if (ownership.dataOwned)
+        if (ownership.dataOwned) {
+          val target = DeltaLog.forTable(spark, hadoopPath).update()
+          require(ownership.dataTableId.contains(target.metadata.id), "Owned DROP generation changed")
+          for {
+            binding <- target.metadata.configuration.get(ReservedCreate.Key)
+            token   <- target.metadata.configuration.get(CreateCommitReceipt.TokenKey)
+          } ReservedCreate.retire(spark, meta.location, token, binding)
           ownership.dataTableId.foreach(CreateRecoveryProof.retire(spark, meta.location, _))
+        }
         fs.delete(hadoopPath, /* recursive = */ true)
         awaitOwnedPathAbsent(fs, hadoopPath)
       }

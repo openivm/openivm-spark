@@ -45,11 +45,27 @@ private[commands] object ReservedCreate {
   private def pending(spark: SparkSession, path: String): Path =
     new Path(receipts(spark, path), "pending-v1")
 
+  private def pendingToken(spark: SparkSession, path: String): Option[String] = {
+    val marker = pending(spark, path)
+    val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(marker) || fs.getFileStatus(marker).getLen <= 36L) None
+    else {
+      val in = fs.open(marker)
+      try {
+        val token = new Array[Byte](36)
+        in.readFully(token)
+        if (in.read() == '\n') Some(new String(token, UTF_8)) else None
+      } finally in.close()
+    }
+  }
+
   def retryable(spark: SparkSession, path: String): Boolean = {
     val marker = pending(spark, path)
     val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
     // A completed file inventory may have reached commit. Do not treat missing history as a precommit stop.
-    fs.exists(marker) && !fs.listStatus(marker.getParent).exists(_.getPath.getName.endsWith(".files")) &&
+    fs.exists(marker) && !pendingToken(spark, path)
+      .map(token => fs.exists(filesPath(receipt(spark, path, token))))
+      .getOrElse(fs.listStatus(marker.getParent).exists(_.getPath.getName.endsWith(".files"))) &&
     firstCommitTemps(spark, new Path(path), allowManagedConversion = false, allowStagedData = true).contains(0)
   }
 
@@ -162,12 +178,14 @@ private[commands] object ReservedCreate {
   def requireInitialTarget(spark: SparkSession, path: String, binding: String, allowRetry: Boolean): Unit = {
     val marker = pending(spark, path)
     val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
-    if (fs.exists(marker))
+    if (fs.exists(marker)) {
+      val expected = pendingToken(spark, path).map(token => s"$token\n$binding").getOrElse(binding)
       require(
-        allowRetry && matches(spark, marker, binding.getBytes(UTF_8)) && retryable(spark, path),
+        emptyTarget(spark, new Path(path)) ||
+          (allowRetry && matches(spark, marker, expected.getBytes(UTF_8)) && retryable(spark, path)),
         "Reserved CREATE does not match an unfinished precommit declaration"
       )
-    else require(emptyTarget(spark, new Path(path)), "Reserved CREATE requires an empty target")
+    } else require(emptyTarget(spark, new Path(path)), "Reserved CREATE requires an empty target")
   }
 
   def write(
@@ -220,8 +238,11 @@ private[commands] object ReservedCreate {
           intent,
           seal(session, binding, id, token, txnId, witness)
         )
-        if (allowRetry && !reserved)
-          StreamingTableMetadata.writeNewAtomically(markerFs, marker, binding.getBytes(UTF_8))
+        if (allowRetry) {
+          val declaration = s"$token\n$binding".getBytes(UTF_8)
+          if (reserved) StreamingTableMetadata.writeReplacingAtomically(session, marker, declaration)
+          else StreamingTableMetadata.writeNewAtomically(markerFs, marker, declaration)
+        }
       }
     }
     if (partitions.nonEmpty || clusters.nonEmpty)
@@ -346,13 +367,17 @@ private[commands] object ReservedCreate {
       )
       StreamingDependencyWitness.discardMaterializedCreate(spark, path)
     }
-    retire(spark, path, token)
+    retire(spark, path, token, binding)
   }
 
-  def retire(spark: SparkSession, path: String, token: String): Unit = {
-    val file = receipt(spark, path, token)
-    val fs   = file.getFileSystem(spark.sessionState.newHadoopConf())
-    Seq(pending(spark, path), filesPath(file), file).foreach { entry =>
+  def retire(spark: SparkSession, path: String, token: String, binding: String): Unit = {
+    val file   = receipt(spark, path, token)
+    val fs     = file.getFileSystem(spark.sessionState.newHadoopConf())
+    val active = pendingToken(spark, path)
+    val ownedPending = active.contains(token) ||
+      (active.isEmpty && matches(spark, pending(spark, path), binding.getBytes(UTF_8)))
+    val markers = (if (ownedPending) Seq(pending(spark, path)) else Seq.empty) ++ Seq(filesPath(file), file)
+    markers.foreach { entry =>
       if (fs.exists(entry) && !fs.delete(entry, false))
         throw new java.io.IOException(s"Cannot retire CREATE reservation at $entry")
     }
