@@ -106,6 +106,37 @@ class RepairKeyPrefilterSpec extends IvmParitySpecBase("repair-key-prefilter") w
       filtered(spark.table("rkp_decimal"), amounts) shouldBe false
       sameRows(UnionRepairKeys.restrict(spark.table("rkp_decimal"), amounts), spark.table("rkp_decimal").where("v = 1"))
     } finally amounts.unpersist(blocking = true)
+
+    // Spark pads CHAR values before it compares them: 'ab' of a CHAR(5) equals 'ab' of a CHAR(10) in other bytes.
+    spark.sql("CREATE TABLE rkp_char (c CHAR(5), v INT) USING DELTA")
+    spark.sql("CREATE TABLE rkp_char_keys (c CHAR(10)) USING DELTA")
+    spark.sql("INSERT INTO rkp_char VALUES ('ab', 1), ('cd', 2)")
+    spark.sql("INSERT INTO rkp_char_keys VALUES ('ab')")
+    val padded = spark.table("rkp_char_keys").persist()
+    try filtered(spark.table("rkp_char"), padded) shouldBe false
+    finally padded.unpersist(blocking = true)
+  }
+
+  it("fails, never drops rows, when the keys computed again after their cached blocks are lost differ") {
+    spark.sql("CREATE TABLE rkp_lost (k STRING, t BIGINT) USING DELTA")
+    spark.sql("INSERT INTO rkp_lost SELECT CONCAT('k', id % 20), id FROM range(400)")
+    spark.sql("CREATE TABLE rkp_lost_keys (k STRING) USING DELTA")
+    spark.sql("INSERT INTO rkp_lost_keys VALUES ('k1'), ('k2')")
+    val rows = spark.sql("SELECT k, t, LAG(t) OVER (PARTITION BY k ORDER BY t) AS prev FROM rkp_lost")
+    val keys = spark.table("rkp_lost_keys").persist()
+    keys.count()
+    val restricted = UnionRepairKeys.restrict(rows, keys)
+    belowWindows(restricted.queryExecution.optimizedPlan) shouldBe true
+    // The same keys computed again: the filter holds every one.
+    keys.unpersist(blocking = true)
+    sameRows(restricted, rows.where("k IN ('k1', 'k2')"))
+    // A key the filter was not built from: stop, rather than lose its rows.
+    spark.sql("INSERT INTO rkp_lost_keys VALUES ('k3')")
+    val error = intercept[Exception](restricted.select("*").collect())
+    Iterator
+      .iterate[Throwable](error)(_.getCause)
+      .takeWhile(_ != null)
+      .exists(e => String.valueOf(e.getMessage).contains("its key filter does not hold")) shouldBe true
   }
 
   it("reads only the rows of wide keys: NULL struct fields, empty arrays, binary, NTZ and decimal(38)") {
