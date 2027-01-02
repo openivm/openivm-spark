@@ -51,7 +51,7 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
         "xxhash64(id + 1) AS ballast_more"
       )
     // A single large row group makes nominal file splits a poor measure of runnable work.
-    val hadoop = spark.sparkContext.hadoopConfiguration
+    val hadoop         = spark.sparkContext.hadoopConfiguration
     val savedBlockSize = Option(hadoop.get("parquet.block.size"))
     try {
       hadoop.setLong("parquet.block.size", 134217728L)
@@ -73,12 +73,14 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
       )
       .createOrReplaceTempView(bounds)
     Seq(skewed, balanced).foreach { table =>
-      val scan = nodes(spark.table(table).queryExecution.executedPlan).collectFirst {
-        case scan: FileSourceScanExec => scan
-      }.getOrElse(fail(s"$table did not plan a file scan"))
+      val scan = nodes(spark.table(table).queryExecution.executedPlan)
+        .collectFirst { case scan: FileSourceScanExec =>
+          scan
+        }
+        .getOrElse(fail(s"$table did not plan a file scan"))
       val index = scan.relation.location match {
         case index: TahoeFileIndex => index
-        case other => fail(s"$table planned ${other.getClass.getName}, not a Delta file index")
+        case other                 => fail(s"$table planned ${other.getClass.getName}, not a Delta file index")
       }
       val files = index.matchingFiles(scan.partitionFilters, scan.dataFilters)
       files.size shouldBe 1
@@ -86,7 +88,7 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
         files.head.numLogicalRecords.foreach(_ shouldBe rowCount)
         files.head.size should be >= (16L << 20)
       }
-      val path = new Path(spark.table(table).inputFiles.head)
+      val path   = new Path(spark.table(table).inputFiles.head)
       val reader = ParquetFileReader.open(HadoopInputFile.fromPath(path, hadoop))
       try {
         val groups = reader.getFooter.getBlocks.asScala
@@ -260,7 +262,7 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
         }
       }
     unchanged(Map(FeatureGate.TextScanGuardScopeKey -> "false"))
-    val conf = SparkSessionAccess.contextConf(spark)
+    val conf     = SparkSessionAccess.contextConf(spark)
     val previous = conf.getOption(FeatureGate.EnabledKey)
     try {
       conf.set(FeatureGate.EnabledKey, "false")
