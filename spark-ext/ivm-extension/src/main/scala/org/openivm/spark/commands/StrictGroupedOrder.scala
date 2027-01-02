@@ -59,13 +59,17 @@ private[commands] object StrictGroupedOrder {
       }
 
   private case class Pick(
-      call: AggregateExpression,
       at: Span,
       args: Written,
       value: Attribute,
       test: Expression,
       rank: Attribute
   )
+  private def picker(c: AggregateExpression): Boolean = c.aggregateFunction match {
+    case _: MaxBy | _: MinBy | _: First | _: Last => true
+    case _                                        => false
+  }
+
   private def stable(a: Attribute): Boolean = UniqueKeys.orderable(a.dataType) && UniqueKeys.exact(a.dataType)
   private def predicate(e: Expression): Boolean = e match {
     case _: Attribute | _: Literal => true
@@ -93,20 +97,14 @@ private[commands] object StrictGroupedOrder {
       keys.registerCtes(original)
       val edits = mutable.ArrayBuffer.empty[Edit]
       val expected = original.transformUpWithSubqueries { case a: Aggregate =>
-        val calls = a.aggregateExpressions.flatMap(_.collect {
-          case c: AggregateExpression if (c.aggregateFunction match {
-                case _: MaxBy | _: MinBy | _: First | _: Last => true
-                case _                                        => false
-              }) =>
-            c
-        })
+        val calls = a.aggregateExpressions.flatMap(_.collect { case c: AggregateExpression if picker(c) => c })
         val picks = calls
           .flatMap { c =>
             c.aggregateFunction match {
               case MaxBy(v: Attribute, CaseWhen(Seq((test, r: Attribute)), None))
                   if !c.isDistinct && c.filter.isEmpty && stable(v) && stable(r) && predicate(test) =>
                 for (at <- src.span(c).orElse(src.span(c.aggregateFunction)); args <- parsed.get(at))
-                  yield Pick(c, at, args, v, test, r)
+                  yield Pick(at, args, v, test, r)
               case _ => None
             }
           }
