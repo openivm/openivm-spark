@@ -50,7 +50,7 @@ private[commands] object ReservedCreate {
     val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
     // A completed file inventory may have reached commit. Do not treat missing history as a precommit stop.
     fs.exists(marker) && !fs.listStatus(marker.getParent).exists(_.getPath.getName.endsWith(".files")) &&
-    firstCommitTemps(spark, new Path(path), allowManagedConversion = false, allowStagedData = true).contains(0)
+    emptyTarget(spark, new Path(path))
   }
 
   private def seal(
@@ -97,30 +97,19 @@ private[commands] object ReservedCreate {
   // HadoopFileSystemLogStore may leave the temporary open or closed before publishing its first commit.
   private val attemptId       = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
   private val firstCommitTemp = raw"\.0{20}\.json\.$attemptId\.tmp".r.pattern
-  private val stagedPart      = raw"part-[0-9]{5,}-$attemptId-c[0-9]{3,}(?:\.[a-z0-9_]+)?\.parquet".r.pattern
 
   def emptyTarget(spark: SparkSession, root: Path): Boolean =
     firstCommitTemps(spark, root, allowManagedConversion = false).contains(0)
 
-  /** Only a publisher that reserved an empty destination may retry beside staged Parquet files. */
   def firstCommitTemps(
       spark: SparkSession,
       root: Path,
-      allowManagedConversion: Boolean,
-      allowStagedData: Boolean = false
+      allowManagedConversion: Boolean
   ): Option[Int] = {
     val fs = root.getFileSystem(spark.sessionState.newHadoopConf())
     def dir(path: Path): Boolean = {
       val status = fs.getFileLinkStatus(path)
       status.isDirectory && !status.isSymlink
-    }
-    def data(path: Path): Boolean = {
-      val status = fs.getFileLinkStatus(path)
-      if (status.isSymlink) false
-      else if (!status.isDirectory) status.isFile && stagedPart.matcher(path.getName).matches()
-      else
-        !path.getName.startsWith(".") && (!path.getName.startsWith("_") || path.getName.contains("=")) &&
-        fs.listStatus(path).forall(entry => data(entry.getPath))
     }
     var temps = 0
     val empty = !fs.exists(root) || (dir(root) && fs.listStatus(root).forall { entry =>
@@ -132,7 +121,7 @@ private[commands] object ReservedCreate {
           Set("conversion_history.json", "latest_conversion_log.txt")(file.getPath.getName) &&
           file.isFile && !file.isSymlink
         }
-      } else if (child.getName != "_delta_log") allowStagedData && data(child)
+      } else if (child.getName != "_delta_log") false
       else
         dir(child) && fs.listStatus(child).forall { entry =>
           val path = entry.getPath
@@ -181,9 +170,10 @@ private[commands] object ReservedCreate {
       binding: String,
       witnessBinding: String,
       proof: Option[CreateRecoveryProof],
+      staged: Option[Path],
       allowRetry: Boolean
   ): DataFrame = {
-    val log  = DeltaLog.forTable(spark, new Path(path))
+    val log  = DeltaLog.forTable(spark, staged.getOrElse(new Path(path)))
     val base = log.update()
     require(base.version == -1L, "Reserved CREATE target already has committed Delta history")
     requireInitialTarget(spark, path, binding, allowRetry)
