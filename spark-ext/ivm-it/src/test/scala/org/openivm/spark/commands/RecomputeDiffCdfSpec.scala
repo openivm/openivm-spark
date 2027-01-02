@@ -81,6 +81,58 @@ class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfM
     sources.foreach { case (name, _) => refreshMv(s"${p}_$name") }
   }
 
+  Seq("clock", "projection").foreach { mode =>
+    it(s"keeps large $mode inserts out of the delete join and commits duplicate images with the marker") {
+      val name = s"mixed_$mode"
+      sql(
+        s"CREATE TABLE $name(k BIGINT, v STRING) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true','delta.enableDeletionVectors'='true')"
+      )
+      sql(s"INSERT INTO $name VALUES (1,NULL),(1,NULL),(2,'old'),(3,'keep')")
+      val table   = io.delta.tables.DeltaTable.forName(spark, name)
+      val path    = table.detail().select("location").head().getString(0)
+      val log     = org.apache.spark.sql.delta.DeltaLog.forTable(spark, path)
+      val head    = log.update()
+      val old     = spark.read.format("delta").option("versionAsOf", head.version).load(path)
+      val added   = spark.range(10, 150010).selectExpr("id k", "md5(cast(id as string)) v")
+      val current = added.union(sql("SELECT CAST(k AS BIGINT) k,v FROM VALUES (1,NULL),(3,'keep') t(k,v)"))
+      val marker  = DeltaInputRefresh.nextMarker(mode, head).get
+      MvCommandHelper.withSessionConf(spark, Map("spark.databricks.delta.history.metricsEnabled" -> "true")) {
+        DeltaInputRefresh.withTransaction(spark, marker) {
+          org.openivm.spark.analyzer.DeltaWriteTransactions.fenced(head) {
+            if (mode == "clock") {
+              val diff = RecomputeDiff.changes(current, old, old.schema).persist()
+              try RecomputeDiff.write(spark, path, diff, old.schema) shouldBe (2L -> 150001L)
+              finally diff.unpersist()
+            } else {
+              val signed = added
+                .selectExpr("k", "v", "cast(1 as decimal(38,0)) openivm_multiplicity")
+                .union(
+                  sql("SELECT CAST(k AS BIGINT) k,v,cast(-1 as decimal(38,0)) FROM VALUES (1,NULL),(2,'old') t(k,v)")
+                )
+              NetProjection.write(NetProjection.consolidated(signed), name, path, head.version)((_, _) => None)
+            }
+          }
+        }
+      }
+      val after = log.update()
+      after.version shouldBe head.version + 1L
+      after.transactions(marker.appId) shouldBe marker.version
+      DeltaInputRefresh.provesTargetInterval(log, head.version, after.version, Some(marker), Some(head)) shouldBe true
+      val actual = spark.read.format("delta").load(path)
+      actual.exceptAll(current).count() shouldBe 0L
+      current.exceptAll(actual).count() shouldBe 0L
+      val feed =
+        spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", after.version).load(path)
+      val deleted  = feed.where("_change_type='delete'").select("k", "v")
+      val inserted = feed.where("_change_type='insert'").select("k", "v")
+      deleted.count() shouldBe 3L
+      deleted.exceptAll(old.where("k <> 3")).count() shouldBe 0L
+      inserted.count() shouldBe 150001L
+      inserted.exceptAll(current.where("k <> 3")).count() shouldBe 0L
+      table.history(1).selectExpr("operationMetrics['numSourceRows']").head().getString(0) shouldBe "150001"
+    }
+  }
+
   it("keeps a small deletion-vector diff and the next append to one new data file each") {
     val path = new java.io.File(warehouseDir, "diff_writers").getAbsolutePath
     val settings = Map(

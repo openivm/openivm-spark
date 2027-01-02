@@ -328,15 +328,20 @@ private[commands] object RecomputeDiff {
               spark,
               WriteSizing.mergeConf(spark, spark.read.format("delta").load(location), sourceBytes)
             ) {
-              TempViewSql
-                .execute(
-                  spark,
-                  s"MERGE INTO delta.${quote(location)} AS v USING ${quote(view)} AS d ON d.${quote(Delete)} AND " +
-                    scoped + schema.fields
-                      .map(same(_, "v", "d"))
-                      .mkString(" AND ") + " WHEN MATCHED THEN DELETE" + insert
+              if (
+                targetScope.nonEmpty || !LocatedReplace.mixed(location, shrunk.drop(Delete), deleted, count, None)(_ =>
+                  appended
                 )
-                .collect()
+              )
+                TempViewSql
+                  .execute(
+                    spark,
+                    s"MERGE INTO delta.${quote(location)} AS v USING ${quote(view)} AS d ON d.${quote(Delete)} AND " +
+                      scoped + schema.fields
+                        .map(same(_, "v", "d"))
+                        .mkString(" AND ") + " WHEN MATCHED THEN DELETE" + insert
+                  )
+                  .collect()
             }
             ()
           }
