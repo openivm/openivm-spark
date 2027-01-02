@@ -363,9 +363,8 @@ private[commands] object RecomputeDiff {
               WriteSizing.mergeConf(spark, spark.read.format("delta").load(location), sourceBytes)
             ) {
               if (
-                targetScope.nonEmpty || !LocatedReplace.mixed(location, shrunk.drop(Delete), deleted, count, None)(_ =>
-                  appended
-                )
+                targetScope.nonEmpty || !LocatedReplace
+                  .mixed(location, shrunk.drop(Delete), deleted, count, None, Some(total(2) -> count))(_ => appended)
               )
                 TempViewSql
                   .execute(
