@@ -1,10 +1,11 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSessionExtensions
-import org.apache.spark.sql.catalyst.expressions.{And, Expression, XxHash64}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, LogicalPlan, Union}
+import org.apache.spark.sql.catalyst.expressions.{And, Expression, Not, XxHash64}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -12,8 +13,8 @@ import java.time.Instant
 
 /** A calendar history repairs its changed dates for every entity OR its changed entities for every date. One filter of
   * that disjunction stops above every join whose inputs each hold one axis, as the SLA verdict's history crosses its
-  * snapshots, and the whole history of every snapshot is computed (#810). Disjoint arms select the same rows once each,
-  * and each arm tests the inputs of its own axes.
+  * snapshots, and every snapshot's history is computed (#810). Disjoint arms select the same rows once each, and each
+  * arm tests the inputs of its own axes.
   */
 class CalendarArmsCdfSpec extends IvmParitySpecBase("calendar-arms") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -31,26 +32,29 @@ class CalendarArmsCdfSpec extends IvmParitySpecBase("calendar-arms") with CdfMod
   it("repairs changed dates for every entity and changed entities for every date in disjoint arms") {
     val mv   = "arms_history"
     val hash = "0123456789abcdef0123456789abcdef"
-    sql("CREATE TABLE arms_moments (subject STRING, day INT, stamp TIMESTAMP, metric INT) USING DELTA")
+    sql("CREATE TABLE arms_days (day INT, stamp TIMESTAMP) USING DELTA")
+    sql("CREATE TABLE arms_moments (subject STRING, day INT, metric INT) USING DELTA")
     sql(
-      """INSERT INTO arms_moments VALUES ('a', 20200101, TIMESTAMP '2020-01-01', 2),
-        |('b', 20200101, TIMESTAMP '2020-01-01', 3), ('b', 20200102, TIMESTAMP '2020-01-02', 4),
-        |('c', 20200102, TIMESTAMP '2020-01-02', 5), ('a', 20200103, TIMESTAMP '2020-01-03', 6),
-        |(NULL, 20200103, TIMESTAMP '2020-01-03', 1)""".stripMargin
+      """INSERT INTO arms_days VALUES (20200101, TIMESTAMP '2020-01-01'), (20200102, TIMESTAMP '2020-01-02'),
+        |(20200103, TIMESTAMP '2020-01-03')""".stripMargin
+    )
+    sql(
+      """INSERT INTO arms_moments VALUES ('a', 20200101, 2), ('b', 20200101, 3), ('b', 20200102, 4),
+        |('c', 20200102, 5), ('a', 20200103, 6), (NULL, 20200103, 1)""".stripMargin
     )
     val query =
-      """WITH ticks AS (
-        | SELECT day, MAX(stamp) AS stamp FROM arms_moments GROUP BY day
-        |), reading AS (SELECT current_timestamp() AS ts), bounds AS (
+      """WITH reading AS (SELECT current_timestamp() AS ts), bounds AS (
         | SELECT t.day AS ref, to_date(CAST(t.day AS STRING), 'yyyyMMdd') AS d, t.stamp,
         | CASE WHEN t.day = MAX(t.day) OVER () THEN r.ts ELSE t.stamp END AS checked
-        | FROM ticks t CROSS JOIN reading r
+        | FROM arms_days t CROSS JOIN reading r
         |), observed AS (
         | SELECT m.subject, b.ref, MAX(m.metric) AS value, COUNT(*) AS n
         | FROM arms_moments m CROSS JOIN bounds b WHERE m.day <= b.ref GROUP BY m.subject, b.ref
+        |), detail AS (
+        | SELECT subject, ref, value, n, rank() OVER (PARTITION BY subject, ref ORDER BY value DESC) AS r FROM observed
         |)
-        |SELECT o.subject, b.d, o.value, o.n, year(b.checked) AS y
-        |FROM observed o JOIN bounds b ON o.ref = b.ref""".stripMargin
+        |SELECT o.subject, b.d, o.value, o.n, o.r, year(b.checked) AS y
+        |FROM detail o JOIN bounds b ON o.ref = b.ref""".stripMargin
     val created = Instant.parse("2024-06-01T00:00:00Z")
     EvaluationClock.withFixedClock(created) {
       sql(
@@ -58,42 +62,52 @@ class CalendarArmsCdfSpec extends IvmParitySpecBase("calendar-arms") with CdfMod
           s"REFRESH POLICY INCREMENTAL STRICT AS $query"
       )
     }
-    // A new day for 'a' changes the calendar and 'a'; an old day's row changes 'b': both arms, overlapping at 'a'.
-    sql("INSERT INTO arms_moments VALUES ('a', 20200104, TIMESTAMP '2020-01-04', 7)")
-    sql("INSERT INTO arms_moments VALUES ('b', 20200101, TIMESTAMP '2020-01-01', 9)")
+    // A new day changes the calendar; 'a' gains a row on it and 'b' on an old day: both arms, overlapping at 'a'.
+    sql("INSERT INTO arms_days VALUES (20200104, TIMESTAMP '2020-01-04')")
+    sql("INSERT INTO arms_moments VALUES ('a', 20200104, 7), ('b', 20200101, 9)")
     val refreshed = Instant.parse("2024-06-02T00:00:00Z")
-    CalendarArmsProbe.sawArms = false
+    CalendarArmsProbe.sawDateArm = false
+    CalendarArmsProbe.sawEntityArm = false
     val receipt = EvaluationClock.withFixedClock(refreshed) {
       sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head()
     }
     receipt.getAs[String]("outcome") shouldBe "incremental_executed"
-    val id = receipt.getAs[String]("refresh_id")
-    RefreshProfileCatalog
-      .scanAll(spark)
-      .exists(r => r.refreshId == id && r.stepName == "clocked_slice_replace") shouldBe true
-    CalendarArmsProbe.sawArms shouldBe true
+    val id    = receipt.getAs[String]("refresh_id")
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(_.stepName).toSet
+    withClue(steps.toSeq.sorted.mkString(", ")) {
+      steps should contain allOf ("clocked_group_period", "clocked_slice_replace")
+    }
+    CalendarArmsProbe.sawDateArm shouldBe true
+    CalendarArmsProbe.sawEntityArm shouldBe true
     assertMvCorrect(mv, atInstant(query, refreshed))
   }
 }
 
 private object CalendarArmsProbe {
-  @volatile var sawArms = false
+  @volatile var sawDateArm   = false
+  @volatile var sawEntityArm = false
 }
 
-/** Sees a union whose every arm tests an input of a join by one column's hash. */
+/** Sees each arm's tests on its own inputs: the date arm tests only the calendar's dates and keeps every entity, the
+  * entity arm tests the fact's entities and rejects the changed dates of the calendar.
+  */
 class CalendarArmsProbe extends (SparkSessionExtensions => Unit) {
   private def conjuncts(condition: Expression): Seq[Expression] = condition match {
     case And(left, right) => conjuncts(left) ++ conjuncts(right)
     case other            => Seq(other)
   }
 
-  private def keyTested(plan: LogicalPlan): Boolean = plan.exists {
-    case j: Join =>
-      j.children.exists(_.exists {
-        case f: Filter =>
-          conjuncts(f.condition).exists(c => c.references.size == 1 && c.exists(_.isInstanceOf[XxHash64]))
-        case _ => false
-      })
+  private def scans(plan: LogicalPlan, table: String): Boolean = plan.exists {
+    case r: LogicalRelation => r.catalogTable.exists(_.identifier.table == table)
+    case _                  => false
+  }
+
+  // Whether `plan` reads `table`, apart from `other`, through a test of one column's hash, rejecting it if `negated`.
+  private def tests(plan: LogicalPlan, table: String, other: String, negated: Boolean): Boolean = plan.exists {
+    case f: Filter if scans(f.child, table) && !scans(f.child, other) =>
+      conjuncts(f.condition).exists { c =>
+        c.references.size == 1 && c.exists(_.isInstanceOf[XxHash64]) && c.isInstanceOf[Not] == negated
+      }
     case _ => false
   }
 
@@ -101,13 +115,11 @@ class CalendarArmsProbe extends (SparkSessionExtensions => Unit) {
     extensions.injectOptimizerRule(_ =>
       new Rule[LogicalPlan] {
         override def apply(plan: LogicalPlan): LogicalPlan = {
-          if (
-            plan.exists {
-              case u: Union => u.children.size > 1 && u.children.forall(keyTested)
-              case _        => false
-            }
-          )
-            CalendarArmsProbe.sawArms = true
+          val dates    = tests(plan, "arms_days", "arms_moments", negated = false)
+          val entities = tests(plan, "arms_moments", "arms_days", negated = false)
+          if (dates && !entities) CalendarArmsProbe.sawDateArm = true
+          if (entities && tests(plan, "arms_days", "arms_moments", negated = true))
+            CalendarArmsProbe.sawEntityArm = true
           plan
         }
       }
