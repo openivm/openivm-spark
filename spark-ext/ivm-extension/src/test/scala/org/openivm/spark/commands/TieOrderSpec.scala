@@ -113,6 +113,21 @@ class TieOrderSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
     ).foreach { case (query, expected) => withClue(query)(codes(query) shouldBe expected) }
   }
 
+  it("suggests one shared tie order for sibling winners without dropping their filters") {
+    def query(rank: String, other: String) =
+      s"SELECT max_by(k, $rank) a, $other(v, $rank) FILTER (WHERE v IS NOT NULL) b FROM tie_src"
+    val hints = findings(query("t", "max_by"))
+    hints.map(_.code) shouldBe Seq.fill(2)(TieOrder.AggregateCode)
+    hints.foreach(_.message should include("Rank by struct(t, k, v) instead of t"))
+    hints.head.message should include("FILTER (WHERE t IS NOT NULL)")
+    hints.last.message should include("AND t IS NOT NULL)")
+    codes(
+      "SELECT max_by(k, struct(t,k,v)) FILTER (WHERE t IS NOT NULL), " +
+        "max_by(v, struct(t,k,v)) FILTER (WHERE v IS NOT NULL AND t IS NOT NULL) FROM tie_src"
+    ) shouldBe empty
+    findings(query("t", "min_by")).foreach(_.message should include("shared input-row precedence"))
+  }
+
   it("flags a limit whose cutoff can fall within ties and names the columns that break them") {
     val tied = findings("SELECT k, t FROM tie_src ORDER BY t DESC LIMIT 1")
     tied.map(_.code) shouldBe Seq(TieOrder.LimitCode)

@@ -111,6 +111,98 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
     new Refreshed(steps, read.get(), before, after)
   }
 
+  it("repairs just two late ranking dates when four lookups only change unread timestamps") {
+    import org.apache.spark.sql.catalyst.expressions.{Attribute, In, Literal, XxHash64}
+    import org.apache.spark.sql.catalyst.plans.logical.Filter
+    import scala.jdk.CollectionConverters._
+
+    sql("""CREATE TABLE rd_fact USING DELTA AS SELECT 1 sub,2 reg,CAST(id%3 AS INT) sku,4 family,
+      |DATE'2026-01-01'+CAST(id DIV 3 AS INT) dt,1 zone,CAST(id AS INT) rec,TIMESTAMP'2026-01-01' seen
+      |FROM range(540)""".stripMargin)
+    sql(
+      """CREATE TABLE rd_quota USING DELTA AS SELECT 1 sub,2 reg,4 family,
+      |DATE'2026-01-01'+CAST(id AS INT) dt,CAST(id AS INT) rec,TIMESTAMP'2026-01-01' seen FROM range(180)""".stripMargin
+    )
+    val lookups = Seq("sub" -> "1", "reg" -> "2", "sku" -> "explode(array(0,1,2))", "family" -> "4")
+    lookups.foreach { case (key, value) =>
+      sql(s"CREATE TABLE rd_$key USING DELTA AS SELECT $value $key,'label' name,TIMESTAMP'2026-01-01' observed")
+    }
+    def ranking(extra: String): String =
+      s"""WITH q AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY sub,reg,family,dt ORDER BY seen DESC,rec,STRUCT(*)) rn FROM rd_quota),
+         |f AS (SELECT v.sub,v.reg,v.sku,v.dt,v.zone,v.rec,v.seen,q.seen qseen,a.name an,b.name bn,c.name cn,d.name dn,
+         |ROW_NUMBER() OVER (PARTITION BY v.sub,v.reg,v.sku,v.dt,v.zone ORDER BY v.seen DESC,v.rec ASC$extra) rn
+         |FROM rd_fact v JOIN rd_sub a ON a.sub=v.sub JOIN rd_reg b ON b.reg=v.reg JOIN rd_sku c ON c.sku=v.sku
+         |LEFT JOIN rd_family d ON d.family=v.family LEFT JOIN q ON v.sub=q.sub AND v.reg=q.reg AND
+         |v.family=q.family AND v.dt=q.dt AND q.rn=1),
+         |g AS (SELECT sub,reg,sku,dt,an,bn,cn,dn,MAX(seen) stamp,MAX(qseen) qstamp,MAX(rec) val,
+         |CONCAT_WS(',',SORT_ARRAY(COLLECT_SET(zone))) zones FROM f WHERE rn=1 GROUP BY sub,reg,sku,dt,an,bn,cn,dn),
+         |h AS (SELECT *,COALESCE(DATEDIFF(CURRENT_DATE(),TO_DATE(stamp))>7,TRUE) OR
+         |COALESCE(DATEDIFF(CURRENT_DATE(),TO_DATE(qstamp))>7,TRUE) stale FROM g)
+         |SELECT *,ROW_NUMBER() OVER (PARTITION BY sub,reg,dt ORDER BY stale,val DESC,STRUCT(*)) pos,
+         |DENSE_RANK() OVER (PARTITION BY sub,reg,dt ORDER BY stale,val DESC) ties FROM h SORT BY dt,pos""".stripMargin
+    val cases = Seq(("rd_auto", "", 2L), ("rd_author", ",STRUCT(*)", 180L))
+    val now   = java.time.Instant.parse("2026-07-01T12:00:00Z")
+    cases.foreach { case (view, extra, _) =>
+      EvaluationClock.withFixedClock(now)(sql(s"CREATE MATERIALIZED VIEW $view $strict AS ${ranking(extra)}"))
+      val stored = org.openivm.spark.common.MvCatalog
+        .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view))
+        .get
+        .querySql
+      stored.toLowerCase(java.util.Locale.ROOT) should not include "observed"
+      if (extra.nonEmpty) stored should include("ORDER BY v.seen DESC,v.rec ASC,STRUCT(*)")
+    }
+    lookups.foreach { case (key, _) => sql(s"UPDATE rd_$key SET observed=TIMESTAMP'2026-06-30'") }
+    sql("""INSERT INTO rd_fact SELECT 1,2,1,4,DATE'2026-01-01'+CAST(id AS INT),1,900,TIMESTAMP'2026-06-30'
+      |FROM range(2)""".stripMargin)
+    sql("INSERT INTO rd_quota SELECT 1,2,4,DATE'2026-01-01'+CAST(id AS INT),901,TIMESTAMP'2026-06-30' FROM range(2)")
+    cases.foreach { case (view, extra, expectedDates) =>
+      // Read the literal key predicate applied by the clocked slice, not the smaller set of rows its CDF writes.
+      val filters = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+      val listener = new QueryExecutionListener {
+        override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
+        override def onSuccess(name: String, qe: QueryExecution, nanos: Long): Unit =
+          qe.analyzed
+            .collectWithSubqueries { case f: Filter => f.condition }
+            .foreach(_.foreach {
+              case In(h: XxHash64, vs)
+                  if h.children.forall(_.isInstanceOf[Attribute]) && vs.forall(_.isInstanceOf[Literal]) =>
+                val fields = h.children.collect { case a: Attribute => a.name }
+                if (fields.nonEmpty && fields.forall(Set("sub", "reg", "dt"))) {
+                  filters.add(s"xxhash64(${fields.mkString(",")}) IN (${vs.map(_.sql).mkString(",")})")
+                }
+              case _ => ()
+            })
+      }
+      OpenIvmCostCountBus.drain(spark.sparkContext)
+      spark.listenerManager.register(listener)
+      val result =
+        try
+          EvaluationClock.withFixedClock(now)(
+            refresh(view, ranking(extra).replace("CURRENT_DATE()", "DATE'2026-07-01'"))
+          )
+        finally spark.listenerManager.unregister(listener)
+      result.ran("calendar_flag_repair") shouldBe true
+      def at(version: Long) = spark.read.format("delta").option("versionAsOf", version).load(mvDataLocation(view))
+      val before            = at(result.before)
+      val after             = at(result.after)
+      val feed = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", result.after)
+        .option("endingVersion", result.after)
+        .load(mvDataLocation(view))
+      def images(kind: String, update: String) =
+        feed.where(feed("_change_type").isin(kind, update)).selectExpr(before.columns.map(c => s"`$c`").toSeq: _*)
+      same(images("delete", "update_preimage"), before.exceptAll(after))
+      same(images("insert", "update_postimage"), after.exceptAll(before))
+      val scopes = filters.asScala.toSet.map { (filter: String) =>
+        before.where(filter).select("dt").distinct().collect().map(_.getDate(0).toLocalDate).toSet
+      }
+      val start = java.time.LocalDate.parse("2026-01-01")
+      withClue(s"$view: $filters") { scopes shouldBe Set((0L until expectedDates).map(start.plusDays).toSet) }
+    }
+  }
+
   private def joined(p: String): String =
     s"""WITH base AS (
        |  SELECT f.ts, r.path AS owner, r.account FROM ${p}_events f
