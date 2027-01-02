@@ -7533,19 +7533,19 @@ case class CreateMaterializedViewCommand(
     def declareSchema = if (requiredColumns.isEmpty) None else Some(declareSchemaAt(dataLocation, managedDataTarget))
     val sealLoad =
       declareSchema.map(_ => s"ALTER TABLE $target SET TBLPROPERTIES ('$CreateRecoveryWatermarksMarker'='true')")
-    def loadSql: String = if (declareSchema.isEmpty)
+    def loadSql(query: String): String = if (declareSchema.isEmpty)
       createDataWriteSql(
         stagedLoad.fold(dataLocation)(_.toString),
         layoutClause,
         tblPropsClause,
-        initialQuery,
+        query,
         managedDataTarget.filter(_ => stagedLoad.isEmpty)
       )
     else {
       val columns = physicalOutput.map(a => s"`${a.name.replace("`", "``")}`").mkString(", ")
-      s"INSERT INTO $target ($columns) $initialQuery"
+      s"INSERT INTO $target ($columns) $query"
     }
-    def dataWriteSql: String = (declareSchema.toSeq ++ Seq(loadSql) ++ sealLoad.toSeq).mkString(";\n")
+    def dataWriteSql: String = (declareSchema.toSeq ++ Seq(loadSql(initialQuery)) ++ sealLoad.toSeq).mkString(";\n")
     archived.filter(_.backed).foreach(RestoredGeneration.detachWrapper(spark, name, _))
     val rebind = archived.filterNot(_.backed)
     val catalogRegistrationSql =
@@ -8065,9 +8065,19 @@ case class CreateMaterializedViewCommand(
                             createProof,
                             allowRetry = ifNotExists
                           )
-                        } else spark.sql(loadSql)
+                        } else if (requiredColumns.isEmpty) spark.sql(loadSql(initialQuery))
+                        else {
+                          val rows = spark.sql(initialQuery)
+                          val temp = "openivm_declared_initial_" + UUID.randomUUID().toString.replace("-", "")
+                          // Fabric prepares INSERT twice; retain the source execution across both writer plans.
+                          org.apache.spark.sql.openivm.StreamingDatasetAccess
+                            .fromInternalRows(spark, rows.queryExecution.toRdd, rows.schema)
+                            .createTempView(temp)
+                          try spark.sql(loadSql(s"SELECT * FROM `$temp`"))
+                          finally TempViewSql.dropPrivateView(spark, temp)
+                        }
                       }
-                      sqlLog.recordExecutedStatement(loadSql)
+                      sqlLog.recordExecutedStatement(loadSql(initialQuery))
                       if (!skipCreate) sealLoad.foreach { ddl =>
                         spark.sql(ddl)
                         sqlLog.recordExecutedStatement(ddl)
