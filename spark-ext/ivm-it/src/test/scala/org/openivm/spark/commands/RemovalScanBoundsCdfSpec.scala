@@ -298,6 +298,40 @@ class RemovalScanBoundsCdfSpec extends IvmParitySpecBase("removal-scan-bounds") 
     bag(feed(after).where("_change_type = 'insert'").select("t", "v"), actual)
   }
 
+  it("keeps locked-parent projection deletes exact when a date bound omits the key") {
+    val name = "rsb_locked_date"
+    val near = "DATE '1970-01-01'"
+    val far  = "DATE '2041-01-01'"
+    sql(
+      s"CREATE TABLE $name(d DATE, v STRING) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    sql(s"INSERT INTO $name VALUES ($near,'keep')")
+    sql(s"INSERT INTO $name VALUES ($far,'gone'),($far,'gone')")
+    val head   = registered(name)
+    val marker = DeltaInputRefresh.nextMarker("projection", head).get
+    SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+      isolated.udf.register("unix_date", (_: java.sql.Date) => 0)
+      val net     = isolated.sql(s"SELECT $far AS d, 'gone' AS v, CAST(-2 AS DECIMAL(38,0)) AS openivm_multiplicity")
+      val current = isolated.sql(s"SELECT $near AS d, 'keep' AS v")
+      DeltaInputRefresh.withTransaction(isolated, marker) {
+        org.openivm.spark.analyzer.DeltaWriteTransactions.fenced(head) {
+          NetProjection.write(net, name, head.deltaLog.dataPath.toString, head.version, Some(current))((_, _) =>
+            Some("true")
+          )
+        }
+      }
+    }
+    val after = registered(name)
+    after.version shouldBe head.version + 1L
+    after.transactions(marker.appId) shouldBe marker.version
+    bag(spark.table(name), sql(s"SELECT $near AS d, 'keep' AS v"))
+    bag(
+      feed(after).where("v = 'gone'").select("d", "_change_type"),
+      sql(s"SELECT * FROM VALUES ($far,'delete'),($far,'delete') AS t(d,kind)")
+    )
+  }
+
   it("reads one published data file rather than all 32 files to delete one row") {
     val query = "SELECT k, payload FROM rsb_cost_source"
     sql("CREATE TABLE rsb_cost_source(k BIGINT, payload STRING) USING DELTA")
