@@ -141,21 +141,25 @@ abstract class ClockWindowRegionProofCases(prefix: String, sourceOptions: String
   }
 
   if (sourceOptions.isEmpty)
-    it("does not prove CREATE rows truncated by the millisecond writer") {
+    it("keeps microsecond clock-window rows and their proof under a caller's millisecond writer") {
       val (src, view) = (s"${prefix}_millis_ev", s"${prefix}_millis")
       val query = seed(src).replace(
         "id, event_time, kind",
         "id, event_time, named_struct('captured', event_time + INTERVAL 123 MICROSECONDS) AS payload"
       )
-      MvCommandHelper.withSessionConf(spark, Map("spark.sql.parquet.outputTimestampType" -> "TIMESTAMP_MILLIS")) {
-        EvaluationClock.withFixedClock(T0) {
-          sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
-        }
+      val writer = "spark.sql.parquet.outputTimestampType"
+      def storedMicros(id: String): Long =
+        sql(s"SELECT unix_micros(payload.captured) % 1000L FROM $view WHERE id = '$id'").head().getLong(0)
+      MvCommandHelper.withSessionConf(spark, Map(writer -> "TIMESTAMP_MILLIS")) {
+        created(view, query)
+        storedMicros("b") shouldBe 123L
+        spark.conf.get(writer) shouldBe "TIMESTAMP_MILLIS"
+        ExactTextCdf.forgetProofsForTesting()
+        val steps = refreshed(view, query, hours(1))
+        steps("stored_rows_proof") should startWith("proof=clock_window;outcome=reused;version=")
+        storedMicros("f") shouldBe 123L
+        spark.conf.get(writer) shouldBe "TIMESTAMP_MILLIS"
       }
-      meta(view).refreshTypeName shouldBe RefreshTypeCode.ClockWindowRecomputeName
-      sql(s"SELECT unix_micros(payload.captured) % 1000L FROM $view WHERE id = 'b'").head().getLong(0) shouldBe 0L
-      ExactTextCdf.forgetProofsForTesting()
-      meta(view).properties.keySet should not contain (ExactTextCdf.ClockWindowRowsProperty)
     }
 
   // A subscription's own scope refuses a redefined catalog view.
