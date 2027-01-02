@@ -1,17 +1,24 @@
 package org.openivm.spark.commands
 
+import org.apache.hadoop.fs.Path
+import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
 import org.apache.spark.sql.catalyst.expressions.{And, GreaterThan, Literal, Rand}
 import org.apache.spark.sql.catalyst.plans.physical.UnknownPartitioning
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.delta.files.TahoeFileIndex
+import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.joins.{BalancedJoinInputExec, BroadcastNestedLoopJoinExec, CartesianProductExec}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.optimizer.BalanceRangeJoinInputs
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import scala.jdk.CollectionConverters._
 
 class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with CdfMode {
   override protected def sparkMaster: String = "local[4]"
@@ -39,11 +46,18 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
       .range(0L, rowCount, 1L, 1)
       .selectExpr(
         "CAST(CASE WHEN id % 16 < 2 THEN NULL ELSE id DIV 2 END AS INT) AS k",
-        "CAST(CASE WHEN id % 32 < 4 THEN NULL ELSE (id DIV 2) % 7 END AS INT) AS payload"
+        "CAST(CASE WHEN id % 32 < 4 THEN NULL ELSE (id DIV 2) % 7 END AS INT) AS payload",
+        "xxhash64(id) AS ballast"
       )
     // A single large row group makes nominal file splits a poor measure of runnable work.
-    source.write.format("delta").option("parquet.block.size", "134217728").saveAsTable(skewed)
-    source.write.format("delta").option("parquet.block.size", "1048576").saveAsTable(balanced)
+    val hadoop = spark.sparkContext.hadoopConfiguration
+    val savedBlockSize = Option(hadoop.get("parquet.block.size"))
+    try {
+      hadoop.setLong("parquet.block.size", 134217728L)
+      source.write.format("delta").saveAsTable(skewed)
+      hadoop.setLong("parquet.block.size", 1048576L)
+      source.write.format("delta").saveAsTable(balanced)
+    } finally savedBlockSize.fold(hadoop.unset("parquet.block.size"))(hadoop.set("parquet.block.size", _))
     spark
       .range(0L, 256L, 1L, 1)
       .selectExpr("CAST(id AS INT) AS k", "CAST(id % 7 AS INT) AS payload")
@@ -57,8 +71,31 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
         s"CAST((id + 1) * ${rowCount / 4} AS INT) AS hi"
       )
       .createOrReplaceTempView(bounds)
-    spark.table(skewed).inputFiles.length shouldBe 1
-    spark.table(balanced).inputFiles.length shouldBe 1
+    Seq(skewed, balanced).foreach { table =>
+      val scan = nodes(spark.table(table).queryExecution.executedPlan).collectFirst {
+        case scan: FileSourceScanExec => scan
+      }.getOrElse(fail(s"$table did not plan a file scan"))
+      val index = scan.relation.location match {
+        case index: TahoeFileIndex => index
+        case other => fail(s"$table planned ${other.getClass.getName}, not a Delta file index")
+      }
+      val files = index.matchingFiles(scan.partitionFilters, scan.dataFilters)
+      files.size shouldBe 1
+      withClue(s"$table selected Delta statistics: ") {
+        files.head.numLogicalRecords shouldBe Some(rowCount)
+        files.head.size should be > 4L * 131072L
+      }
+      val path = new Path(spark.table(table).inputFiles.head)
+      val reader = ParquetFileReader.open(HadoopInputFile.fromPath(path, hadoop))
+      try {
+        val groups = reader.getFooter.getBlocks.asScala
+        withClue(s"$table row-group counts: ${groups.map(_.getRowCount).mkString(",")}: ") {
+          groups.map(_.getRowCount).sum shouldBe rowCount
+          if (table == skewed) groups.size shouldBe 1
+          else groups.size should be >= 4
+        }
+      } finally reader.close()
+    }
   }
 
   private def nodes(plan: SparkPlan): Seq[SparkPlan] = plan +: (plan match {
@@ -89,6 +126,11 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
   private def owned[A](settings: Map[String, String] = Map.empty)(body: SparkSession => A): A =
     SparkSessionAccess.withIsolatedSession(spark) { session =>
       settings.foreach { case (key, value) => session.conf.set(key, value) }
+      withClue("engine clone scope before planning: ") {
+        SparkSession.getActiveSession shouldBe Some(session)
+        SQLConf.get.getConfString(FeatureGate.TextScanGuardScopeKey, "false") shouldBe
+          settings.getOrElse(FeatureGate.TextScanGuardScopeKey, "true")
+      }
       body(session)
     }
 
