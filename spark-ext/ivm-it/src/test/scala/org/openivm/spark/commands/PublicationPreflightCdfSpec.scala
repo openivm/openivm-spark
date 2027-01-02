@@ -49,6 +49,21 @@ class PublicationPreflightCdfSpec extends IvmParitySpecBase("publication-preflig
     }
   }
 
+  it("rejects partitioning every visible DISTINCT column before registering a fresh publisher") {
+    sql("CREATE TABLE pft_fresh_src USING DELTA AS SELECT 1 AS k")
+    val error = intercept[Exception] {
+      sql(
+        "CREATE MATERIALIZED VIEW pft_fresh_mv TBLPROPERTIES ('openivm.publish.table'='pft_fresh') " +
+          "PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS " +
+          "SELECT DISTINCT k FROM pft_fresh_src"
+      )
+    }
+    error should not be a[org.apache.spark.sql.catalyst.parser.ParseException]
+    error.getMessage.toLowerCase(java.util.Locale.ROOT) should include("partition")
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("pft_fresh_mv")) shouldBe None
+    spark.catalog.tableExists("pft_fresh") shouldBe false
+  }
+
   it("preflights the declared stats columns instead of reinstating the old list after a drop") {
     val out = "pft_stats"
     sql("CREATE TABLE pft_stats_src USING DELTA AS SELECT 1 AS k, 2 AS v")

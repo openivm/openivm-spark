@@ -8364,7 +8364,8 @@ case class CreateMaterializedViewCommand(
           registerView()
           recordDirectGeneration()
         }
-        val publicationPlan = PublishedTable.prepare(spark, meta, replaced, analyzed.schema, publicOutputs)
+        val publicationPlan =
+          PublishedTable.prepare(spark, meta, replaced, analyzed.schema, publicOutputs, partitionColumns)
         val beforeKindOrPlain = plainTarget.map(t => t.path -> t.id).orElse {
           replaced.filter(_ => kindChange).map(old => old.location -> old.properties(MvMetadata.TargetDeltaTableIdKey))
         }

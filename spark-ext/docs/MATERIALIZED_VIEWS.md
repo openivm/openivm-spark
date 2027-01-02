@@ -158,6 +158,8 @@ At a managed lakehouse path, the view's constrained CREATE and the reserved
 publication can retry beside OneLake's conversion records and its auto-discovered
 MANAGED Delta entry for that exact path. Other registrations still refuse.
 An occupied destination is still refused at the original CREATE.
+For a new partitioned publication at least one visible output column must be
+unpartitioned. Hidden maintenance columns do not count.
 Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
 (subject to retention) and `openivm.publication.reason=replace_takeover`.
 A concurrent destination change refuses the commit. Location checks

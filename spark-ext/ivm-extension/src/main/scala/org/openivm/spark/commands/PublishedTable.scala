@@ -280,7 +280,8 @@ private[commands] object PublishedTable {
       meta: MvMetadata,
       old: Option[MvMetadata],
       physical: StructType,
-      names: PublicOutputNames
+      names: PublicOutputNames,
+      partitionColumns: Seq[String]
   ): Map[String, String] = {
     if (!meta.properties.contains(Table)) return Map.empty
     val target   = sibling(spark, meta)
@@ -301,8 +302,11 @@ private[commands] object PublishedTable {
         !MvCatalog.relationExists(spark, sqlIdent(target)) && ReservedCreate.emptyTarget(spark, tablePath),
         s"Refusing existing publication destination $target without an explicit takeover"
       )
-      clusterOverride(props).foreach { keys =>
-        validateDestinationLayout(expected, Nil, keys.map(Seq(_)), deltaProperties(props), spark)
+      clusterOverride(props) match {
+        case Some(keys) => validateDestinationLayout(expected, Nil, keys.map(Seq(_)), deltaProperties(props), spark)
+        case None if partitionColumns.nonEmpty =>
+          DeltaOptionsAccess.validatePartitions(expected, partitionColumns.map(names.publicName))
+        case None => ()
       }
       val source = DeltaTableVersion.requireSnapshot(spark, meta.location)
       binding ++ Map(
