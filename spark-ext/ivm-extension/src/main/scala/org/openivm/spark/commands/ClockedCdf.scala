@@ -3,6 +3,7 @@ package org.openivm.spark.commands
 import org.openivm.spark.common.SparkRelease
 
 import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal, Now}
@@ -620,9 +621,11 @@ private[commands] object ClockedCdf {
       def wholeUpdate(proofDue: Boolean): Option[Update] = {
         val conf      = spark.sessionState.conf
         lazy val rows = pinned.initialRows(spark, plan.frozen)
+        // Files that hold milliseconds store other values than the query returns, so the write proves nothing.
+        val lossless = conf.parquetOutputTimestampType != SQLConf.ParquetOutputTimestampType.TIMESTAMP_MILLIS
         for {
           load <- RepairLimit.of(spark, meta).map(_.limitMs)
-          if plan.publishesWhole && agedNames.isEmpty && !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
+          if lossless && plan.publishesWhole && agedNames.isEmpty && !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
             !meta.properties.get(TieOrder.DependentKey).contains("true") && !RepairLimit.returnsFloatSums(plan.frozen)
           costs = new RepairLimit.Costs(meta, load)
           first = (proofDue || costs.repairCostsMore(RepairLimit.CalendarUnknownMs)) && PublishedChanges.acceptsSlice(
