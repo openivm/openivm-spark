@@ -55,16 +55,9 @@ private[commands] object WindowAppendCut {
       cut.sources.size != 2 || cut.sources.map(_.dataPath).distinct.size != 2 ||
       !cut.sources.forall(_.tracked) || before.identities != cut.identities
     ) return None
-    def files(head: Snapshot): Option[Seq[AddFile]] =
-      head.checksumOpt
-        .flatMap(c => c.allFiles.filter(_.size == c.numFiles))
-        .orElse {
-          LockedDeltaScan.committedFiles(head, spark.sessionState.conf, whole = true)
-        }
-        .orElse {
-          val read = head.allFiles.take(MaxFiles + 1)
-          if (read.length <= MaxFiles) Some(read.toIndexedSeq) else None
-        }
+    def files(head: Snapshot): Seq[AddFile] =
+      LockedDeltaScan.committedFiles(head, spark.sessionState.conf, whole = true)
+        .getOrElse(head.allFiles.take(MaxFiles + 1).toIndexedSeq)
     val sides = cut.sources.map { source =>
       val log   = cut.verifiedLog(spark, source)
       val head  = StatementSnapshots.at(log, source.version)
@@ -77,12 +70,12 @@ private[commands] object WindowAppendCut {
       ) return None
       // Log replay and the checksum can encode different stats or dataChange flags for the same immutable file.
       def identity(f: AddFile) = (f.path, f.partitionValues, f.size, f.modificationTime)
-      val old     = files(prior).getOrElse(return None)
-      val current = files(head).getOrElse(return None)
+      val old     = prior.checksumOpt.flatMap(c => c.allFiles.filter(_.size == c.numFiles)).getOrElse(files(prior))
+      val current = files(head)
       val paths   = old.iterator.map(_.path).toSet
       val fresh   = current.filterNot(f => paths(f.path))
       if (
-        old.isEmpty || old.size != paths.size || fresh.isEmpty ||
+        old.isEmpty || old.size != prior.numOfFiles || current.size != head.numOfFiles || old.size != paths.size || fresh.isEmpty ||
         !old.iterator.map(identity).toSet.subsetOf(current.iterator.map(identity).toSet) ||
         old.exists(_.deletionVector != null) || current.exists(_.deletionVector != null) ||
         current.map(_.path).distinct.size != current.size ||
