@@ -390,7 +390,7 @@ private[commands] object PublishedTable {
     val expected                         = keys(a)
     val actual                           = keys(b)
     require(
-      expected.exceptAll(actual).isEmpty && actual.exceptAll(expected).isEmpty,
+      WideConstraints.planning(expected)(expected.exceptAll(actual).isEmpty && actual.exceptAll(expected).isEmpty),
       "Takeover row parity failed (EXCEPT ALL); original retained"
     )
   }
