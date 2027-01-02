@@ -1423,6 +1423,22 @@ definitions. CREATE records whether a definition is tie-dependent, and the
 doesn't recheck a view's definition, so existing `INCREMENTAL STRICT` views
 keep refreshing.
 
+### Empty text partition values
+
+Delta stores an empty string in a partition column as NULL, so a later refresh
+could no longer find the rows it has to replace. A view that is partitioned by a
+text column and whose refresh can't repair this refuses a CREATE or REFRESH that
+would write such a value, with `MATERIALIZED_VIEW_EMPTY_PARTITION_KEY`. Nothing
+is written. Either:
+
+- recreate the view with `NULLIF(<value>, '')` for the partition column, or
+- remove the empty values from its inputs and refresh it again. Use
+  `REFRESH MATERIALIZED VIEW <view> FULL` if an earlier release already stored
+  such rows.
+
+`spark.openivm.emptyPartitionKeys.refuse.enabled=false` turns the refusal off.
+The view can then silently keep or repeat rows it should have replaced.
+
 ### Bounded unordered LIMIT under INCREMENTAL STRICT
 
 Set `spark.openivm.anyRowsLimit.enabled=true` in the Spark session that creates

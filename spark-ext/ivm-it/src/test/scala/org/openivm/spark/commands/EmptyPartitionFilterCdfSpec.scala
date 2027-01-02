@@ -11,7 +11,9 @@ class EmptyPartitionFilterCdfSpec extends IvmParitySpecBase("empty-partition-fil
     FeatureGate.ProfileRefreshKey        -> "true",
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
     FeatureGate.DeltaAutoCompactKey      -> "false",
-    "spark.sql.session.timeZone"         -> "UTC"
+    // These rows can still be stored from before such keys were refused.
+    EmptyTextPartitions.Refuse   -> "false",
+    "spark.sql.session.timeZone" -> "UTC"
   )
 
   private val json = new ObjectMapper()
