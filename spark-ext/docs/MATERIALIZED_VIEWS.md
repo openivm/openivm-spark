@@ -2903,7 +2903,27 @@ For ordinary inputs that were replaced or redefined, the existing stale-load
 rebuild remains available: a separate precommit receipt must prove the same
 declaration, analysis namespace, settings and committed load before ownership checks can discard
 that unclaimed, uncertified generation. Row changes alone do not trigger this
-rebuild. A changed declaration cannot use this receipt to discard the old load.
+rebuild. The declaration receipt alone never authorizes discarding another declaration's load.
+
+A separate ownership receipt, written before each CREATE commit, binds the
+actual commit chain, table identity, name and state-publication scope without
+adopting the original SQL's rows. For ordinary CDF inputs, a changed declaration
+can rebuild an exclusively owned, unpublished generation. This also covers a
+discovered Delta registration and an original grouped-view wrapper whose
+pre-DDL intent still matches. Normal CREATE IF NOT EXISTS, DROP MATERIALIZED
+VIEW IF EXISTS followed by CREATE, dropping physical names followed by CREATE,
+and explicit CREATE without IF NOT EXISTS all use the same ownership checks.
+The original directory, including unlogged files, is retained intact under
+`_ivm/create-residue/<table-id>`; only its original catalog names are detached.
+An unchanged declaration continues using its original committed generation.
+
+Published generations, other catalog claims or readers, missing ownership
+receipts, and changed wrappers are never reclaimed. Retention currently requires
+a proven regular local filesystem without redirection or bind mounts. OneLake
+and other filesystems refuse before mutation: retry the original SQL and then
+replace the completed view, or use a different name. Legacy residues without
+the new ownership receipt retain their existing recovery restrictions.
+
 Adoption with
 missing or different evidence, a different declaration, or a changed target fails closed
 with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this

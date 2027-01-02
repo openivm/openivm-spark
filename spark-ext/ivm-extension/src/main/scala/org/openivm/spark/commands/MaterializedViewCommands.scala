@@ -3573,6 +3573,81 @@ private[commands] object MvCommandHelper {
       case _ => false
     })
 
+  def reclaimOwnedCreate(
+      spark: SparkSession,
+      name: TableIdentifier,
+      data: TableIdentifier,
+      location: String,
+      target: Snapshot
+  ): Boolean = {
+    if (
+      !CreateRecoveryProof.ownsGeneration(spark, name, location, target) ||
+      CreatePublicationLedger.published(spark, location, target.metadata.id) ||
+      target.metadata.configuration.contains(InterceptLoadKey) ||
+      target.metadata.configuration.contains(DeltaSourcePolicy.Property) ||
+      target.metadata.configuration.contains(AnyRowsLimit.Property) ||
+      target.metadata.configuration.contains(ReservedCreate.Key)
+    ) return false
+    CreatePublicationLedger.requireUnpublished(spark, location, target.metadata.id)
+    require(
+      !StreamingDependencyWitness.archivedPath(spark, StreamingTableMetadata.normalizePath(spark, location)),
+      "Cannot replace an archived CREATE generation"
+    )
+    val registration = registeredCatalogEntry(spark, data)
+    val registered = validateCatalogRegistration(
+      spark,
+      data,
+      location,
+      requireExists = false,
+      expectedTableId = Some(target.metadata.id)
+    )
+    val wrapper = if (name != data && SessionCatalogLookup.tableExists(spark, name)) {
+      val desc = SessionCatalogLookup.getTableMetadata(spark, name)
+      require(
+        CreateRecoveryProof.ownsWrapper(spark, name, data, location, target, desc),
+        s"Cannot prove ownership of unregistered CREATE wrapper ${sqlIdent(name)}. " +
+          "Keep it and use a different materialized-view name. Nothing was modified."
+      )
+      Some(desc)
+    } else None
+    val external = spark.sharedState.externalCatalog
+    val original = normalizeDeltaPath(new Path(location))
+    def hasCatalogReader: Boolean = external.listDatabases().exists { database =>
+      external.listTables(database).exists { table =>
+        val entry = external.getTable(database, table)
+        entry.tableType == CatalogTableType.VIEW &&
+        !wrapper.contains(entry) &&
+        readDeltaPaths(spark.table(sqlIdent(entry.identifier)).queryExecution.analyzed)
+          .fold(true)(_.contains(original))
+      }
+    }
+    def unclaimed: Boolean =
+      unclaimedCreateData(spark, name, data, location, own = registered, includeNested = true, wrapper = wrapper) &&
+        !hasCatalogReader &&
+        Seq(metaName(name), name.table).forall(key =>
+          StreamingDependencyCatalog.directChildren(spark, StreamingDependencyCatalog.materializedIdentity(key)).isEmpty
+        )
+    require(unclaimed, s"Unpublished CREATE location is claimed: $location. Keep its data and use a different name.")
+    def sameCatalog: Boolean = registeredCatalogEntry(spark, data) == registration &&
+      wrapper.forall(desc => SessionCatalogLookup.tableMetadata(spark, name).contains(desc))
+    val retained = ManagedCreateResidue.retainCreate(spark, new Path(location), target.metadata.id) { moved =>
+      val now = DeltaTableVersion.requireSnapshot(spark, moved.toString)
+      now.metadata.id == target.metadata.id && now.version == target.version && sameCatalog && unclaimed &&
+      CreateRecoveryProof.ownsGeneration(spark, name, location, now)
+    }
+    if (retained) {
+      require(sameCatalog, "CREATE catalog changed before detaching the retained generation")
+      wrapper.foreach(_ => spark.sql(s"DROP VIEW ${sqlIdent(name)}").collect())
+      if (registered) {
+        require(registeredCatalogEntry(spark, data) == registration, "CREATE registration changed before detaching")
+        spark.sql(s"DROP TABLE ${sqlIdent(data)}").collect()
+      }
+      CreateRecoveryProof.retireStaged(spark, location, target)
+      StreamingDependencyWitness.discardMaterializedCreate(spark, location)
+    }
+    retained
+  }
+
   /** DROP IF EXISTS of a missing view reclaims what an interrupted CREATE of that name left behind. */
   def reclaimInterruptedCreates(spark: SparkSession, name: TableIdentifier): Unit =
     if (StreamingDependencyWitness.configured(spark)) {
@@ -3587,7 +3662,11 @@ private[commands] object MvCommandHelper {
       if (candidates.nonEmpty)
         MvCatalog.withLifecycle(spark, name) {
           candidates.foreach { case (view, data, location) =>
-            reclaimInterruptedCreate(spark, view, data, location, None)
+            if (DeltaTable.isDeltaTable(spark, location)) {
+              val target = DeltaTableVersion.requireSnapshot(spark, location)
+              if (!reclaimOwnedCreate(spark, view, data, location, target))
+                reclaimInterruptedCreate(spark, view, data, location, None)
+            }
           }
         }
     }
@@ -6713,6 +6792,23 @@ case class CreateMaterializedViewCommand(
       new CreateRecoveryProof(spark, this, analyzed, fingerprint, dataLocation, usesBackingDataTable)
     def existingRelation(): Nothing =
       throw new AnalysisException("TABLE_OR_VIEW_ALREADY_EXISTS", Map("relationName" -> sqlIdent(name)))
+    if (
+      !replacingTarget && archived.isEmpty && recovery.isEmpty && managedParents.isEmpty &&
+      DeltaTable.isDeltaTable(spark, dataLocation)
+    ) {
+      val target = DeltaTableVersion.requireSnapshot(spark, dataLocation)
+      if (CreateRecoveryProof.ownsGeneration(spark, name, dataLocation, target)) {
+        val changed =
+          try {
+            reservationProof.verify(target, registered = false)
+            false
+          } catch {
+            case _: org.openivm.spark.common.OpenIvmCreateNotAdoptedException => true
+          }
+        if (changed)
+          reclaimOwnedCreate(spark, name, dataIdent, dataLocation, target)
+      }
+    }
     val existingWrapper =
       if (
         !replacingTarget && archived.isEmpty && usesBackingDataTable && MvCatalog.relationExists(spark, sqlIdent(name))
@@ -8422,6 +8518,14 @@ case class CreateMaterializedViewCommand(
             var viewSucceeded = false
             try {
               val desc = existingWrapper.fold {
+                if (createProof.nonEmpty && managedParents.isEmpty)
+                  CreateRecoveryProof.stageWrapper(
+                    spark,
+                    name,
+                    dataLocation,
+                    DeltaTableVersion.requireSnapshot(spark, dataLocation),
+                    view
+                  )
                 wrapperDdlIssued = true
                 spark.sql(viewSql)
                 val installed = SessionCatalogLookup.getTableMetadata(spark, name)
