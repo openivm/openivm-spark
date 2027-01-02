@@ -16,6 +16,7 @@ private[commands] final case class StrictWindowBinding(
     resultHash: String,
     recovery: Option[(String, String)] = None,
     orders: Seq[String] = Nil,
+    groupedOrders: Seq[String] = Nil,
     columns: Map[Int, Seq[String]] = Map.empty
 ) {
   def value: String = {
@@ -83,12 +84,11 @@ private[commands] object StrictWindowBinding {
     val submitted = cmd.originalQueryText
     if (
       !Incrementalization.checksDeterminism || cmd.refreshPolicy != RefreshPolicy.IncrementalStrict || cmd.windowOrder.nonEmpty ||
-      !submitted.toUpperCase(java.util.Locale.ROOT).contains("OVER") || CTESubstitution(
-        cmd.query
-      ).collectWithSubqueries {
+      (!submitted.toUpperCase(java.util.Locale.ROOT).contains("OVER") && !StrictGroupedOrder.mayContain(submitted)) ||
+      CTESubstitution(cmd.query).collectWithSubqueries {
         case p if p.expressions.exists(_.exists {
               case _: WindowExpression | _: UnresolvedWindowExpression => true
-              case _                                                   => false
+              case e                                                   => StrictGroupedOrder.writtenPicker(e)
             }) =>
           true
       }.isEmpty
@@ -155,7 +155,7 @@ private[commands] object StrictWindowBinding {
       Some(
         saved
           .getOrElse(StrictWindowBinding(owner, authored, offsets, hash, columns = result.columns))
-          .copy(orders = result.orders)
+          .copy(orders = result.orders, groupedOrders = result.groupedOrders)
       )
     )
   }
