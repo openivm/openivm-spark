@@ -4521,6 +4521,22 @@ The probe requires one exact registered CDF range per changed source and a
 matching, unambiguous schema. If it cannot prove the public row bag is
 unchanged, the normal refresh continues. Terminal windows do not run the probe.
 
+## Concentrated range-join inputs
+
+A large Parquet row group can put nearly all rows in a few tasks even when Spark
+plans hundreds of file splits. For its own batch statements, OpenIVM can distribute
+such input rows before a native Cartesian or supported broadcast nested-loop join.
+It leaves user queries and streaming plans unchanged.
+
+Complete Delta file row counts nominate only large, concentrated scans through
+deterministic projections and filters. A counts-only scan then measures the actual
+rows per partition. Inputs below 1,048,576 rows, or whose largest partition is at
+most twice the target average, keep their rows without an added shuffle. Otherwise,
+Spark's round-robin shuffle spreads them over at most the available cores, with at
+least about 65,536 rows per target task. This adds one narrow scan pass for a
+nominated input, not a second evaluation of an arbitrary join or aggregate. A
+Cartesian join is eligible only when its other input has one partition.
+
 ## Skewed existence joins
 
 With OpenIVM and Spark adaptive execution enabled, standard sort-merge and shuffled-hash
