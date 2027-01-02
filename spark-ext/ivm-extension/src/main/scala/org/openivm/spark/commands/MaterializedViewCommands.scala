@@ -15277,6 +15277,7 @@ case class RefreshMaterializedViewCommand(
           cdfChangeBatches.size == changeBatches.size && unreadReplacements.nonEmpty
         if (lenientCdf && (!eligible || !clockedProgram.exists(_.idle(meta))))
           refuseLenientFileReads()
+        val planning = System.nanoTime()
         val result =
           if (eligible)
             try
@@ -15346,6 +15347,8 @@ case class RefreshMaterializedViewCommand(
                 batch.startVersionExclusive
               )
             } yield source.metadata.id
+            // A repair reads and nets its changes before it writes, which can take as long as the write.
+            val planned = System.nanoTime() - planning
             var started = 0L
             return applyBoundedCdf(
               cdfChangeBatches,
@@ -15357,7 +15360,7 @@ case class RefreshMaterializedViewCommand(
               ),
               repaired = update.repaired()
             )({
-              started = System.nanoTime();
+              started = System.nanoTime() - planned
               calendarSource.fold(update.write()) { id =>
                 RefreshCommitEvidence.calendarWrite(
                   spark,
