@@ -113,9 +113,31 @@ private[commands] object PublishedTable {
   def intendsDestination(meta: MvMetadata, path: String): Boolean =
     meta.properties.get(Location).contains(path)
 
+  /** False for a view that a build without publications registered, although it declares one (#834). */
+  def recorded(meta: MvMetadata): Boolean = meta.properties.contains(Location)
+
+  private def requireRecorded(meta: MvMetadata): Unit =
+    require(
+      recorded(meta),
+      s"${sqlIdent(meta.name)} declares $Table, but the build that created it did not publish it; " +
+        "repeat its original CREATE MATERIALIZED VIEW IF NOT EXISTS to publish it, then refresh"
+    )
+
+  private def record(spark: SparkSession, meta: MvMetadata): MvMetadata = {
+    val names      = PublicOutputNames.of(meta.properties)
+    val partitions = DeltaTableVersion.requireSnapshot(spark, meta.location).metadata.partitionColumns
+    val binding =
+      prepare(spark, meta, None, spark.table(sqlIdent(meta.name)).schema, names, partitions) - OrderedBacking
+    OpenIvmStateSync.checkWriter(spark)
+    MvCatalog.updateProperties(spark, meta.name, meta.properties ++ binding)
+    OpenIvmStateSync.backupNow(spark)
+    meta.copy(properties = meta.properties ++ binding)
+  }
+
   def requiresCreate(spark: SparkSession, meta: MvMetadata): Boolean = {
     val props = meta.properties
     if (!props.contains(Table)) return false
+    if (!recorded(meta)) return true
     val target = sibling(spark, meta)
     if (!MvCatalog.relationExists(spark, sqlIdent(target))) return true
     if (props.contains(EmptyStart) && DeltaLog.forTable(spark, new Path(props(Location))).update().version < 0L)
@@ -365,6 +387,7 @@ private[commands] object PublishedTable {
         requireUnclaimed(spark, meta, DeltaTableVersion.requireSnapshot(spark, meta.location).metadata.id, path, owner)
       val prior = old match {
         case Some(view) =>
+          requireRecorded(view)
           require(!changesDestination(view, props), "Replacement changes publication destination")
           verify(view, head, publicationVersion(head))
           Some(generation(view))
@@ -490,6 +513,7 @@ private[commands] object PublishedTable {
 
   def beforeRefresh(spark: SparkSession, meta: MvMetadata): Unit = {
     strict(spark)
+    requireRecorded(meta)
     val log = logFor(spark, sibling(spark, meta))
     require(normalizePath(spark, log.dataPath) == meta.properties(Location), "Published table moved")
     val head = log.update()
@@ -511,13 +535,22 @@ private[commands] object PublishedTable {
       expected: Option[MvMetadata] = None
   ): Unit = {
     val creating = declaration.nonEmpty
-    val found = expected
+    def registration = expected
       .orElse(MvCatalog.lookupForRelation(spark, name))
       .filter(_.properties.contains(Table))
       .getOrElse(throw new IllegalStateException(s"Missing publisher registration for $name"))
-    MaterializedViewLifecycle.requireFeatureLevel(found)
+    MaterializedViewLifecycle.requireFeatureLevel(registration)
+    // REFRESH refuses this view until it is published, so finish its stopped refresh here.
+    if (declaration.exists(_.ifNotExists)) {
+      val live = registration
+      if (!recorded(live) && MvStateLag.unacknowledged(spark, live).nonEmpty)
+        RefreshMaterializedViewCommand(name, onCompleted = Some(_ => ())).run(spark)
+    }
+    val found = registration
     if (FeatureGate.stateSyncAsyncEnabled(spark)) OpenIvmStateSync.backupNow(spark)
-    RefreshMutex.withLocks(mvLockKeys(spark, name, Some(found)) :+ deltaPathLockKey(found.properties(Location))) {
+    val destination =
+      found.properties.get(Location).fold(destinationLock(spark, name, found.properties(Table)))(deltaPathLockKey)
+    RefreshMutex.withLocks(mvLockKeys(spark, name, Some(found)) :+ destination) {
       var meta = MvCatalog
         .lookupForRelation(spark, name)
         .filter(_ == found)
@@ -531,6 +564,7 @@ private[commands] object PublishedTable {
           "Publication retry differs from the original CREATE"
         )
         if (enabling) MaterializedViewReplacement.requireEquivalent(spark, original, meta)
+        if (!recorded(meta)) meta = record(spark, meta)
       }
       val props        = if (enabling) meta.properties + (ReplaceRows -> "true") else meta.properties
       val target       = sibling(spark, meta)
