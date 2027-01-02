@@ -1,9 +1,10 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.SparkSessionExtensions
+import org.apache.spark.sql.{SparkSession, SparkSessionExtensions}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.openivm.spark.common.MvCatalog
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -57,14 +58,14 @@ class ClockWindowAdmissionBudgetSpec extends IvmParitySpecBase("clock-window-adm
       val inputs = if (index == 0) Seq("cwab_events") else levels(index - 1)
       names.foreach(name => create(name, body(name, inputs, bounded = index == 0)))
     }
-    def admission(inputs: Seq[String]): (ClockWindow.Admission, Map[String, Int]) = {
-      val plan   = spark.sql(body("cwab_top", inputs)).queryExecution.analyzed
+    def admission(inputs: Seq[String], session: SparkSession = spark): (ClockWindow.Admission, Map[String, Int]) = {
+      val plan   = session.sql(body("cwab_top", inputs)).queryExecution.analyzed
       val counts = mutable.Map.empty[String, Int]
       ClockWindowDefinitionAnalyses.observed.set(counts)
       try {
         val result = ClockWindow
           .admit(
-            spark,
+            session,
             plan,
             inputs.map("default." + _),
             refuseOversized = false,
@@ -78,7 +79,17 @@ class ClockWindowAdmissionBudgetSpec extends IvmParitySpecBase("clock-window-adm
     accepted.lookups shouldBe empty
     counts.keySet shouldBe levels.flatten.toSet
     counts.values.toSet shouldBe Set(1)
-    admission(levels.last)._1.lookups shouldBe empty
+    SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+      val (warm, reanalyses) = admission(levels.last, isolated)
+      warm.lookups shouldBe empty
+      reanalyses shouldBe empty
+
+      isolated.sql("CREATE TEMP VIEW cwab_events AS SELECT 1 AS id").collect()
+      val (shadowed, _) = admission(levels.last, isolated)
+      shadowed.lookups.map(_.input).toSet shouldBe levels.last.map("default." + _).toSet
+    }
+    val (unshadowed, _) = admission(levels.last)
+    unshadowed.lookups shouldBe empty
 
     create("cwab_extra", body("cwab_extra", levels.last))
     val (depthLimited, _) = admission(Seq("cwab_extra", levels.head.head))
@@ -94,7 +105,14 @@ class ClockWindowAdmissionBudgetSpec extends IvmParitySpecBase("clock-window-adm
     try {
       val (cyclic, cycleCounts) = admission(levels.last)
       cyclic.lookups.map(_.input).toSet shouldBe levels.last.map("default." + _).toSet
-      cycleCounts.values.toSet shouldBe Set(1)
+      cycleCounts shouldBe Map(levels.head.head -> 1)
     } finally MvCatalog.upsert(spark, saved)
+
+    val leaf      = levels.head.head
+    val unbounded = body(leaf, Seq("cwab_events"))
+    sql(s"CREATE OR REPLACE MATERIALIZED VIEW $leaf AS $unbounded").collect()
+    val (replaced, replacementAnalyses) = admission(levels.last)
+    replaced.lookups.map(_.input).toSet shouldBe levels.last.map("default." + _).toSet
+    replacementAnalyses(leaf) shouldBe 1
   }
 }

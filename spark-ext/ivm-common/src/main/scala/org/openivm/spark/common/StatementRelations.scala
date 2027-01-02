@@ -106,7 +106,7 @@ private[spark] object StatementRelations {
   private def local(id: TableIdentifier): TableIdentifier = TableIdentifier(id.table, id.database)
 
   /** What an analysis takes from a catalog entry. */
-  private def registration(table: CatalogTable): Seq[Any] =
+  private[spark] def registration(table: CatalogTable): Seq[Any] =
     Seq(
       table.tableType,
       table.provider,
