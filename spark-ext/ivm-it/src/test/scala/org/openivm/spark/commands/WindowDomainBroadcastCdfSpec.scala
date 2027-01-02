@@ -223,7 +223,8 @@ class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broa
       val settings = Map(
         org.openivm.spark.optimizer.BroadcastBoundedSides.BudgetKey -> "1",
         "spark.sql.shuffle.partitions"                              -> "16",
-        "spark.sql.adaptive.coalescePartitions.enabled"             -> "false"
+        "spark.sql.adaptive.coalescePartitions.enabled"             -> "false",
+        "spark.sql.optimizer.runtime.bloomFilter.maxNumBits"        -> "1000"
       )
       MvCommandHelper.withSessionConf(spark, settings) {
         sql("CREATE TABLE wdb5_d (k STRING, path STRING, seen TIMESTAMP) USING DELTA")
@@ -244,14 +245,24 @@ class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broa
         )
         sql("INSERT INTO wdb5_e SELECT id + 5000, CONCAT('http://h', CAST(id * 7 % 450 AS STRING)) FROM range(120)")
         val builders = refresh("wdb5_v", _ => true).flatMap { plan =>
-          Plans.collectWithSubqueries(plan) {
-            case a: BaseAggregateExec
-                if a.aggregateExpressions
-                  .exists(e => e.mode == Partial && e.aggregateFunction.isInstanceOf[BloomFilterAggregate]) =>
-              a.metrics("numOutputRows").value
+          Plans
+            .collectWithSubqueries(plan) { case a: BaseAggregateExec =>
+              a.aggregateExpressions.filter(_.mode == Partial).map(_.aggregateFunction).collect {
+                case bloom: BloomFilterAggregate =>
+                  a.metrics("numOutputRows").value -> bloom.createAggregationBuffer().bitSize()
+              }
+            }
+            .flatten
+        }
+        builders.map(_._1).distinct shouldBe Seq(1L)
+        // Microsoft 3.5 reads back only whole 256-bit blocks. The configured cap must not split the last one.
+        builders.foreach { case (_, width) =>
+          withClue(s"Bloom filter width $width: ") {
+            width should be > 0L
+            width should be <= 1000L
+            width % 256L shouldBe 0L
           }
         }
-        builders.distinct shouldBe Seq(1L)
         assertMvCorrect("wdb5_v", query)
       }
     }
