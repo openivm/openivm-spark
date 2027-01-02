@@ -79,7 +79,7 @@ private[autoscaler] object Settings {
       maximum = conf.getInt(MaximumKey, Int.MaxValue).max(1),
       history = text(HistoryKey).orElse(besideState).orElse(inLakehouse),
       arrival = conf.getTimeAsSeconds(ArrivalKey, "150s").max(1L).seconds,
-      comeback = conf.getTimeAsSeconds(ComebackKey, "10m").max(1L).seconds,
+      comeback = conf.getTimeAsSeconds(ComebackKey, "15m").max(1L).seconds,
       deltaStates = conf.getBoolean(StatesKey, defaultValue = false),
       tasksPerSecond = conf.getDouble(TaskRateKey, 2000).max(1),
       failAfter = text(FailAfterKey).map(_ => conf.getTimeAsSeconds(FailAfterKey).seconds)

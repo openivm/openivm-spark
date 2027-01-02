@@ -1,6 +1,6 @@
 package org.apache.spark.openivm
 
-import org.apache.spark.{ExecutorAllocationManager, SparkContext}
+import org.apache.spark.{ExecutorAllocationClient, ExecutorAllocationManager, SparkContext}
 import org.apache.spark.resource.ResourceProfile
 import org.apache.spark.scheduler.{SparkListenerInterface, SparkListenerUnpersistRDD}
 
@@ -8,12 +8,13 @@ import scala.util.control.NonFatal
 
 /** The executor limits of Spark's dynamic allocation, moved while the application runs.
   *
-  * Only the minimum and the maximum move. Spark's allocation manager stays the one that asks for executors and the one
-  * that retires them, so everything that keeps an executor alive stays in force: its idle timeout, the blocks cached on
-  * it and the shuffle files that other stages still read.
+  * Only the minimum, the maximum and the order that follows from them move. Spark's allocation manager stays the one that
+  * asks for executors where work is waiting, and the only one that retires them, so everything that keeps an executor
+  * alive stays in force: its idle timeout, the blocks cached on it and the shuffle files that other stages still read.
   */
 final class ExecutorLimits private[openivm] (
     manager: ExecutorAllocationManager,
+    client: ExecutorAllocationClient,
     setter: ExecutorLimits.Setter,
     val configured: ExecutorLimits.Range
 ) {
@@ -63,17 +64,23 @@ final class ExecutorLimits private[openivm] (
   /** False once a job brought its own resource profile: the limits apply to each profile, and the demand doesn't. */
   def oneProfile: Boolean = manager.synchronized(manager.numExecutorsTargetPerResourceProfileId.size == 1)
 
-  /** Spark compares its target with the limits only where the demand changed. Left one step beside a limit, the target
-    * moves onto it in Spark's next round, which also tells the cluster manager.
-    */
-  private def align(range: Range): Unit = manager.synchronized {
+  /** Spark moves its target to a changed limit only where the demand changes too, and never before the first stage. */
+  private def align(range: Range): Unit = {
+    val target = manager.numExecutorsTargetPerResourceProfileId(Profile)
+    if (target < range.minimum) order(range.minimum)
+    else if (target > range.maximum && manager.maxNumExecutorsNeededPerResourceProfile(Profile) >= range.maximum)
+      order(range.maximum)
+  }
+
+  /** Tells the cluster manager the new target, as Spark does it. Where it can't be reached, the old one stays. */
+  private def order(executors: Int): Unit = {
     val targets = manager.numExecutorsTargetPerResourceProfileId
-    val target  = targets(Profile)
-    if (target < range.minimum || target > range.maximum) {
-      val needed = manager.maxNumExecutorsNeededPerResourceProfile(Profile)
-      if (target < range.minimum && needed <= range.minimum) targets(Profile) = range.minimum + 1
-      else if (target > range.maximum && needed >= range.maximum) targets(Profile) = range.maximum - 1
-    }
+    val before  = targets(Profile)
+    targets(Profile) = executors
+    val told =
+      try client.requestTotalExecutors(targets.toMap, Map(Profile -> 0), Map(Profile -> Map.empty[String, Int]))
+      catch { case NonFatal(_) => false }
+    if (!told) targets(Profile) = before
   }
 }
 
@@ -101,12 +108,14 @@ object ExecutorLimits {
 
   /** The limits of this application, or None where it has no dynamic allocation or its limits can't move. */
   def of(context: SparkContext): Option[ExecutorLimits] =
-    context.executorAllocationManager.flatMap { manager =>
-      val conf       = context.conf
-      val configured = Range(conf.getInt(MinimumKey, 0), conf.getInt(MaximumKey, Int.MaxValue))
-      fields(manager, configured)
-        .orElse(offered(context, configured))
-        .map(new ExecutorLimits(manager, _, configured))
+    (context.executorAllocationManager, context.schedulerBackend) match {
+      case (Some(manager), client: ExecutorAllocationClient) =>
+        val conf       = context.conf
+        val configured = Range(conf.getInt(MinimumKey, 0), conf.getInt(MaximumKey, Int.MaxValue))
+        fields(manager, configured)
+          .orElse(offered(context, configured))
+          .map(new ExecutorLimits(manager, client, _, configured))
+      case _ => None
     }
 
   /** Open-source Spark reads its limits once, into two fields of the allocation manager. None where a changed field
@@ -147,15 +156,13 @@ object ExecutorLimits {
       Some(setter)
     } catch { case NonFatal(_) => None }
 
-  /** A queue of its own: every task is an event, and a slow reader must not hold up the listeners that publish
-    * OpenIVM's state. It's long, because Spark drops events where a queue is full.
+  /** Spark's own allocation counts tasks from this queue. A queue more is not an option: some runtimes allow only a few,
+    * and then the next component that needs one fails.
     */
-  private val Queue = "openivmAutoscaler"
+  private val Queue = "executorManagement"
 
-  def listen(context: SparkContext, listener: SparkListenerInterface): Unit = {
-    context.conf.setIfMissing(s"spark.scheduler.listenerbus.eventqueue.$Queue.capacity", "1000000")
-    context.listenerBus.addToQueue(listener, Queue)
-  }
+  def listen(context: SparkContext, listener: SparkListenerInterface): Unit =
+    context.listenerBus.addToManagementQueue(listener)
 
   /** Events the listener hasn't seen yet, or None once Spark dropped one. */
   def unseenEvents(context: SparkContext): Option[Int] = {

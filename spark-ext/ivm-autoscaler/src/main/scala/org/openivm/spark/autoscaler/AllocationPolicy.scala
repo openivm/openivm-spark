@@ -11,10 +11,11 @@ import scala.concurrent.duration.FiniteDuration
   * time it got this far: executors are ordered early enough to be there, and none leaves that is needed again before it
   * could be back.
   *
-  * @param slots  tasks an executor runs at once
-  * @param bounds the limits that are never left
+  * @param slots   tasks an executor runs at once
+  * @param bounds  the limits that are never left
+  * @param minimum the configured minimum, which holds where nothing is known about the pipeline
   */
-private[autoscaler] final class AllocationPolicy(slots: Int, bounds: Range, settings: Settings) {
+private[autoscaler] final class AllocationPolicy(slots: Int, bounds: Range, minimum: Int, settings: Settings) {
   import AllocationPolicy._
 
   private val recent  = new Peak(settings.lasting.toMillis)
@@ -24,29 +25,42 @@ private[autoscaler] final class AllocationPolicy(slots: Int, bounds: Range, sett
   private var waiting = Option.empty[Order]
   private var had     = 0
   private var leftMs  = Option.empty[Long]
+  private var unmetMs = Option.empty[Long]
 
-  /** @param soon   task slots needed until an executor ordered now could be there, 0 where nothing is known
-    * @param again  task slots needed until an executor that leaves now could be back. None where no earlier run says so:
-    *               then Spark grows as it does by itself.
+  /** @param soon   task slots needed until an executor ordered now could be there
+    * @param again  task slots needed until an executor that leaves now could be back
     * @param target the executors Spark has on order or holds
+    *
+    * Both are None where no earlier run says: then Spark grows as it does by itself.
     */
-  def decide(atMs: Long, now: Demand, soon: Double, again: Option[Double], target: Int): Range = {
+  def decide(atMs: Long, now: Demand, soon: Option[Double], again: Option[Double], target: Int): Range = {
     val have = now.executors.toDouble * slots
     // The executors that are there finish small work before new ones come.
     val worthwhile = now.coreSeconds > have * settings.arrival.toSeconds
     val wanted     = recent.add(atMs, if (worthwhile) now.cores else math.min(now.cores, have))
     val before     = earlier.add(atMs, now.cores)
-    val kept       = executors(again.fold(before)(_.max(before))).min(now.executors)
-    val low        = executors(soon).max(kept)
+    val believe    = believed(atMs, now, (soon ++ again).foldLeft(0.0)(_ max _))
+    val kept       = executors((again.filter(_ => believe) ++ Seq(before)).max).min(now.executors)
+    val least      = if (again.isEmpty) minimum else 0
+    val low        = executors(soon.filter(_ => believe).getOrElse(0.0)).max(kept).max(least)
     val high       = if (again.isEmpty) bounds.maximum else executors(wanted).max(low)
     current = Range(steady(current.minimum, low), steady(current.maximum, high)).within(bounds)
     served(atMs, current, now.executors, target)
   }
 
+  /** A prediction that hasn't come true for so long that executors would have left by themselves isn't used again until one
+    * does. So the wrong one costs no more than that, whatever it's made from.
+    */
+  private def believed(atMs: Long, now: Demand, foreseen: Double): Boolean = {
+    if (executors(foreseen).min(bounds.maximum) <= 2 * executors(now.cores)) unmetMs = None
+    else if (unmetMs.isEmpty) unmetMs = Some(atMs)
+    unmetMs.forall(atMs - _ <= settings.after.toMillis)
+  }
+
   private def executors(cores: Double): Int = math.ceil(cores * settings.headroom / slots).toInt
 
-  /** Small steps down aren't worth telling the cluster manager. */
-  private def steady(before: Int, after: Int): Int = if (after < before && after > before * 0.9) before else after
+  /** Small steps aren't worth telling the cluster manager. */
+  private def steady(before: Int, after: Int): Int = if (math.abs(after - before) < before * 0.1) before else after
 
   /** Some clusters serve an order only once all of it fits. Where no executor came for a while, half of it may fit. While
     * the cluster gives up nodes, every order takes longer.

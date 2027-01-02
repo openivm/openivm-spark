@@ -39,7 +39,6 @@ private[autoscaler] final class DemandListener(onStep: (String, Long, Int) => Un
   private val lastUse   = mutable.HashMap.empty[Int, Long]
   private val steps     = mutable.HashSet.empty[String]
   private var running   = 0
-  private var submitted = false
   private var jobs      = 0
   private var ranMs     = 0L
 
@@ -70,8 +69,6 @@ private[autoscaler] final class DemandListener(onStep: (String, Long, Int) => Un
     }
   }
 
-  def anyStage: Boolean = synchronized(submitted)
-
   /** Spark jobs that have started. */
   def startedJobs: Int = synchronized(jobs)
 
@@ -90,7 +87,6 @@ private[autoscaler] final class DemandListener(onStep: (String, Long, Int) => Un
 
   override def onStageSubmitted(event: SparkListenerStageSubmitted): Unit = synchronized {
     val info = event.stageInfo
-    submitted = true
     stages((info.stageId, info.attemptNumber())) =
       new Work(info.numTasks, info.rddInfos.filter(_.storageLevel.isValid).map(_.id).toSet)
   }

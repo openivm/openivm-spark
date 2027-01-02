@@ -24,8 +24,11 @@ class ForecastSpec extends AnyFunSpec with Matchers {
     marks = Map("first" -> Mark(0L, 0), "small" -> Mark(300000L, 10), "large" -> Mark(600000L, 20))
   )
 
-  private def ms(minute: Double): Long                  = (minute * 60000).toLong
-  private def soon(f: Forecast, minute: Double): Double = f.needed(ms(minute), settings.ahead, settings.lasting)
+  private def ms(minute: Double): Long = (minute * 60000).toLong
+  private def soon(f: Forecast, minute: Double): Double =
+    f.needed(ms(minute), settings.ahead, settings.lasting).getOrElse(-1.0)
+
+  private val Nothing = -1.0
 
   /** A run that starts the step "small" with its eleventh job, as the recorded one did after five minutes. */
   private def reaching(small: Double, earlier: RunRecord*): Forecast = {
@@ -82,35 +85,40 @@ class ForecastSpec extends AnyFunSpec with Matchers {
 
     val stranger = new Forecast(Seq(other), settings)
     Seq("first", "small", "large").foreach(stranger.started(_, Mark(1000L, 0)))
-    stranger.known shouldBe false
-    soon(stranger, 0.1) shouldBe 0.0
+    soon(stranger, 0.1) shouldBe Nothing
   }
 
   it("orders nothing for a session that doesn't run the pipeline") {
     val forecast = new Forecast(Seq(run.copy(slots = IndexedSeq.fill(120)(1000))), settings)
     soon(forecast, 0) shouldBe 1000.0
-    soon(forecast, 3.5) shouldBe 0.0
+    soon(forecast, 3.5) shouldBe Nothing
     forecast.started("something else", Mark(ms(4), 9))
-    soon(forecast, 4) shouldBe 0.0
+    soon(forecast, 4) shouldBe Nothing
   }
 
   it("doesn't expect of a refresh what the first load needed") {
-    val load     = run.copy(marks = run.marks.map { case (step, mark) => s"create $step" -> mark })
-    val forecast = new Forecast(Seq(load), settings)
-    forecast.known shouldBe false
-    forecast.started("first", Mark(0L, 0))
-    forecast.known shouldBe false
-    val again = new Forecast(Seq(load), settings)
-    again.started("create first", Mark(0L, 0))
-    again.known shouldBe true
+    // A first load creates each view and then refreshes it.
+    val load    = run.copy(marks = run.marks ++ run.marks.map { case (step, mark) => s"create $step" -> mark })
+    val refresh = run.copy(slots = IndexedSeq.fill(120)(20))
+    def first(earlier: RunRecord*)(steps: String*): Double = {
+      val forecast = new Forecast(earlier, settings)
+      steps.foreach(forecast.started(_, Mark(0L, 0)))
+      forecast.observe(ms(7.5), 16, 20)
+      soon(forecast, 7.5)
+    }
+    soon(new Forecast(Seq(load), settings), 0) shouldBe Nothing
+    first(load)("first") shouldBe Nothing
+    first(load, refresh)("first") shouldBe 20.0
+    first(refresh, load)("create first", "first") shouldBe 1000.0
   }
 
   it("lets an earlier run that was nothing like this one count for nothing within minutes") {
     val night = IndexedSeq.fill(2880)(3200)
     val wrong = RunRecord(10000L, night, night.indices.map(_ + 1), Map("first" -> Mark(0L, 0)))
-    // One job that never ends, and a new job every four minutes.
-    Seq[Int => Int](_ => 1, second => second / 240 + 1).foreach { jobs =>
-      val forecast = new Forecast(Seq(wrong), settings)
+    val burst = wrong.copy(slots = Vector(0, 3200, 3200, 3200), jobs = Vector(0, 150, 150, 150))
+    // One job that never ends, a new job every four minutes, and one just before the forecast gives up waiting.
+    for (earlier <- Seq(wrong, burst); jobs <- Seq[Int => Int](_ => 1, second => second / 240 + 1, _ / 299)) {
+      val forecast = new Forecast(Seq(earlier), settings)
       forecast.started("first", Mark(0L, 0))
       (1 to 36000).foreach { second =>
         forecast.observe(second * 1000L, jobs(second), 0)

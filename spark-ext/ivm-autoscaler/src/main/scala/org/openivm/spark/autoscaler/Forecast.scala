@@ -51,20 +51,23 @@ private[autoscaler] final class Forecast(earlier: Seq[RunRecord], settings: Sett
   private var seen      = Vector.empty[(String, Mark)]
   private val started   = mutable.HashSet.empty[String]
   private var basis     = earlier.find(!_.firstLoad)
-  private var clockMs   = 0L // how much later than the earlier run this one is
-  private var extraJobs = 0  // how many more jobs it has started
+  private var clockMs   = 0L                         // how much later than the earlier run this one is
+  private var extraJobs = 0                          // how many more jobs it has started
   private var jobs      = 0
-  private var heldMs    = Option.empty[Long]
+  private var held      = Option.empty[(Long, Long)] // where it waits for the next job, and since when
   private val accuracy  = mutable.Queue.empty[(Long, Double, Double)]
-
-  def known: Boolean = synchronized(basis.isDefined)
 
   /** A step of this run started. */
   def started(name: String, now: Mark): Unit = synchronized {
     if (started.add(name)) {
       seen = (seen :+ (name -> now)).takeRight(Recent)
+      // A first load refreshes its views as well, so their names alone don't tell it from a later refresh.
+      val loading = seen.exists { case (step, _) => step.startsWith(DemandListener.FirstLoad) }
       basis = earlier.zipWithIndex
-        .map { case (run, age) => (seen.count { case (step, _) => run.marks.contains(step) }, -age, run) }
+        .map { case (run, age) =>
+          val shared = if (run.firstLoad && !loading) 0 else seen.count { case (step, _) => run.marks.contains(step) }
+          (shared, -age, run)
+        }
         .filter { case (shared, _, run) => shared > 0 || (seen.size < Strange && !run.firstLoad) }
         .sortBy { case (shared, newer, _) => (shared, newer) }
         .lastOption
@@ -84,7 +87,6 @@ private[autoscaler] final class Forecast(earlier: Seq[RunRecord], settings: Sett
     * predicted from, and a prediction that doesn't come true at all soon counts for nothing.
     */
   def observe(atMs: Long, count: Int, slots: Double): Unit = synchronized {
-    if (count != jobs) heldMs = None
     jobs = count
     basis.filter(_ => seen.nonEmpty).foreach { run =>
       val at = position(run, atMs)
@@ -95,16 +97,15 @@ private[autoscaler] final class Forecast(earlier: Seq[RunRecord], settings: Sett
     while (accuracy.headOption.exists(_._1 <= atMs - TrustMs)) accuracy.dequeue()
   }
 
-  /** Task slots needed within `ahead` from `atMs` for at least as long as `lasting`. */
-  def needed(atMs: Long, ahead: FiniteDuration, lasting: FiniteDuration): Double = synchronized {
-    basis.filter(run => atMs <= UnmarkedMs || seen.exists { case (step, _) => run.marks.contains(step) }).fold(0.0) {
-      run =>
-        val from  = position(run, atMs)
-        val first = (from / run.stepMs).toInt
-        val levels =
-          run.slots.slice(first, ((from + ahead.toMillis) / run.stepMs).toInt + 1).sorted(Ordering[Int].reverse)
-        val steps = (lasting.toMillis / run.stepMs).toInt.max(1)
-        if (levels.size < steps) 0.0 else levels(steps - 1) * trust
+  /** Task slots needed within `ahead` from `atMs` for at least as long as `lasting`. None where no earlier run says. */
+  def needed(atMs: Long, ahead: FiniteDuration, lasting: FiniteDuration): Option[Double] = synchronized {
+    basis.filter(run => atMs <= UnmarkedMs || seen.exists { case (step, _) => run.marks.contains(step) }).map { run =>
+      val from  = position(run, atMs)
+      val first = (from / run.stepMs).toInt
+      val levels =
+        run.slots.slice(first, ((from + ahead.toMillis) / run.stepMs).toInt + 1).sorted(Ordering[Int].reverse)
+      val steps = (lasting.toMillis / run.stepMs).toInt.max(1)
+      if (levels.size < steps) 0.0 else levels(steps - 1) * trust
     }
   }
 
@@ -123,16 +124,18 @@ private[autoscaler] final class Forecast(earlier: Seq[RunRecord], settings: Sett
     else {
       val reached = run.reachedMs(jobs - extraJobs - Slack)
       val next    = run.reachedMs(jobs - extraJobs + 1 + Slack)
-      if (clock < next) { heldMs = None; clock.max(reached.min(clock + LeadMs)) }
-      else {
-        val since = heldMs.getOrElse { heldMs = Some(atMs); atMs }
-        // A job that never comes doesn't hold it up for long.
-        if (atMs - since > HoldMs) clock else next
+      if (clock < next) {
+        held = None
+        clock.max(reached.min(clock + LeadMs))
+      } else {
+        // Jobs that bring it no further don't extend the wait, and a job that never comes doesn't hold it up for long.
+        if (!held.exists(_._1 == next)) held = Some((next, atMs))
+        if (waiting(atMs)) next else clock
       }
     }
   }
 
-  private def waiting(atMs: Long): Boolean = heldMs.exists(atMs - _ <= HoldMs)
+  private def waiting(atMs: Long): Boolean = held.exists { case (_, since) => atMs - since <= HoldMs }
 }
 
 private[autoscaler] object Forecast {

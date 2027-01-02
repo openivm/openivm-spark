@@ -1,6 +1,9 @@
 package org.openivm.spark.autoscaler
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import org.apache.hadoop.fs.{FileStatus, Path => HadoopPath, RawLocalFileSystem}
+import org.apache.spark.openivm.{ExecutorLimits, TaskEvents}
+import org.apache.spark.openivm.ExecutorLimits.Range
 import org.apache.spark.sql.SparkSession
 import org.scalatest.concurrent.Eventually
 import org.scalatest.funspec.AnyFunSpec
@@ -8,7 +11,18 @@ import org.scalatest.matchers.should.Matchers
 import org.scalatest.time.{Millis, Seconds, Span}
 
 import java.lang.management.ManagementFactory
+import java.net.URI
 import java.nio.file.{Files, Path}
+import java.util.concurrent.CountDownLatch
+
+/** A storage that never answers when a folder is listed. */
+class SilentFileSystem extends RawLocalFileSystem {
+  override def getUri: URI = URI.create("silent:///")
+  override def listStatus(folder: HadoopPath): Array[FileStatus] = {
+    new CountDownLatch(1).await()
+    Array.empty
+  }
+}
 
 /** Real executors that Spark's own dynamic allocation starts and retires. */
 class AutoscalerSpec extends AnyFunSpec with Matchers with Eventually {
@@ -42,6 +56,8 @@ class AutoscalerSpec extends AnyFunSpec with Matchers with Eventually {
     try body(spark)
     finally spark.stop()
   }
+
+  private def threads: Seq[String] = Thread.getAllStackTraces.keySet.toArray.toSeq.map(_.asInstanceOf[Thread].getName)
 
   private def executors(spark: SparkSession): Int = spark.sparkContext.statusTracker.getExecutorInfos.length - 1
 
@@ -103,29 +119,40 @@ class AutoscalerSpec extends AnyFunSpec with Matchers with Eventually {
     }
   }
 
-  it("ends when its stop file appears") {
+  it("ends when its stop file appears, also where its run records can't be read") {
     val folder = Files.createTempDirectory("autoscaler")
+    Files.createDirectory(folder.resolve("runs"))
     application(
+      "spark.hadoop.fs.silent.impl"           -> classOf[SilentFileSystem].getName,
       "spark.openivm.autoscaler.enabled"      -> "true",
       "spark.openivm.autoscaler.maxExecutors" -> "2",
-      "spark.openivm.autoscaler.historyUri"   -> folder.toString
+      "spark.openivm.autoscaler.historyUri"   -> s"silent://$folder"
     ) { spark =>
       val job = new Thread(() => sleep(spark, tasks = 96, seconds = 2))
       job.start()
       eventually(executors(spark) shouldBe 2)
       Thread.sleep(5000L)
       executors(spark) shouldBe 2
+      TaskEvents.listeners[DemandListener](spark.sparkContext) should have size 1
       Files.createFile(folder.resolve(RunHistory.StopFile))
       eventually(executors(spark) shouldBe 4)
+      eventually(TaskEvents.listeners[DemandListener](spark.sparkContext) shouldBe empty)
       job.join()
+    }
+  }
+
+  it("orders executors before the application has run anything") {
+    application() { spark =>
+      ExecutorLimits.of(spark.sparkContext).get.set(Range(4, 4))
+      eventually(executors(spark) shouldBe 4)
     }
   }
 
   it("starts nothing unless it's switched on") {
     application() { spark =>
       spark.sql("SELECT 1").collect()
-      Thread.getAllStackTraces.keySet.toArray
-        .map(_.asInstanceOf[Thread].getName) should not contain "openivm-autoscaler"
+      threads should not contain "openivm-autoscaler"
+      TaskEvents.listeners[DemandListener](spark.sparkContext) shouldBe empty
     }
   }
 }

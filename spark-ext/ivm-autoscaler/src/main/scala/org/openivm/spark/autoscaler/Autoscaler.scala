@@ -37,8 +37,9 @@ private[autoscaler] final class Autoscaler private (context: SparkContext, setti
   private val ended     = new AtomicBoolean(false)
   private val listener  = new DemandListener(started, finish)
   private val decisions = pool("openivm-autoscaler", 1)
-  // Storage can hang, so the thread that waits for it isn't the one that watches the decisions.
+  // Storage can hang, so the threads that wait for it aren't the one that watches the decisions.
   private val storage  = pool("openivm-autoscaler-history", 1)
+  private val stopFile = pool("openivm-autoscaler-stop", 1)
   private val watchdog = pool("openivm-autoscaler-watchdog", 1)
   private val history  = settings.history.map(new RunHistory(_, context.hadoopConfiguration))
   private val setup    = Setup.of(context)
@@ -53,7 +54,7 @@ private[autoscaler] final class Autoscaler private (context: SparkContext, setti
   private final class State(val limits: ExecutorLimits, executorCores: Int, taskCores: Int) {
     val slots: Int    = (executorCores / taskCores).max(1)
     val bounds: Range = Range(settings.minimum, settings.maximum).within(Range(0, limits.configured.maximum))
-    val policy        = new AllocationPolicy(slots, bounds, settings)
+    val policy        = new AllocationPolicy(slots, bounds, limits.configured.minimum, settings)
     val log = new RunLog(
       context.applicationId,
       setup,
@@ -63,13 +64,13 @@ private[autoscaler] final class Autoscaler private (context: SparkContext, setti
       context.getConf.getInt("spark.driver.cores", 1),
       taskCores
     )
-    val unprotected  = mutable.HashMap.empty[Int, Long]
-    var firstOrdered = false
+    val unprotected = mutable.HashMap.empty[Int, Long]
   }
 
   private def begin(): Unit = {
     ExecutorLimits.listen(context, listener)
     every(storage, 0L, StorageMs)(remember())
+    every(stopFile, 0L, StorageMs)(lookForStop())
     every(decisions, 0L, 1000L)(decide())
     every(watchdog, WatchMs, WatchMs)(watch())
   }
@@ -139,17 +140,11 @@ private[autoscaler] final class Autoscaler private (context: SparkContext, setti
         val jobs = listener.startedJobs
         forecast.observe(at, jobs, now.cores)
         val soon   = forecast.needed(at, settings.ahead, settings.lasting)
-        val again  = if (forecast.known) Some(forecast.needed(at, settings.comeback, settings.step)) else None
+        val again  = forecast.needed(at, settings.comeback, settings.step)
         val target = s.limits.target
         val range  = s.policy.decide(at, now, soon, again, target)
         s.limits.set(range)
-        s.log.add(at, now, jobs, range, target, soon)
-        if (range.minimum > now.executors && !s.firstOrdered && !listener.anyStage) {
-          // Spark orders nothing before the first stage of an application.
-          s.firstOrdered = true
-          context.setJobDescription("OpenIVM autoscaler: first order")
-          context.parallelize(Seq(0), 1).countAsync()
-        }
+        s.log.add(at, now, jobs, range, target, soon.getOrElse(0.0))
         if (settings.deltaStates && at / 1000L % StatesEvery == 0L && now.executors > range.minimum.max(target))
           unprotectStates(s, nowMs)
         if (now.idleCached > 0 && at / 1000L % HoldersEvery == 0L) {
@@ -180,9 +175,15 @@ private[autoscaler] final class Autoscaler private (context: SparkContext, setti
         loaded = true // Until then it's tried again: a session can start before it may read its storage.
         if (earlier.nonEmpty) predictFrom(earlier)
       }
-      if (records.stopRequested()) end(s"${settings.history.getOrElse("")}/${RunHistory.StopFile} exists")
       if (System.currentTimeMillis() - savedMs >= SaveMs) save(records, finished = false)
     } catch { case NonFatal(error) => logInfo("OpenIVM's autoscaler couldn't reach its run records", error) }
+  }
+
+  private def lookForStop(): Unit = history.foreach { records =>
+    val found =
+      try records.stopRequested()
+      catch { case NonFatal(_) => false }
+    if (found) end(s"${settings.history.getOrElse("")}/${RunHistory.StopFile} exists")
   }
 
   private def save(records: RunHistory, finished: Boolean): Unit = {
@@ -214,15 +215,18 @@ private[autoscaler] final class Autoscaler private (context: SparkContext, setti
   private def finish(): Unit = if (ended.compareAndSet(false, true)) close()
 
   private def close(): Unit = {
-    decisions.shutdown()
-    watchdog.shutdown()
-    val last: Runnable = () =>
-      try {
-        history.foreach(save(_, finished = stopped.isEmpty))
-        // At the application's end the listener's own thread waits for this, and Spark removes it anyway.
-        if (stopped.isDefined) context.removeSparkListener(listener)
-      } catch { case NonFatal(_) => () }
+    Seq(decisions, watchdog, stopFile).foreach(_.shutdown())
+    // The listener goes first and on a thread of its own, whatever storage does. Spark removes it itself at the
+    // application's end, where the listener's own thread is the one that waits here.
+    if (stopped.isDefined) {
+      val removal = pool("openivm-autoscaler-end", 1)
+      removal.execute(() => context.removeSparkListener(listener))
+      removal.shutdown()
+    }
     try {
+      val last: Runnable = () =>
+        try history.foreach(save(_, finished = stopped.isEmpty))
+        catch { case NonFatal(_) => () }
       val saved = storage.submit(last)
       storage.shutdown()
       // The application is going down, so this is the last chance to write the record.
@@ -259,7 +263,7 @@ private[autoscaler] object Autoscaler extends Logging {
   private val LastSaveMs   = 10000L
   private val WatchMs      = 10000L
   private val StuckMs      = 180000L // Spark's allocation manager can wait two minutes for the cluster manager
-  private val LaggingFrom  = 20000
+  private val LaggingFrom  = 5000
   private val StatesEvery  = 10L
   private val HoldersEvery = 30L
   private val RestoreTries = 10

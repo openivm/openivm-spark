@@ -1,11 +1,16 @@
 package org.apache.spark.openivm
 
-import org.apache.spark.{Success, TaskEndReason, TaskState}
+import org.apache.spark.{SparkContext, Success, TaskEndReason, TaskState}
 import org.apache.spark.executor.TaskMetrics
 import org.apache.spark.scheduler._
 
+import scala.reflect.ClassTag
+
 /** Events of stage 1, made of parts that only Spark's own packages can create. */
 object TaskEvents {
+  def listeners[A <: SparkListenerInterface: ClassTag](context: SparkContext): Seq[A] =
+    context.listenerBus.findListenersByClass[A]()
+
   def stage(tasks: Int): SparkListenerStageSubmitted =
     SparkListenerStageSubmitted(new StageInfo(1, 0, "", tasks, Nil, Nil, "", resourceProfileId = 0))
 
