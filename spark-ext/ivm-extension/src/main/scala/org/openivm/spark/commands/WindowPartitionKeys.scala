@@ -2897,9 +2897,21 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
     }
 
+    // The bytes of the largest input that looks up the first rows of `name`.
+    private def searchedBytes(name: String): BigInt = root
+      .collect {
+        case j: Join if j.right.exists {
+              case w: Window => firstRows(w).exists(_.name == name)
+              case _         => false
+            } =>
+          ShuffleSizing.inputBytes(j.left)
+      }
+      .foldLeft(BigInt(0))(_ max _)
+
     // The rows of an input in each partition a batch touches, for all rankings over that input: how often it holds
     // each row now, and the net change of the batch. The rankings share this one read of the input. For a single
-    // ranking it would be one read more whenever a first row does change.
+    // ranking it would be one read more whenever a first row does change, which only a lookup repays: each key it
+    // names is searched for in all rows of a larger input, the outdated ones too.
     private val held        = AttributeReference("openivm_held", LongType, nullable = false)()
     private val change      = AttributeReference("openivm_change", LongType, nullable = false)()
     private val touchedRows = mutable.Map.empty[String, Option[LogicalPlan]]
@@ -2911,7 +2923,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         val read = AttributeSet(
           ranks.flatMap(r => r.by ++ r.orders ++ r.shown ++ r.guards).flatMap(_.references)
         )
-        val columns = input.output.filter(read.contains)
+        val columns     = input.output.filter(read.contains)
+        lazy val bytes  = ShuffleSizing.inputBytes(input)
+        lazy val lookup = bytes > 0 && searchedBytes(name) >= (bytes * 4).max(broadcastBudget)
+        // Both versions of the input in place of its changes.
+        def versions(reason: String): LogicalPlan = {
+          profile.appendStep("window_lookup_versions", s"input=$name;reason=$reason", 0L)
+          val now = Seq(held, change).map(c => Alias(Literal(1L), c.name)(exprId = c.exprId))
+          val was = columns.map(c => Alias(c, c.name)()) ++
+            Seq(held -> 0L, change -> -1L).map { case (c, n) => Alias(Literal(n), c.name)() }
+          Union(Seq(Project(columns ++ now, input), Project(was, snapshot(input, old = true))))
+        }
         def counted(rows: DataFrame, step: String, forKeys: Boolean = false) = {
           val staged = stage(rows, step, forKeys = forKeys).rows.queryExecution.analyzed
           Project(
@@ -2920,9 +2942,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           )
         }
         if (
-          broadcastBudget <= 0L || ranks.size < 2 || !rawChanges.contains(name) || feed(name).isEmpty ||
-          input.output.exists(_.name.equalsIgnoreCase("_change_type"))
+          broadcastBudget <= 0L || ranks.isEmpty || !rawChanges.contains(name) || feed(name).isEmpty ||
+          input.output.exists(_.name.equalsIgnoreCase("_change_type")) || (ranks.size < 2 && !lookup)
         ) None
+        else if (lookup && ShuffleSizing.inputBytes(rawChanges(name)().queryExecution.analyzed) * 2 >= bytes)
+          Some(versions("mostly_changed"))
         else {
           val fields = columns.map(c => col(DistinctPresence.quote(c.name)))
           val net = rawChanges(name)()
@@ -2947,7 +2971,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             .filterNot(_.keys.maxRows.contains(0L))
           // Without a broadcast the read would shuffle the whole input once for each partitioning.
           val sizes = domains.map(d => BroadcastBoundedSides.bound(d.keys))
-          if (!sizes.forall(_.exists(_ <= broadcastBudget))) {
+          if (!sizes.forall(_.exists(_ <= broadcastBudget)) && lookup) Some(versions("many_keys"))
+          else if (!sizes.forall(_.exists(_ <= broadcastBudget))) {
             profile.appendStep(
               "window_touched_rows_skipped",
               s"key_bytes=${sizes.map(_.fold("unknown")(_.toString)).mkString(",")};broadcast_budget=$broadcastBudget",
