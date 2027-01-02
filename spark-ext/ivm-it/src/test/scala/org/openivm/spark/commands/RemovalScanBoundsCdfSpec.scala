@@ -5,7 +5,7 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.functions.{col, hex, lit, sum, when}
-import org.apache.spark.sql.openivm.ParquetScanMetrics
+import org.apache.spark.sql.openivm.{ParquetScanMetrics, SparkSessionAccess}
 import org.openivm.spark.common.{
   CollectedChangeFeed,
   DeltaTableVersion,
@@ -254,6 +254,48 @@ class RemovalScanBoundsCdfSpec extends IvmParitySpecBase("removal-scan-bounds") 
       )
       bag(feed(after).where("_change_type='insert'").select("t", "v"), actual.where("v IN ('added','new','old')"))
     }
+  }
+
+  it("keeps sparse mixed deletes exact when the bound misses a shrinking key") {
+    val name = "rsb_missed_key"
+    val near = "TIMESTAMP '1970-01-01 00:00:00Z'"
+    val far  = "TIMESTAMP '2041-01-01 00:00:00.123456Z'"
+    sql(
+      s"CREATE TABLE $name(t TIMESTAMP, v STRING) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableDeletionVectors'='true','delta.enableChangeDataFeed'='true')"
+    )
+    sql(s"INSERT INTO $name VALUES ($near,'copies'),($near,'copies')")
+    sql(s"INSERT INTO $name VALUES ($far,'gone')")
+    val head   = registered(name)
+    val marker = DeltaInputRefresh.nextMarker("projection", head).get
+    SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+      isolated.udf.register("unix_micros", (_: java.sql.Timestamp) => 0L)
+      val changes = isolated
+        .sql(s"SELECT * FROM VALUES ($near,'copies',-1),($far,'gone',-1) AS t(t,v,n)")
+        .union(isolated.sql("SELECT timestamp_seconds(id), 'added', 1 FROM range(100000)"))
+        .selectExpr("t", "v", "CAST(n AS DECIMAL(38,0)) AS openivm_multiplicity")
+      DeltaInputRefresh.withTransaction(isolated, marker) {
+        org.openivm.spark.analyzer.DeltaWriteTransactions.fenced(head) {
+          NetProjection.write(
+            NetProjection.consolidated(changes),
+            name,
+            head.deltaLog.dataPath.toString,
+            head.version
+          )((_, _) => None)
+        }
+      }
+    }
+    val after = registered(name)
+    after.version shouldBe head.version + 1L
+    after.transactions(marker.appId) shouldBe marker.version
+    val actual = spark.table(name)
+    bag(actual.where("v <> 'added'"), sql(s"SELECT $near AS t, 'copies' AS v"))
+    actual.where("v = 'added'").count() shouldBe 100000L
+    bag(
+      feed(after).where("_change_type = 'delete'").select("t", "v"),
+      sql(s"SELECT * FROM VALUES ($near,'copies'),($near,'copies'),($far,'gone') AS t(t,v)")
+    )
+    bag(feed(after).where("_change_type = 'insert'").select("t", "v"), actual)
   }
 
   it("reads one published data file rather than all 32 files to delete one row") {
