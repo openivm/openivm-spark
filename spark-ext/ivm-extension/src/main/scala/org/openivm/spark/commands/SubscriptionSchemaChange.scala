@@ -379,7 +379,7 @@ private[commands] object SubscriptionSchemaChange {
           .getOrElse(throw new IllegalStateException("Cannot replay the recorded adoption clock"))
         ClockedCdf.requireComplete(
           kept,
-          pinned(converted).initialRows(spark, bound),
+          NetProjection.asStored(pinned(converted).initialRows(spark, bound), head),
           "Retained inputs do not reproduce the published target"
         )
       }

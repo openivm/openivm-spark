@@ -7665,7 +7665,7 @@ case class CreateMaterializedViewCommand(
         val cut    = CdfCreateSnapshots.recorded(spark, vector, qualNames, qualSchemas, physicalInitialPlan)
         ClockedCdf.requireComplete(
           LocatedReplace.read(spark, dataLocation, target),
-          cut.initialRows(spark, initialCountPlan),
+          NetProjection.asStored(cut.initialRows(spark, initialCountPlan), target),
           "Existing window rows differ from the recorded CREATE cut"
         )
         cut.verify(spark)
@@ -13203,8 +13203,15 @@ case class RefreshMaterializedViewCommand(
       var runningWindowStateUpdate = Option.empty[RunningWindowStateCache.Update]
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
       var projectionOutput         = Option.empty[MvStateLag.ProjectionTarget]
+      // What replaces the stored rows of an empty text partition key that this refresh's program can miss (#819).
+      var nullPartitions = Option.empty[EmptyTextPartitions.Replacement]
 
       def finalizeRefresh(): Unit = {
+        // A program that found no stored row of the key may have committed nothing, and so replaced nothing either.
+        if (nullPartitions.exists(_.pending)) {
+          def replace(): Unit = CommandLocalState.withDmlBypass(BackingWrite.replace(publicationBase))
+          projectionOutput.fold(replace())(_.write(replace()))
+        }
         // A unique key the view declares holds on every row it publishes. A refresh whose rows repeat it takes its own
         // commits back out with a RESTORE before it fails. That leaves the rows readers see as they were, so the views
         // that read this one keep refreshing against them (#462). Rows a check last proved unique cannot repeat a key
@@ -13367,7 +13374,8 @@ case class RefreshMaterializedViewCommand(
             repairStarted.fold(Map.empty[String, String])(
               RepairLimit.measured(spark, meta, whole = false, _, profile)
             ) ++
-            clockedTextWindow.flatMap(_.groupedEvidence(dataSnapshot))
+            clockedTextWindow.flatMap(_.groupedEvidence(dataSnapshot)) ++
+            nullPartitions.flatMap(_.record(dataSnapshot.metadata.id))
         )
         // An incremental refresh publishes the registration it read with new cursors, so a proof is recorded after it.
         if (provedDecimals) ExactDecimalSums.record(spark, name)
@@ -14060,6 +14068,38 @@ case class RefreshMaterializedViewCommand(
         }
         else None
 
+      nullPartitions = BackingWrite.replacing(
+        publicationBase.metadata.partitionSchema, {
+          val columns  = publicationBase.schema.fields.toSeq.map(f => f.name -> f.dataType)
+          val physical = meta.usesBackingDataTable || columns.exists(_._1 == "openivm_left_key")
+          val load =
+            if (!physical) Some(scopeQuery)
+            else
+              meta.properties
+                .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+                .map(StatementSnapshots.frame(spark, _).queryExecution.analyzed)
+          def clock = clockedProgram.map(program => org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(program.now))
+          load
+            .filter { plan =>
+              // An intercepted view stages the changes of its program for its readers, which would miss these.
+              propagation.mode == ChangeFeedMode.Cdf && !propagation.requiresDmlInterception && !forcedFull &&
+              !initializingPolicy && RecomputeDiff.supports(publicationBase.schema) &&
+              ClockedCdf.sameColumns(columns, plan.output.map(a => a.name -> a.dataType)) &&
+              MvDeterminism
+                .varyingExpressions(clock.flatMap(EvaluationClock.bind(spark, plan, _)).getOrElse(plan))
+                .isEmpty
+            }
+            .map { plan =>
+              val ends = meta.changeWatermarks.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v } ++
+                CdfChangePropagation.consumedVersions(changeBatches)
+              new EmptyTextPartitions.Replacement(
+                EmptyTextPartitions.held(meta.properties, publicationBase.metadata.id),
+                EmptyTextPartitions.rows(spark, meta, plan, ends, clock)
+              )
+            }
+        }
+      )
+
       // A clock-window view's clocked state, at whose instant the rows its program writes are its definition's (#597).
       def clockWindowClock: Option[(String, Option[LogicalPlan])] =
         clockedProgram
@@ -14082,6 +14122,7 @@ case class RefreshMaterializedViewCommand(
         decisionReason = Some(reason)
         // A recompute publishes the snapshots it captured, which its commits do not record (#389).
         adoptablePublication = false
+        nullPartitions = BackingWrite.replacing(publicationBase.metadata.partitionSchema, None)
         val strictRepair =
           if (meta.refreshPolicy != RefreshPolicy.IncrementalStrict || initializingPolicy) None
           else if (reason == "cdf_rebaseline" || reason == "replacement_or_unavailable_classifier")
@@ -15494,7 +15535,7 @@ case class RefreshMaterializedViewCommand(
         !WindowPartitionKeys.SettingsKeys.exists(key =>
           settingsDrift.contains(key) && refreshProperties.contains(key)
         ) &&
-        UnpublishedRefreshRecovery.adoptable(spark, name, meta)
+        nullPartitions.isEmpty && UnpublishedRefreshRecovery.adoptable(spark, name, meta)
 
       // Direct writers bypass the scoped planner. An append cannot repair
       // retained rows produced under different SQL settings before promotion.

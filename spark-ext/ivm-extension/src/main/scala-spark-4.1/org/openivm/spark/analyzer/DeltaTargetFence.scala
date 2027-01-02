@@ -11,7 +11,7 @@ import org.apache.spark.sql.delta.{
   TransactionExecutionObserver
 }
 import org.apache.spark.sql.delta.actions.Action
-import org.openivm.spark.commands.BackingWrite
+import org.openivm.spark.commands.{BackingWrite, FencedWrite}
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 
 private[spark] object DeltaTargetFence {
@@ -29,9 +29,9 @@ private[spark] object DeltaTargetFence {
             s"found ${txn.snapshot.metadata.id}@${txn.snapshot.version}"
         )
       }
-      class Fenced extends OptimisticTransaction(txn.deltaLog, txn.catalogTable, txn.snapshot) {
+      class Fenced extends OptimisticTransaction(txn.deltaLog, txn.catalogTable, txn.snapshot) with FencedWrite {
         override protected def prepareCommit(actions: Seq[Action], op: DeltaOperations.Operation): Seq[Action] =
-          super.prepareCommit(WindowChangeFiles.forCommit(this, actions), op)
+          super.prepareCommit(BackingWrite.replaced(this, WindowChangeFiles.forCommit(this, actions)), op)
 
         // WriteSerializable ignores blind appends. This changes only this transaction, not table metadata.
         override protected def getIsolationLevelToUse(
