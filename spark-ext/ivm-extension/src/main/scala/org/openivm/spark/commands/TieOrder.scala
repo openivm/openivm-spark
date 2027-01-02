@@ -162,25 +162,41 @@ private[commands] object TieOrder {
     val inlined                           = inline(plan)
     keys.registerCtes(inlined)
     // Beside a partitioned window, a STRICT refresh renumbers rows over all rows only by plain columns.
-    val plainOnly = WindowPartitionKeys.partitioned(inlined)
-    val findings = (inlined.collectWithSubqueries {
-      case window: Window if first(window)          => windowFinding(window, keys, plainOnly).toSeq
-      case aggregate: Aggregate if first(aggregate) => aggregateFindings(aggregate, keys)
+    val plainOnly                                       = WindowPartitionKeys.partitioned(inlined)
+    def ordinary(f: Finding): (Finding, Option[Window]) = f -> None
+    val reasons = inlined.collectWithSubqueries {
+      case window: Window if first(window) =>
+        windowFinding(window, keys, plainOnly).toSeq.map(_ -> Option(window))
+      case aggregate: Aggregate if first(aggregate) => aggregateFindings(aggregate, keys).map(ordinary)
       case limit: GlobalLimit if first(limit) =>
-        limitFinding(s"LIMIT ${limit.limitExpr.sql}", limit.child, keys).toSeq
+        limitFinding(s"LIMIT ${limit.limitExpr.sql}", limit.child, keys).toSeq.map(ordinary)
       case offset: Offset if first(offset) =>
-        limitFinding(s"OFFSET ${offset.offsetExpr.sql}", offset.child, keys).toSeq
-      case tail: Tail if first(tail) => limitFinding(s"tail(${tail.limitExpr.sql})", tail.child, keys).toSeq
-    }.flatten ++ ChosenValues.findings(inlined, keys)).distinct
-    if (!findings.exists(_.code == WindowCode)) findings
-    else if (memo.retryWithoutRecords()) TieOrder.findings(spark, plan, memo)
-    else
-      memo.readFailure.fold(findings) { error =>
-        findings.map {
-          case finding if finding.code == WindowCode => Finding(UnreadKeyCode, error.getMessage)
-          case finding                               => finding
-        }.distinct
-      }
+        limitFinding(s"OFFSET ${offset.offsetExpr.sql}", offset.child, keys).toSeq.map(ordinary)
+      case tail: Tail if first(tail) =>
+        limitFinding(s"tail(${tail.limitExpr.sql})", tail.child, keys).toSeq.map(ordinary)
+    }.flatten ++ ChosenValues.findings(inlined, keys).map(ordinary)
+
+    // A failed optional read on a different branch must not replace this window's genuine tie advice.
+    lazy val definitions = {
+      val byId = mutable.LinkedHashMap.empty[Long, CTERelationDef]
+      inlined.collectWithSubqueries { case cte: WithCTE => cte.cteDefs }.flatten.foreach(d => byId.update(d.id, d))
+      byId
+    }
+    val retry = reasons.exists(_._2.nonEmpty) && memo.retryWithoutRecords()
+    reasons.flatMap {
+      case (_, Some(window)) if retry =>
+        val attempt = new UniqueKeys.Memo(memo.declared)
+        attempt.allowRecords = false
+        val fresh = new UniqueKeys(spark, attempt)
+        if (definitions.nonEmpty) {
+          val needed = SharedCtes.needed(window, definitions)
+          if (needed.nonEmpty) fresh.registerCtes(WithCTE(window, needed))
+        }
+        val remaining = windowFinding(window, fresh, plainOnly)
+        if (!attempt.canRecord) memo.recordable = false
+        remaining.map(f => attempt.readFailure.fold(f)(error => Finding(UnreadKeyCode, error.getMessage)))
+      case (finding, _) => Some(finding)
+    }.distinct
   }
 
   /** The unique keys of `plan`'s output, by column name. */
