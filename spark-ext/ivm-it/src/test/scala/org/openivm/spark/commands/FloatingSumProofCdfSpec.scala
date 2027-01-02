@@ -89,6 +89,38 @@ class FloatingSumProofCdfSpec extends IvmParitySpecBase("floating-sum-proof") wi
     intercept[AnalysisException](refresh(view)).getMessage should include("historical CDF text cut")
   }
 
+  it("keeps floating proofs for text and grouped subscriptions across nights") {
+    val options = "WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
+    sql("CREATE TABLE fsp_saved_src(k STRING, d DATE, v DOUBLE) USING DELTA")
+    sql("CREATE TABLE fsp_saved_spans(k STRING, d DATE) USING DELTA")
+    sql("INSERT INTO fsp_saved_src VALUES ('a',DATE'2026-01-03',1.5),('a',DATE'2026-01-03',0.25)")
+    sql("INSERT INTO fsp_saved_spans VALUES ('a',DATE'2026-01-05')")
+    def grouped(read: String) =
+      s"""WITH spans AS (SELECT k, d AS hi, date_sub(d,2) AS lo FROM fsp_saved_spans $read),
+         |counts AS (SELECT s.k, s.hi, sum(h.v) AS total FROM spans s LEFT JOIN fsp_saved_src h
+         |ON s.k=h.k AND s.hi>=h.d AND s.lo<=h.d GROUP BY s.k,s.hi)
+         |SELECT k,hi,total FROM counts""".stripMargin
+    val queries = Seq(
+      ("fsp_saved_text", s"SELECT k,sum(v) AS total FROM fsp_saved_src $options GROUP BY k",
+        "SELECT k,sum(v) AS total FROM fsp_saved_src GROUP BY k"),
+      ("fsp_saved_group", grouped(options), grouped(""))
+    )
+    queries.foreach { case (view, query, _) => create(view, query) }
+    (1 to 3).foreach { night =>
+      sql("INSERT INTO fsp_saved_src VALUES ('a',DATE'2026-01-03',0.5)")
+      ExactTextCdf.forgetProofsForTesting()
+      queries.foreach { case (view, _, expected) =>
+        refresh(view) shouldBe "incremental_executed"
+        assertMvCorrect(view, expected)
+        if (night == 3) {
+          val held = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+          Seq(ExactTextCdf.ProvenProperty, ExactTextCdf.ClockedGroupRowsProperty)
+            .exists(key => held.properties.get(key).exists(_.contains(s"@${held.lastVersion}:"))) shouldBe true
+        }
+      }
+    }
+  }
+
   it("refuses a lost input even when cancellation hides it inside the floating bound") {
     sql("CREATE TABLE fsp_cancel_src (k STRING, v DOUBLE) USING DELTA")
     sql("INSERT INTO fsp_cancel_src VALUES ('a', 1E13), ('a', -1E13), ('a', 0.001), ('a', NULL)")
