@@ -437,7 +437,15 @@ private[commands] object PublishedTable {
       val source = DeltaLog.forTable(spark, new Path(meta.location)).update()
       MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, meta, source)
       val acknowledged = MvStateLag.readVersion(meta, source)
-      val schema       = spark.table(sqlIdent(name)).schema
+      val registered =
+        if (meta.usesBackingDataTable) None else DeltaTableVersion.catalogTable(spark, sqlIdent(name))
+      val schema = registered
+        .filter(table =>
+          table.provider.exists(_.equalsIgnoreCase("delta")) &&
+            normalizePath(spark, new Path(table.location)) == normalizePath(spark, source.deltaLog.dataPath)
+        )
+        .map(table => source.deltaLog.createRelation(Nil, Some(source), Some(table)).schema)
+        .getOrElse(spark.table(sqlIdent(name)).schema)
       val reclaim      = creating && retake && !attached && props.contains(InitialCut)
       val schemaChange = reclaim && !DataType.equalsIgnoreNullability(schema, head.metadata.schema)
       val rewriteSchema = schemaChange &&
