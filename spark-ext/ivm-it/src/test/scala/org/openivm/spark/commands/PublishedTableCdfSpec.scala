@@ -302,6 +302,21 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     expected.exceptAll(actual).count() shouldBe 0L
   }
 
+  it("rewrites published files with grouping columns disabled") {
+    val out   = "pub_nogroup_out"
+    val view  = "pub_nogroup_mv"
+    val query = "SELECT k FROM pub_nogroup_src"
+    sql("CREATE TABLE pub_nogroup_src (k INT) USING DELTA")
+    sql("INSERT INTO pub_nogroup_src VALUES (1),(2)")
+    sql(publish(view, out, query))
+    sql(s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableDeletionVectors'='false')")
+    sql("DELETE FROM pub_nogroup_src WHERE k=1")
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.retainGroupColumns" -> "false")) {
+      refreshMv(view)
+    }
+    assertMvCorrect(out, query)
+  }
+
   it("#564 removes only the requested duplicate copies from a DV-enabled published table") {
     sql("CREATE TABLE pub564_dvsrc(k INT, v STRING) USING DELTA")
     sql("INSERT INTO pub564_dvsrc VALUES (1,'x'),(2,'x'),(3,'x'),(4,NULL)")
