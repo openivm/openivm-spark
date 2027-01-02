@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{FeatureGate, MvCatalog, StatementSnapshots}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, SessionCatalogLookup, StatementSnapshots}
 
 /** A refresh with the lookup cache takes a change that another session makes while it runs as one without it does. */
 class LookupCacheConcurrencySpec extends LookupCacheTwins("lookup-cache-concurrency") {
@@ -67,13 +67,41 @@ class LookupCacheConcurrencySpec extends LookupCacheTwins("lookup-cache-concurre
       change(p)
       refresh(p) shouldBe "incremental_executed"
       change(p)
-      def state  = MvCatalog.lookup(spark, TableIdentifier(s"${p}_view"))
+      def state  = MvCatalog.lookupStored(spark, TableIdentifier(s"${p}_view"))
       val before = state
       val move   = once(sql(s"ALTER TABLE ${p}_view SET LOCATION '$copy'"))
       during(move())(refresh(p)) should include(":")
       sql(s"DESCRIBE HISTORY ${p}_copy").count() shouldBe 1L
       state shouldBe before
     } finally spark.conf.unset(FeatureGate.LookupCacheEnabledKey)
+  }
+
+  it("takes no table for one of the same name in another database") {
+    val ids = Seq("lcc_db_a", "lcc_db_b").map(db => TableIdentifier("t", Some(db)))
+    ids.foreach { id =>
+      sql(s"CREATE DATABASE ${id.database.get}")
+      sql(s"CREATE TABLE ${id.unquotedString} USING DELTA AS SELECT 1L AS id")
+    }
+    val paths       = ids.map(id => sql(s"DESCRIBE DETAIL ${id.unquotedString}").head().getAs[String]("location"))
+    var startedOver = false
+    StatementSnapshots.startsOverForTesting = () => startedOver = true
+    spark.conf.set(FeatureGate.LookupCacheEnabledKey, "true")
+    try
+      StatementSnapshots.refreshing(uses = true) {
+        StatementSnapshots.planning()
+        ids.foreach(SessionCatalogLookup.getTableMetadata(spark, _))
+        if (!startedOver) StatementSnapshots.outside {
+          ids.zip(paths.reverse).foreach { case (id, path) =>
+            sql(s"ALTER TABLE ${id.unquotedString} SET LOCATION '$path'")
+          }
+        }
+        StatementSnapshots.planned(spark)
+      }
+    finally {
+      spark.conf.unset(FeatureGate.LookupCacheEnabledKey)
+      StatementSnapshots.startsOverForTesting = () => ()
+    }
+    startedOver shouldBe true
   }
 
   it("starts over without it where it must recover a refresh that stopped") {

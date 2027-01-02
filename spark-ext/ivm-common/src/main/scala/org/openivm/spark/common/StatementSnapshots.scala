@@ -198,15 +198,11 @@ object StatementSnapshots extends Logging {
       }
       def changed[A](looked: Seq[(A, LookupCache.Lookup[Boolean])]): Seq[A] =
         looked.collect { case (what, same) if !same.answer().contains(true) => what }
-      // The catalog can describe an entry differently alone and among others, and it was read either way.
-      val doubtful = changed(entries)
-      val listed   = DeltaTableVersion.registrations(spark, doubtful.map(_._1.copy(catalog = None)))
-      val others = changed(tables) ++ doubtful.collect {
-        case (id, table)
-            if !listed
-              .exists(now => now.identifier.table.equalsIgnoreCase(id.table) && leadsTo(now) == leadsTo(table)) =>
-          id.unquotedString
-      }
+      // The session catalog can describe an entry differently in its two lookups, and it was read by either one.
+      def listed(id: TableIdentifier, table: CatalogTable) =
+        id.catalog.isEmpty && DeltaTableVersion.registrations(spark, Seq(id)).exists(leadsTo(_) == leadsTo(table))
+      val others = changed(tables) ++
+        changed(entries).collect { case (id, table) if !listed(id, table) => id.unquotedString }
       if (others.nonEmpty) startOver(current, s"it planned with what is another table now: ${others.mkString(", ")}")
     }
 

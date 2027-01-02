@@ -107,16 +107,11 @@ class LookupCacheSpec extends LookupCacheTwins("lookup-cache") {
     val snapshot = DeltaLog.forTable(spark, new Path(warehouseDir, "lc_late")).update()
     spark.conf.set(FeatureGate.LookupCacheEnabledKey, "true")
     try {
-      def files = LockedDeltaScan.committedFiles(snapshot, spark.sessionState.conf, whole = true).map(_.map(_.path))
-      for (
-        listing <- Seq[(=> Option[Seq[String]]) => Option[Seq[String]]](
-          identity(_),
-          LookupCacheTwins.withLateListings(_)
-        )
-      )
-        StatementSnapshots.refreshing(uses = true)(listing(files)) shouldBe Some(
-          snapshot.allFiles.collect().map(_.path).toSeq
-        )
+      // Delta 3.2 records no checksum to compare the files with.
+      val expected = snapshot.checksumOpt.map(_ => snapshot.allFiles.collect().map(_.path).toSeq)
+      def files    = LockedDeltaScan.committedFiles(snapshot, spark.sessionState.conf, whole = true).map(_.map(_.path))
+      StatementSnapshots.refreshing(uses = true)(files) shouldBe expected
+      StatementSnapshots.refreshing(uses = true)(LookupCacheTwins.withLateListings(files)) shouldBe expected
     } finally spark.conf.unset(FeatureGate.LookupCacheEnabledKey)
   }
 

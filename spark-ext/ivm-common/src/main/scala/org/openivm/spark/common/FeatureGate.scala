@@ -1136,8 +1136,8 @@ object FeatureGate {
         }
     }
 
-  /** Keep what a driver already read of Delta tables and that cannot change, and read several files at a time (default
-    * `false`). Each statement still asks the storage and the catalog what is current. See [[LookupCache]].
+  /** Keep the content of finished Delta commits that a driver already read, look several things up at a time and let a
+    * refresh share its looks while it plans (default `false`). See [[LookupCache]] and [[StatementSnapshots]].
     */
   val LookupCacheEnabledKey: String = "spark.openivm.lookupCache.enabled"
 
