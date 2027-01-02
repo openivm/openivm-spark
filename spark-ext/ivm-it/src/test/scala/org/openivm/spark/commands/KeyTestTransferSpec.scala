@@ -71,7 +71,7 @@ class KeyTestTransferSpec extends IvmParitySpecBase("key-test-transfer") with Cd
     sameRows(floats, spark.sql("SELECT a.x, a.owner, b.v FROM ktt_x a JOIN ktt_y b ON a.x = b.x WHERE a.x = 0.0D"))
   }
 
-  it("tests each snapshot's history by both key columns, as the SLA verdict crosses its history with its snapshots") {
+  it("tests both inputs of a history crossed with its snapshots by each of two key columns") {
     spark.sql("CREATE TABLE ktt_policy (table_id STRING, owner STRING) USING DELTA")
     spark.sql("CREATE TABLE ktt_daily (table_id STRING, date_key INT, files INT) USING DELTA")
     spark.sql("INSERT INTO ktt_policy SELECT CONCAT('t', id), CONCAT('o', id) FROM range(8)")
