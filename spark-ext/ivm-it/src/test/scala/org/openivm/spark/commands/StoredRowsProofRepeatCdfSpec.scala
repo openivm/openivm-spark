@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.common.{CdfChangeBatch, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** The refreshes that compare all stored rows of a view with its definition, when each night starts a new driver
@@ -170,6 +170,43 @@ class StoredRowsProofRepeatCdfSpec extends IvmParitySpecBase("stored-rows-proof-
       intercept[Exception](refreshMv(view)).getMessage should include regex "the rows it stores|baseline is incomplete"
       mvDataVersion(view) shouldBe version
     }
+  }
+
+  it("does not certify an unproven quiet cut before a real grouped change") {
+    val (view, query) = spans("srn_unearned")
+    val created = meta(view)
+    val current = created.copy(properties =
+      created.properties - ExactTextCdf.ClockedGroupRowsProperty - ExactTextCdf.ProvenProperty
+    )
+    MvCatalog.upsert(spark, current)
+    ExactTextCdf.forgetProofsForTesting()
+    val source = current.sourceTables.find(_.endsWith("srn_unearned_spans")).get
+    val log = DeltaTableVersion.deltaLogOption(spark, source).get
+    val start = log.update().version
+    sql(s"ALTER TABLE $source SET TBLPROPERTIES ('quiet_cut_fixture'='1')")
+    val program =
+      ClockedCdf.prepare(spark, current.querySql, sql(query).queryExecution.analyzed, current.sourceTables,
+        registered = Some(current)).get
+    program.proveGroups shouldBe true
+    program.proofQuery shouldBe None
+    val update = program
+      .refresh(
+        spark,
+        current,
+        current.sourceTables.map(name => name -> spark.table(name).schema).toMap,
+        Seq(CdfChangeBatch(source, start, log.update().version)),
+        Map.empty,
+        insertOnly = false
+      )
+      .collect { case value: ClockedCdf.Update => value }
+      .get
+    update.textWindow shouldBe None
+    assertMvCorrect(view, query)
+    addSpan("srn_unearned", 1)
+    val before = proofs(view)
+    refreshMv(view)
+    proofs(view) - before shouldBe 1
+    assertMvCorrect(view, query)
   }
 
   it("keeps a grouped proof across target maintenance but not a foreign write followed by maintenance") {
