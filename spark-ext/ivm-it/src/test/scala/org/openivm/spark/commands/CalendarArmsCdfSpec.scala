@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.expressions.{And, Expression, Not, XxHash64}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Union}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.execution.datasources.LogicalRelation
@@ -115,11 +115,14 @@ class CalendarArmsProbe extends (SparkSessionExtensions => Unit) {
     extensions.injectOptimizerRule(_ =>
       new Rule[LogicalPlan] {
         override def apply(plan: LogicalPlan): LogicalPlan = {
-          val dates    = tests(plan, "arms_days", "arms_moments", negated = false)
-          val entities = tests(plan, "arms_moments", "arms_days", negated = false)
-          if (dates && !entities) CalendarArmsProbe.sawDateArm = true
-          if (entities && tests(plan, "arms_days", "arms_moments", negated = true))
-            CalendarArmsProbe.sawEntityArm = true
+          // The arms of a slice meet as the children of one union, or alone where each is staged.
+          (plan +: plan.collect { case u: Union => u.children }.flatten).foreach { arm =>
+            val dates    = tests(arm, "arms_days", "arms_moments", negated = false)
+            val entities = tests(arm, "arms_moments", "arms_days", negated = false)
+            if (dates && !entities) CalendarArmsProbe.sawDateArm = true
+            if (entities && tests(arm, "arms_days", "arms_moments", negated = true))
+              CalendarArmsProbe.sawEntityArm = true
+          }
           plan
         }
       }
