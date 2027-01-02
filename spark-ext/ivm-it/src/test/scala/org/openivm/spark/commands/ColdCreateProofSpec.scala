@@ -203,7 +203,14 @@ class LedgerCreateRecoverySpec extends ColdCreateProofFixture {
           intercept[IllegalStateException](run(ddl)).getMessage should include("published by an earlier")
           run("DROP TABLE ccp717_other")
         }
-        run(ddl)
+        if (phase == "ledger") {
+          MvCommandHelper.withSessionConf(spark, Map(DeltaInputPlan.RequireScope -> "true")) {
+            val plan   = new com.fasterxml.jackson.databind.ObjectMapper().readTree(DeltaInputPlan.explain(spark, ddl))
+            val ticket = DeltaInputPlan.approve(spark, ddl, plan.get("approval_sha256").asText())
+            try run(ddl)
+            finally DeltaInputPlan.release(spark, ticket)
+          }
+        } else run(ddl)
         val recovered = DeltaTableVersion.requireSnapshot(spark, location)
         recovered.metadata.id shouldBe id
         recovered.version shouldBe 0L

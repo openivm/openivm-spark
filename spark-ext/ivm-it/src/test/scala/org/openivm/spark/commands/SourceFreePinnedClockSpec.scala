@@ -52,6 +52,41 @@ class SourceFreePinnedClockSpec extends IvmParitySpecBase("source-free-pinned-cl
     same(changes.select(columns: _*), expected)
   }
 
+  it("refuses unsupported exact source-free clock layouts on CREATE, dry runs and ALTER to STRICT") {
+    val name = "sfpc_exact_layout"
+    val at   = java.time.Instant.ofEpochMilli(spark.sparkContext.startTime).toString
+    val query = "SELECT 7 AS k, 1 AS p UNION ALL " +
+      s"SELECT 7 AS k, 1 AS p WHERE CURRENT_TIMESTAMP() = TIMESTAMP '$at'"
+    val message = "exact source-free clock changes"
+    val id      = spark.sessionState.sqlParser.parseTableIdentifier(name)
+    val create  = s"CREATE MATERIALIZED VIEW $name CLUSTER BY (k) REFRESH POLICY INCREMENTAL"
+    val strict  = s"$create STRICT"
+    intercept[IllegalArgumentException](sql(s"$strict AS $query").collect()).getMessage should include(message)
+    val explicitFeature = strict.replace("CLUSTER BY (k)", "TBLPROPERTIES ('delta.feature.domainMetadata'='supported')")
+    intercept[IllegalArgumentException](sql(s"$explicitFeature AS $query").collect()).getMessage should include(message)
+    MvCatalog.lookup(spark, id) shouldBe None
+
+    val mapper  = new ObjectMapper()
+    val explain = sql(s"EXPLAIN $strict AS $query").head()
+    mapper.readTree(explain.getString(0)).path("eligible").asBoolean(true) shouldBe false
+    explain.getString(1) should include(message)
+    spark.conf.set(FeatureGate.ValidateOnlyKey, "true")
+    try {
+      val partitioned = strict.replace("CLUSTER BY (k)", "PARTITIONED BY (p)")
+      val validated   = sql(s"$partitioned VALIDATE ONLY AS $query").head()
+      mapper.readTree(validated.getString(0)).path("eligible").asBoolean(true) shouldBe false
+      validated.getString(1) should include(message)
+    } finally spark.conf.unset(FeatureGate.ValidateOnlyKey)
+
+    sql(s"$create AS $query").collect()
+    val before = MvCatalog.lookup(spark, id).get
+    intercept[IllegalArgumentException] {
+      sql(s"ALTER MATERIALIZED VIEW $name SET REFRESH POLICY INCREMENTAL STRICT").collect()
+    }.getMessage should include(message)
+    MvCatalog.lookup(spark, id).get shouldBe before
+    mvDataVersion(name) shouldBe before.lastVersion
+  }
+
   bodies.foreach { case (kind, query) =>
     it(s"maintains $kind rows at the application clock across a cold restart and feeds a dependent view") {
       val parent                   = s"sfpc_${kind}_mv"

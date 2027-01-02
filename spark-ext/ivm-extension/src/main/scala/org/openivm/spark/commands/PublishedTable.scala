@@ -245,7 +245,7 @@ private[commands] object PublishedTable {
     } ++ StatisticsCollection.dropDeltaStatsColumns(proposed, stats)
     val metadata = proposed.copy(
       schemaString = schema.json,
-      partitionColumns = head.metadata.partitionColumns.filter(c => has(Seq(c))),
+      partitionColumns = head.metadata.partitionColumns.flatMap(c => schema.fieldNames.find(_.equalsIgnoreCase(c))),
       configuration = configuration
     )
     val keys = ClusteringMetadataDomain
@@ -292,6 +292,17 @@ private[commands] object PublishedTable {
     )
   }
 
+  private def destinationPath(spark: SparkSession, target: TableIdentifier): Path =
+    LakehouseRoots.managedTablesRoot(spark, target.database) match {
+      case Some(_) => new Path(mvLocation(spark, target))
+      case None    => new Path(spark.sessionState.catalog.defaultTablePath(target))
+    }
+
+  def destinationLock(spark: SparkSession, name: TableIdentifier, table: String): String = {
+    val target = MvCatalog.qualifiedName(spark, name).copy(table = table)
+    deltaPathLockKey(normalizePath(spark, destinationPath(spark, target)))
+  }
+
   def prepare(
       spark: SparkSession,
       meta: MvMetadata,
@@ -301,14 +312,11 @@ private[commands] object PublishedTable {
       partitionColumns: Seq[String]
   ): Map[String, String] = {
     if (!meta.properties.contains(Table)) return Map.empty
-    val target   = sibling(spark, meta)
-    val props    = meta.properties
-    val expected = StructType(physical.fields.map(f => f.copy(name = names.publicName(f.name))))
-    val tablePath = LakehouseRoots.managedTablesRoot(spark, target.database) match {
-      case Some(_) => new Path(mvLocation(spark, target))
-      case None    => new Path(spark.sessionState.catalog.defaultTablePath(target))
-    }
-    val path = normalizePath(spark, tablePath)
+    val target    = sibling(spark, meta)
+    val props     = meta.properties
+    val expected  = StructType(physical.fields.map(f => f.copy(name = names.publicName(f.name))))
+    val tablePath = destinationPath(spark, target)
+    val path      = normalizePath(spark, tablePath)
     require(path != normalizePath(spark, meta.location), "Publication destination aliases its backing table")
     val binding = Map(Location -> path)
     if (
@@ -326,6 +334,7 @@ private[commands] object PublishedTable {
         case None => ()
       }
       val source = DeltaTableVersion.requireSnapshot(spark, meta.location)
+      requireUnclaimed(spark, meta, source.metadata.id, path, None)
       binding ++ Map(
         Destination -> UUID.randomUUID().toString,
         InitialCut  -> s"${source.metadata.id}@${source.version}",
@@ -457,6 +466,11 @@ private[commands] object PublishedTable {
     val log = logFor(spark, sibling(spark, meta))
     require(normalizePath(spark, log.dataPath) == meta.properties(Location), "Published table moved")
     val head = log.update()
+    if (replaces(meta.properties) && meta.properties.contains(InitialCut))
+      require(
+        head.metadata.configuration.get(Owner).contains(generation(meta)),
+        "Initial publication is incomplete; retry CREATE before REFRESH"
+      )
     if (replaces(meta.properties)) replaceable(spark, meta, head) else verify(meta, head)
     schemaMatches(sibling(spark, meta), spark.table(sqlIdent(meta.name)).schema, head.metadata.schema)
   }
@@ -475,7 +489,7 @@ private[commands] object PublishedTable {
       .filter(_.properties.contains(Table))
       .getOrElse(throw new IllegalStateException(s"Missing publisher registration for $name"))
     if (FeatureGate.stateSyncAsyncEnabled(spark)) OpenIvmStateSync.backupNow(spark)
-    RefreshMutex.withLocks(mvLockKeys(spark, name, Some(found))) {
+    RefreshMutex.withLocks(mvLockKeys(spark, name, Some(found)) :+ deltaPathLockKey(found.properties(Location))) {
       var meta = MvCatalog
         .lookupForRelation(spark, name)
         .filter(_ == found)
@@ -528,6 +542,7 @@ private[commands] object PublishedTable {
           discovery = if (managed) discoveredFirstCommit(spark, target, path) else None
         )
       if (fresh) {
+        CommandConcurrencyInjection.beforeFirstPublication.value.foreach(_())
         require(
           creating && !first && !props
             .contains(Prior) && retired.isEmpty && props.get(InitialCut).contains(s"$owner@${source.version}") &&
@@ -591,7 +606,11 @@ private[commands] object PublishedTable {
         !creating && !rebuild && attached && !retake && previous == source.version &&
         state.get(Receipt).contains(head.version.toString) &&
         !((replaces(props) || emptyStart) && props.contains(InitialCut))
-      ) return
+      ) {
+        // A previous attempt can have committed the receipt but stopped before invalidating cached readers.
+        spark.catalog.refreshByPath(path)
+        return
+      }
       if (!creating || !attached || retake || previous != source.version) {
         val text          = schema.exists(_.dataType == StringType) && PublishedChanges.comparable(schema)
         val textCertified = text && exactTextAt(log, state.get(Receipt))
@@ -659,7 +678,10 @@ private[commands] object PublishedTable {
           "Publisher backing table changed before commit"
         )
         CommandConcurrencyInjection.publicationCommit(committed = false)
-        if (fresh) require(unclaimed, s"Publication destination was claimed: $target")
+        if (fresh) {
+          require(unclaimed, s"Publication destination was claimed: $target")
+          requireUnclaimed(spark, meta, owner, path, None)
+        }
         if (creating && !fresh && !attached && (retake || first || props.contains(Previous)))
           requireUnclaimed(spark, meta, owner, path, state.get(Owner))
         if (retake) {
@@ -710,12 +732,29 @@ private[commands] object PublishedTable {
     }
   }
 
+  // Delta converts empty text to a NULL partition. Validate in the write plan, before the conversion, without
+  // scanning the input a second time. The public table can be partitioned differently from its backing table.
+  private def checkedPartitions(metadata: Metadata, rows: DataFrame): DataFrame = {
+    import org.apache.spark.sql.functions.{col, encode, lit, raise_error, when}
+    metadata.partitionSchema.fields.foldLeft(rows) { (data, field) =>
+      if (field.dataType != StringType) data
+      else {
+        val value   = col(s"`${field.name.replace("`", "``")}`")
+        val invalid = value.isin("", "__HIVE_DEFAULT_PARTITION__") || value.cast("binary") =!= encode(value, "UTF-8")
+        data.filter(
+          when(invalid, raise_error(lit(s"Cannot preserve public partition ${field.name} in Delta")))
+            .otherwise(lit(true))
+        )
+      }
+    }
+  }
+
   def write(txn: OptimisticTransaction, rows: DataFrame): Seq[Action] =
     RefreshProfile.timeObservedActiveStep("publish_write") {
       val options = txn.metadata.configuration.get("delta.parquet.vorder.enabled").map { enabled =>
         new DeltaOptions(Map("parquet.vorder.enabled" -> enabled), rows.sparkSession.sessionState.conf)
       }
-      txn.writeFiles(rows, options)
+      txn.writeFiles(checkedPartitions(txn.metadata, rows), options)
     }
 
   def replace(txn: OptimisticTransaction, rows: => DataFrame): Seq[Action] = {

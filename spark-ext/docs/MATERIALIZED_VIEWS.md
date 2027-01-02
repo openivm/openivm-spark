@@ -151,6 +151,10 @@ takeover still has its original unowned destination at the authorized UUID and
 version, `SHOW OPENIVM REFRESH ELIGIBILITY` returns `lifecycle_required` with
 `public_relation_missing`. The probe does not publish or renew a stale guard.
 Repeat the identical CREATE IF NOT EXISTS to finish publication before REFRESH.
+This also applies to an unowned destination with a matching schema and
+`openivm.publish.replace=true`: only CREATE can apply its declared Delta properties.
+If publication stopped after the destination commit, an idle REFRESH invalidates
+cached readers without creating another Delta version.
 For a new destination reserved while empty, this retry can commit version zero
 without reading or deleting staged Parquet files or Delta's version-zero
 rename temporaries. A temporary file is never treated as a committed version.
@@ -159,11 +163,18 @@ publication can retry beside OneLake's conversion records and its auto-discovere
 MANAGED Delta entry for that exact path. Other registrations still refuse,
 even if the intended destination name is absent and a different table claims
 the staged files.
-An occupied destination is still refused at the original CREATE.
+An occupied destination is still refused at the original CREATE. Once the
+publisher registers, another view cannot claim its destination, even before
+the first public file is staged.
 For a new partitioned publication at least one visible output column must be
 unpartitioned. Hidden maintenance columns do not count.
+Inherited partition keys use the spelling of the new output columns. A public
+write refuses empty strings, the Hive default partition marker and malformed
+UTF-8 in string partition keys rather than storing a different value. Use an
+unpartitioned destination for such keys.
 Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
-(subject to retention) and `openivm.publication.reason=replace_takeover`.
+(subject to retention). Only a replacement takeover with
+`openivm.publish.replace=true` sets `openivm.publication.reason=replace_takeover`.
 A concurrent destination change refuses the commit. Location checks
 and a still-registered publisher's ownership still refuse; the default remains parity-only.
 After an OpenIVM DROP, a new CREATE with `openivm.publish.replace=true` may
@@ -226,8 +237,9 @@ one-time `REFRESH MATERIALIZED VIEW ... FULL` recovery before incremental refres
    captured cuts; a mismatch leaves `sales` untouched. Verify the receipt in
    `DESCRIBE DETAIL dbo.sales`: `openivm.publication.originalVersion` is the
    rollback version, `generation` and `version` (same prefix) identify the MV
-   backing cut, `commit` the publication version, and `refreshId` the latest
-   command (the same `refresh_id` returned by a hash-guarded refresh). Keep
+   backing cut, `commit` the publication version, and `refreshId` the command
+   that wrote that version. An idle hash-guarded refresh returns its own
+   `refresh_id` without changing the publication receipt. Keep
    `spark.sql.files.ignoreMissingFiles` and `spark.sql.files.ignoreCorruptFiles`
    false. Refresh with `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1`.
    Confirm parity, endpoint/shortcut visibility and Direct Lake refresh before

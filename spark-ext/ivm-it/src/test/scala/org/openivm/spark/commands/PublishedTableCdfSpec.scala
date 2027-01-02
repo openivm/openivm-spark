@@ -53,6 +53,28 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     Files.readAllBytes(foreign).toSeq shouldBe contents.toSeq
   }
 
+  it("reserves an empty destination for its registered publisher before staging the first file") {
+    sql("CREATE TABLE pub_empty_src USING DELTA AS SELECT 1 AS k")
+    val out   = "pub_empty_out"
+    val query = "SELECT k FROM pub_empty_src"
+    val ddl   = publish("pub_empty_first", out, query).replace("VIEW ", "VIEW IF NOT EXISTS ")
+    intercept[IllegalStateException] {
+      CommandConcurrencyInjection.beforeFirstPublication.withValue(
+        Some(() => throw new IllegalStateException("stop before staging"))
+      )(sql(ddl))
+    }.getMessage should include("stop before staging")
+    val registered = meta("pub_empty_first")
+    val contender  = "pub_empty_second"
+    intercept[IllegalArgumentException](
+      sql(publish(contender, out, query, ",'openivm.publish.replace'='true'"))
+    ).getMessage should include("Cannot replace another publisher's table")
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(contender)) shouldBe None
+    spark.catalog.tableExists(out) shouldBe false
+    meta("pub_empty_first") shouldBe registered
+    sql(ddl)
+    assertMvCorrect(out, query)
+  }
+
   it("refuses a first publication retry after another table claimed the staged folder") {
     sql("CREATE TABLE pub_alias_src USING DELTA AS SELECT 1 AS k")
     val ddl = publish("pub_alias_mv", "pub_alias_out", "SELECT k FROM pub_alias_src")
@@ -70,6 +92,34 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     intercept[IllegalArgumentException](sql(ddl)).getMessage should include("Missing publication destination")
     spark.catalog.tableExists("pub_alias_out") shouldBe false
     spark.table("pub_alias_foreign").inputFiles.toSet shouldBe files
+  }
+
+  it("requires CREATE to finish an unowned first replacement before REFRESH writes the backing table") {
+    val view  = "pub_first_mv"
+    val out   = "pub_first_out"
+    val query = "SELECT k FROM pub_first_src"
+    sql("CREATE TABLE pub_first_src USING DELTA AS SELECT 1 AS k")
+    sql(s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='false') AS SELECT 9 AS k")
+    val ddl = publish(view, out, query, ",'openivm.publish.replace'='true','delta.enableChangeDataFeed'='true'")
+      .replace("VIEW ", "VIEW IF NOT EXISTS ")
+    val original = head(out).version
+    intercept[IllegalStateException] {
+      CommandConcurrencyInjection.withPublicationPoint(committed =>
+        if (!committed) throw new IllegalStateException("first replacement interrupted")
+      )(sql(ddl))
+    }.getMessage should include("first replacement interrupted")
+    val before = meta(view)
+    sql("INSERT INTO pub_first_src VALUES (2)")
+    intercept[IllegalArgumentException](refreshMv(view)).getMessage should include("retry CREATE")
+    meta(view) shouldBe before
+    mvDataVersion(view) shouldBe before.lastVersion
+    head(out).version shouldBe original
+    sql(ddl)
+    head(out).metadata.configuration("delta.enableChangeDataFeed") shouldBe "true"
+    assertMvCorrect(out, "SELECT 1 AS k")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    assertMvCorrect(out, query)
   }
 
   it("#564 keeps idle publications unchanged and only appends the new rows") {
@@ -91,8 +141,20 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
         assertMvCorrect(out, query)
       }
     }
-    sql("INSERT INTO pub564_src VALUES (3,'b')")
-    refreshMv("pub564_mv")
+    spark.catalog.cacheTable(out)
+    try {
+      assertMvCorrect(out, query)
+      sql("INSERT INTO pub564_src VALUES (3,'b')")
+      intercept[IllegalStateException] {
+        CommandConcurrencyInjection.withPublicationPoint(committed =>
+          if (committed) throw new IllegalStateException("stop after the append")
+        )(refreshMv("pub564_mv"))
+      }.getMessage should include("stop after the append")
+      val published = head(out).version
+      refreshMv("pub564_mv")
+      head(out).version shouldBe published
+      assertMvCorrect(out, query)
+    } finally spark.catalog.uncacheTable(out)
     val appended = head(out)
     appended.deltaLog
       .getChanges(appended.version, failOnDataLoss = true)

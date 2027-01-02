@@ -62,7 +62,7 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
     assertMvCorrect(name, initial.querySql)
   }
 
-  it("replays the authored window before mapping public output names for an approved CREATE IF NOT EXISTS") {
+  it("replays frozen window columns after source evolution for an approved CREATE IF NOT EXISTS") {
     sql("CREATE TABLE swi_alias_input (k INT, t INT, v STRING) USING DELTA")
     sql("INSERT INTO swi_alias_input VALUES (1, 1, 'b'), (1, 1, 'a'), (2, 2, 'c')")
     val body = "WITH ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t) AS rn FROM swi_alias_input) " +
@@ -85,6 +85,32 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
       meta.querySql shouldBe physical
       meta.querySql should not be completed
       val target = DeltaTableVersion.requireSnapshot(spark, meta.location)
+      sql("ALTER TABLE swi_alias_input ADD COLUMNS (extra INT FIRST)")
+      sql("ALTER TABLE swi_alias_input ALTER COLUMN v FIRST")
+      val sourcePath = spark.sessionState.catalog.getTableMetadata(TableIdentifier("swi_alias_input")).location.toString
+      val source     = DeltaTableVersion.requireSnapshot(spark, sourcePath)
+      val legacy = meta.properties.updated(
+        StrictWindowBinding.Property,
+        meta.properties(StrictWindowBinding.Property).split(":", -1).take(3).mkString(":")
+      )
+      MvCatalog.upsert(spark, meta.copy(properties = legacy))
+      try {
+        command(name, body).withCompletedWindowOrder(spark).originalQueryText shouldBe completed
+        val different = StrictWindowOrder.complete(spark, body, policy)
+        different should not be completed
+        val hints = org.openivm.spark.common.PublicOutputNames.plan(spark, different).get.physicalSql
+        MvCatalog.upsert(spark, meta.copy(querySql = hints, properties = legacy))
+        intercept[IllegalArgumentException](
+          command(name, body).withCompletedWindowOrder(spark)
+        ).getMessage should include(
+          "Cannot reproduce the original STRICT window order"
+        )
+        MvCatalog.lookupReadOnly(spark, TableIdentifier(name)).get.querySql shouldBe hints
+        val refused = DeltaTableVersion.requireSnapshot(spark, meta.location)
+        (refused.metadata.id, refused.version) shouldBe ((target.metadata.id, target.version))
+        val sourceAfter = DeltaTableVersion.requireSnapshot(spark, sourcePath)
+        (sourceAfter.metadata.id, sourceAfter.version) shouldBe ((source.metadata.id, source.version))
+      } finally MvCatalog.upsert(spark, meta)
       approved(prefix + body.replace("ROW_NUMBER()", "/* restate */ ROW_NUMBER()")) shouldBe "create_already_exists"
       MvCatalog.lookupReadOnly(spark, TableIdentifier(name)).get.querySql shouldBe physical
       val after = DeltaTableVersion.requireSnapshot(spark, meta.location)

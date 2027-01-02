@@ -215,8 +215,8 @@ private[commands] object SourceFingerprint {
     lazy val named = bindsByName(spark, meta)
     ends.foreach { case (source, end) =>
       if (
-        end.metadata.configuration
-          .contains(PublishedTable.Receipt) && !cursors.get(source).contains(end.version) && !named
+        (cursors.get(source).exists(_ < end.version) ||
+          !cursors.contains(source) && end.metadata.configuration.contains(PublishedTable.Receipt)) && !named
       ) {
         val previous = cursors.get(source).map(start => StatementSnapshots.at(end.deltaLog, start).schema.fieldNames)
         if (!previous.exists(names => end.schema.fieldNames.startsWith(names)))

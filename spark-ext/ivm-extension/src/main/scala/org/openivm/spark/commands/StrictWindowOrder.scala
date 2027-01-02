@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{AnalysisException, SparkSession}
-import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, UnresolvedFunction, UnresolvedStar}
+import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, UnresolvedAttribute, UnresolvedFunction, UnresolvedStar}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{
@@ -23,7 +23,12 @@ import scala.collection.mutable
 
 /** Completes an ambiguous ROWS order at its call, never at a shared WINDOW declaration. */
 private[commands] object StrictWindowOrder {
-  final case class Completion(sql: String, offsets: Set[Int], orders: Seq[String])
+  final case class Completion(
+      sql: String,
+      offsets: Set[Int],
+      orders: Seq[String],
+      columns: Map[Int, Seq[String]] = Map.empty
+  )
   private final case class Span(start: Int, end: Int)
   private final case class Edit(
       call: Span,
@@ -31,7 +36,8 @@ private[commands] object StrictWindowOrder {
       text: String,
       original: WindowExpression,
       suffix: Seq[SortOrder],
-      key: String
+      key: String,
+      columns: Seq[String]
   )
 
   private final class Source(val sql: String) {
@@ -47,6 +53,43 @@ private[commands] object StrictWindowOrder {
   }
 
   private def quote(s: String): String = "`" + s.replace("`", "``") + "`"
+
+  // Read only identifiers from older catalog evidence; replay regenerates terms and checks the original digest.
+  def legacyColumns(
+      spark: SparkSession,
+      authored: String,
+      executed: String,
+      offsets: Set[Int]
+  ): Map[Int, Seq[String]] = {
+    def windows(sql: String): Seq[(Int, WindowExpression)] = {
+      val src = new Source(sql)
+      val plan =
+        spark.sessionState.analyzer.WindowsSubstitution(CTESubstitution(spark.sessionState.sqlParser.parsePlan(sql)))
+      plan
+        .collectWithSubqueries { case p =>
+          p.expressions.flatMap(_.collect { case w: WindowExpression => src.span(w).map(_.start -> w) }.flatten)
+        }
+        .flatten
+        .distinct
+        .sortBy(_._1)
+    }
+    val before = windows(authored)
+    val after  = windows(executed)
+    if (before.size != after.size) Map.empty
+    else
+      before
+        .zip(after)
+        .collect {
+          case ((at, original), (_, saved)) if offsets(at) && original.windowFunction == saved.windowFunction =>
+            at -> saved.windowSpec.orderSpec
+              .drop(original.windowSpec.orderSpec.size)
+              .flatMap(_.collect { case a: UnresolvedAttribute =>
+                a.nameParts.map(quote).mkString(".")
+              })
+              .distinct
+        }
+        .toMap
+  }
 
   // A computed map need not replay its entry iteration order, even when its logical key/value pairs replay.
   private[commands] def storedMap(p: LogicalPlan, a: Attribute): Boolean =
@@ -71,16 +114,25 @@ private[commands] object StrictWindowOrder {
     case other      => other
   }
 
-  private def terms(w: Window): Option[String] = {
-    val input   = from(w.child)
-    val columns = input.output
-    if (!UniqueKeys.starInScope(w.child) || columns.isEmpty) return None
-    val names = columns.groupBy(_.name.toLowerCase(java.util.Locale.ROOT))
+  private def terms(w: Window, saved: Option[Seq[String]]): Option[(String, Seq[String])] = {
+    val input = from(w.child)
+    if (!UniqueKeys.starInScope(w.child) || input.output.isEmpty) return None
+    val names = input.output.groupBy(_.name.toLowerCase(java.util.Locale.ROOT))
     def name(a: Attribute): String =
       if (names(a.name.toLowerCase(java.util.Locale.ROOT)).size == 1) quote(a.name)
       else (a.qualifier :+ a.name).map(quote).mkString(".")
+    val columns = saved match {
+      case None => input.output
+      case Some(written) =>
+        val byName = input.output.groupBy(name)
+        val found  = written.flatMap(n => byName.get(n).collect { case Seq(a) => a })
+        if (found.size != written.size || found.isEmpty) return None
+        found
+    }
+    val selected = columns.map(name)
+    if (selected.distinct.size != selected.size) return None
     // Spell out the star at CREATE: adding an unread column later must not change the persisted tiebreak.
-    if (columns.forall(a => UniqueKeys.orderable(a.dataType))) Some(columns.map(name).mkString("STRUCT(", ", ", ")"))
+    if (columns.forall(a => UniqueKeys.orderable(a.dataType))) Some(selected.mkString("STRUCT(", ", ", ")") -> selected)
     else {
       val ordered = columns.flatMap { a =>
         val id = name(a)
@@ -93,7 +145,7 @@ private[commands] object StrictWindowOrder {
           case _                            => None
         }
       }
-      if (ordered.size == columns.size) Some(ordered.mkString(", ")) else None
+      if (ordered.size == columns.size) Some(ordered.mkString(", ") -> selected) else None
     }
   }
 
@@ -121,7 +173,13 @@ private[commands] object StrictWindowOrder {
     }
   }
 
-  private def edit(source: Source, w: WindowExpression, key: String, parser: ParserInterface): Option[Edit] = {
+  private def edit(
+      source: Source,
+      w: WindowExpression,
+      key: String,
+      columns: Seq[String],
+      parser: ParserInterface
+  ): Option[Edit] = {
     val spec = w.windowSpec
     for {
       call <- source.span(w)
@@ -143,13 +201,13 @@ private[commands] object StrictWindowOrder {
       }
       result <-
         if (body.end == call.end && body.start >= call.start)
-          Some(Edit(call, Span(at, at), insert, w, suffix, key))
+          Some(Edit(call, Span(at, at), insert, w, suffix, key, columns))
         else
           parser.parseExpression(source.text(call)) match {
             case UnresolvedWindowExpression(_, WindowSpecReference(id)) =>
               Seq(quote(id), id).find(source.text(call).endsWith).map { ref =>
                 val expanded = source.sql.substring(body.start, at) + insert + source.sql.substring(at, body.end)
-                Edit(call, Span(call.end - ref.length, call.end), expanded, w, suffix, key)
+                Edit(call, Span(call.end - ref.length, call.end), expanded, w, suffix, key, columns)
               }
             case _ => None
           }
@@ -163,7 +221,13 @@ private[commands] object StrictWindowOrder {
     result.sql -> result.offsets
   }
 
-  def inspect(spark: SparkSession, sql: String, policy: RefreshPolicy, forced: Option[Set[Int]] = None): Completion = {
+  def inspect(
+      spark: SparkSession,
+      sql: String,
+      policy: RefreshPolicy,
+      forced: Option[Set[Int]] = None,
+      savedColumns: Map[Int, Seq[String]] = Map.empty
+  ): Completion = {
     val unchanged = Completion(sql, Set.empty, Nil)
     if (policy != RefreshPolicy.IncrementalStrict || !sql.toUpperCase(java.util.Locale.ROOT).contains("OVER"))
       return unchanged
@@ -186,7 +250,11 @@ private[commands] object StrictWindowOrder {
               .isEmpty)
           ) Nil
           else
-            for (key <- terms(w).toSeq; e <- sensitive; at <- src.span(e) if forced.forall(_(at.start))) yield at -> key
+            for {
+              e   <- sensitive
+              at  <- src.span(e) if forced.forall(_(at.start))
+              key <- terms(w, savedColumns.get(at.start))
+            } yield at -> key
         }
         .flatten
         .distinct
@@ -201,8 +269,8 @@ private[commands] object StrictWindowOrder {
           p.expressions.flatMap(_.collect { case w: WindowExpression => w }).groupBy(identity).values.toSeq.flatMap {
             group =>
               group.flatMap(src.span).flatMap(targets.get).distinct match {
-                case Seq(key) => group.flatMap(edit(src, _, key, parser))
-                case _        => Nil
+                case Seq((key, columns)) => group.flatMap(edit(src, _, key, columns, parser))
+                case _                   => Nil
               }
           }
         }
@@ -253,7 +321,7 @@ private[commands] object StrictWindowOrder {
           .findings(spark, result, memo)
           .exists(_.code == TieOrder.WindowCode)
       )
-        Completion(candidate, selected, edits.map(_.key))
+        Completion(candidate, selected, edits.map(_.key), edits.map(e => e.call.start -> e.columns).toMap)
       else unchanged
     } catch {
       // The normal admission path reports the original refusal if a generated name or expression doesn't bind.

@@ -131,8 +131,10 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
   }
 
   it("bounds the merge by an integer inside the SHA-2 key, independently of retained history") {
-    spark.conf.set("spark.databricks.delta.stats.collect", "true")
-    try {
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map("spark.databricks.delta.stats.collect" -> "true", "spark.sql.retainGroupColumns" -> "false")
+    ) {
       for ((field, bounded) <- Seq("at" -> true, "CAST(at AS STRING) AS at" -> false)) {
         val src     = s"apst_hashed_${bounded}_src"
         val view    = s"apst_hashed_${bounded}_mv"
@@ -168,7 +170,7 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
         append("SELECT id * 2000 + 1, 'a', 20 FROM range(100)")
         refreshed()
       }
-    } finally spark.conf.set("spark.databricks.delta.stats.collect", "false")
+    }
   }
 
   // The latest delivery of each observation, by content hash, over two feeds.

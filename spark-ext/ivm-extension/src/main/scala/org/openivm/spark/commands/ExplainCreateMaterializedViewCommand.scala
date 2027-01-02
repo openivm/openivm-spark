@@ -50,7 +50,8 @@ case class ExplainCreateMaterializedViewCommand(
     properties: Map[String, String] = Map.empty,
     inputDefaults: Boolean = true,
     validationOnly: Boolean = false,
-    completedOrders: Seq[String] = Nil
+    completedOrders: Seq[String] = Nil,
+    partitionColumns: Seq[String] = Nil
 ) extends LeafRunnableCommand {
 
   override val output: Seq[Attribute] = {
@@ -269,8 +270,20 @@ case class ExplainCreateMaterializedViewCommand(
             result.sourceTables,
             result.sourceSchemas
           )
+      val sourceFreeClock =
+        if (
+          refreshPolicy == RefreshPolicy.IncrementalStrict && result.sourceTables.isEmpty && result.clocked &&
+          !PublishedChanges.supportsNewExactSlice(
+            spark,
+            result.analyzed.schema,
+            partitionColumns.nonEmpty,
+            clusterColumns.nonEmpty,
+            properties
+          )
+        ) Seq(PublishedChanges.SourceFreeClockRefusal)
+        else Nil
       val listed = Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows ++
-        untracedWindows ++ untracedGroups
+        untracedWindows ++ untracedGroups ++ sourceFreeClock
       val maintained = refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict
       // As CREATE does, a refused definition that reads the clock also says why CLOCK_WINDOW_RECOMPUTE cannot bound it.
       val rejectedInput = classification.reason == MvDryCompile.NoSignedInputPlanReason

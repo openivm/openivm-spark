@@ -518,7 +518,7 @@ object DeltaInputPlan {
       if (options.isEmpty) {
         if (!required(spark)) None
         else
-          plainCreate(spark, c, MvCatalog.lookupReadOnly(spark, c.name).map(_.properties))
+          plainCreate(spark, c, DeltaInputs.lifecycleRegistration(spark, c.name).map(_.properties))
       } else {
         val declared = options
         val sql      = PublicOutputNames.plan(spark, c.originalQueryText).fold(c.originalQueryText)(_.physicalSql)

@@ -3,8 +3,8 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
-import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, OptimisticTransaction, Snapshot}
-import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, Metadata}
+import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, DeltaOperations, OptimisticTransaction, Snapshot}
+import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, Metadata, Protocol}
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.expressions.Window
@@ -15,6 +15,7 @@ import org.openivm.spark.analyzer.WindowChangeFiles
 import org.openivm.spark.common.{
   CollectedChangeFeed,
   DeltaCommitClassifier,
+  FeatureGate,
   MvMetadata,
   MvProjectionSource,
   PublicOutputNames
@@ -37,14 +38,9 @@ private[commands] object PublishedChanges {
     val log    = DeltaLog.forTable(spark, new Path(meta.location))
     val head   = log.update()
     val schema = head.metadata.schema
-    val conf   = spark.sessionState.conf
     if (
-      head.version != meta.lastVersion || !CDCReader.isCDCEnabledOnTable(head.metadata, spark) ||
-      !LocatedReplace.simpleProtocol(head) || head.metadata.partitionColumns.nonEmpty || !comparable(schema) ||
-      schema.exists(f => CharVarcharUtils.getRawType(f.metadata).nonEmpty) ||
-      !UnionRepairKeys.matches(current.select(), current, schema) ||
-      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).nonEmpty ||
-      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).nonEmpty
+      head.version != meta.lastVersion || !supportsExactSlice(spark, head) ||
+      !UnionRepairKeys.matches(current.select(), current, schema)
     ) return false
     val committed = RefreshProfile.timeActiveStep("calendar_exact_publication") {
       log.withNewTransaction(None) { txn =>
@@ -73,6 +69,43 @@ private[commands] object PublishedChanges {
 
   def comparable(schema: StructType): Boolean =
     RecomputeDiff.supports(schema) && !schema.exists(f => Reserved.exists(_.equalsIgnoreCase(f.name)))
+
+  val SourceFreeClockRefusal: Finding = Finding(
+    "SOURCE_FREE_CLOCK_CHANGES_NOT_EXACT",
+    "Cannot preserve exact source-free clock changes: use an unpartitioned, unclustered Delta view " +
+      "with change data feed, a supported protocol and comparable scalar columns, without idempotent DML settings"
+  )
+
+  private def supportsExactSlice(spark: SparkSession, schema: StructType, partitioned: Boolean): Boolean = {
+    val conf = spark.sessionState.conf
+    !partitioned && comparable(schema) &&
+    schema.forall(f => CharVarcharUtils.getRawType(f.metadata).isEmpty) &&
+    conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).isEmpty &&
+    conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).isEmpty
+  }
+
+  def supportsNewExactSlice(
+      spark: SparkSession,
+      schema: StructType,
+      partitioned: Boolean,
+      clustered: Boolean,
+      properties: Map[String, String]
+  ): Boolean =
+    !clustered && supportsExactSlice(spark, schema, partitioned) && {
+      val required = FeatureGate.mvDataTblProperties(spark, Nil)
+      val configuration = DeltaConfigs.mergeGlobalConfigs(
+        spark.sessionState.conf,
+        properties.map { case (key, value) => DeltaConfigs.normalizeConfigKey(Some(key)).getOrElse(key) -> value } ++
+          required
+      )
+      val metadata = Metadata(schemaString = schema.json, configuration = configuration)
+      CDCReader.isCDCEnabledOnTable(metadata, spark) &&
+      LocatedReplace.simpleProtocol(Protocol.forNewTable(spark, Some(metadata)), metadata)
+    }
+
+  def supportsExactSlice(spark: SparkSession, head: Snapshot): Boolean =
+    CDCReader.isCDCEnabledOnTable(head.metadata, spark) && LocatedReplace.simpleProtocol(head) &&
+      supportsExactSlice(spark, head.metadata.schema, head.metadata.partitionColumns.nonEmpty)
 
   /** A takeover must not report unchanged rows as changes to readers of the published change feed. */
   def requireExact(spark: SparkSession, metadata: Metadata, schema: StructType): Unit =

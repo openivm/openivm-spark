@@ -84,7 +84,9 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       sourceOptions,
       properties =
         if (create.tableProperties() != null) buildProperties(create.tableProperties()) else Map.empty[String, String],
-      validationOnly = validationOnly
+      validationOnly = validationOnly,
+      partitionColumns =
+        Option(create.partitionedClause()).toSeq.flatMap(_.multipartIdentifier().asScala.map(multipartColumnName))
     )
   }
 

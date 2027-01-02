@@ -8,16 +8,27 @@ import org.apache.spark.sql.catalyst.analysis.CTESubstitution
 import org.apache.spark.sql.catalyst.expressions.{UnresolvedWindowExpression, WindowExpression}
 import org.openivm.spark.common.{RefreshPolicy, RewriteLineage}
 
-/** The authored call offsets are a recipe, never executable SQL taken from a target table. */
+/** Authored call offsets and column identifiers are a recipe, never executable SQL taken from a target table. */
 private[commands] final case class StrictWindowBinding(
     owner: String,
     authored: String,
     offsets: Set[Int],
     resultHash: String,
     recovery: Option[(String, String)] = None,
-    orders: Seq[String] = Nil
+    orders: Seq[String] = Nil,
+    columns: Map[Int, Seq[String]] = Map.empty
 ) {
-  def value: String         = Seq(owner, offsets.toSeq.sorted.mkString(","), resultHash).mkString(":")
+  def value: String = {
+    val base = Seq(owner, offsets.toSeq.sorted.mkString(","), resultHash).mkString(":")
+    if (columns.isEmpty) base
+    else
+      base + ":" + columns.toSeq
+        .sortBy(_._1)
+        .map { case (at, names) =>
+          (at.toString +: names.map(StrictWindowBinding.encode)).mkString(".")
+        }
+        .mkString(",")
+  }
   def recoveryValue: String = s"$value:${StrictWindowBinding.encode(authored)}"
 }
 
@@ -32,11 +43,22 @@ private[commands] object StrictWindowBinding {
 
   private def read(value: String, owner: String, authored: String): StrictWindowBinding = {
     val parts = value.split(":", -1)
-    require(parts.length == 3 && parts(0) == owner, "Invalid STRICT window binding")
+    require((parts.length == 3 || parts.length == 4) && parts(0) == owner, "Invalid STRICT window binding")
     val offsets = if (parts(1).isEmpty) Set.empty[Int] else parts(1).split(",", -1).map(_.toInt).toSet
-    val binding = StrictWindowBinding(owner, authored, offsets, parts(2))
+    val columns = parts
+      .lift(3)
+      .toSeq
+      .flatMap(_.split(",", -1))
+      .map { record =>
+        val names = record.split("\\.", -1)
+        require(names.length >= 2, "Invalid STRICT window fields")
+        names.head.toInt -> names.tail.toVector.map(s => new String(Base64.getUrlDecoder.decode(s), UTF_8))
+      }
+      .toMap
+    val binding = StrictWindowBinding(owner, authored, offsets, parts(2), columns = columns)
     require(
-      binding.value == value && offsets.forall(i => i >= 0 && i < authored.length),
+      binding.value == value && offsets.forall(i => i >= 0 && i < authored.length) &&
+        (columns.isEmpty || columns.keySet == offsets) && columns.values.forall(s => s.distinct == s),
       "Invalid STRICT window binding"
     )
     binding
@@ -93,7 +115,7 @@ private[commands] object StrictWindowBinding {
             case Some(value) => Some(read(value, owner, authored))
           }
       case None =>
-        // Either layout can contain another table. The stamp supplies only validated offsets in the
+        // Either layout can contain another table. The stamp supplies only a validated column recipe in the
         // author's own query. Under lock the actual target generation and CREATE proof must still match.
         val hints = Seq(cmd.name, dataTableId(cmd.name)).flatMap { id =>
           val path = mvLocation(spark, id)
@@ -108,13 +130,30 @@ private[commands] object StrictWindowBinding {
         hints.headOption
     }
     val authored = saved.fold(submitted)(_.authored)
-    val StrictWindowOrder.Completion(sql, offsets, orders) =
-      StrictWindowOrder.inspect(spark, authored, cmd.refreshPolicy, saved.map(_.offsets))
-    val hash = RewriteLineage.sha256Utf8(sql)
+    val columns = saved
+      .map { b =>
+        if (b.columns.nonEmpty || b.offsets.isEmpty) b.columns
+        else
+          meta
+            .map(m => StrictWindowOrder.legacyColumns(spark, authored, m.querySql, b.offsets))
+            .getOrElse(Map.empty)
+      }
+      .getOrElse(Map.empty[Int, Seq[String]])
+    val result  = StrictWindowOrder.inspect(spark, authored, cmd.refreshPolicy, saved.map(_.offsets), columns)
+    val sql     = result.sql
+    val offsets = result.offsets
+    val hash    = RewriteLineage.sha256Utf8(sql)
     saved.foreach { b =>
       require(offsets == b.offsets && hash == b.resultHash, "Cannot reproduce the original STRICT window order")
     }
     // An empty mask is a decision too: losing an upstream key must not introduce a new edit on replay.
-    withSql(sql, Some(saved.getOrElse(StrictWindowBinding(owner, authored, offsets, hash)).copy(orders = orders)))
+    withSql(
+      sql,
+      Some(
+        saved
+          .getOrElse(StrictWindowBinding(owner, authored, offsets, hash, columns = result.columns))
+          .copy(orders = result.orders)
+      )
+    )
   }
 }
