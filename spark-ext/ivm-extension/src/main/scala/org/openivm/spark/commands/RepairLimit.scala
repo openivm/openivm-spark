@@ -115,10 +115,12 @@ private[commands] object RepairLimit {
     }
   }
 
-  private val ScopedUnknownMs = 60000L
+  // Computing and comparing takes up to twice the load of a large view. Measured at full production size, the repairs
+  // of views that load within five minutes took more than four times their load.
+  private val ScopedUnknownMs = 300000L
 
-  // Comparing more stored rows than this can take longer than a narrow repair.
-  val MaxComparedBytes: Long = 1024L * 1024 * 1024
+  // Comparing more stored rows than this can take longer than a repair, and spill more than the executors hold.
+  val MaxComparedBytes: Long = 64L * 1024 * 1024 * 1024
 
   /** The expected costs of a view to compute whole instead of looking for the keys to repair. */
   def computeFirst(spark: SparkSession, meta: MvMetadata, storedBytes: => Option[Long]): Option[String] =
