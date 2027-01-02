@@ -759,8 +759,12 @@ query reads. Other settings, including unknown vendor settings,
 do not count, whether explicit or defaulted. Execution sizing, adaptive/optimizer
 tuning, UI retention and V-Order settings do not change these fingerprints.
 For `spark.sql.parquet.outputTimestampType`, `INT96` and `TIMESTAMP_MICROS`
-are equivalent because both preserve microseconds; switching to or from
-`TIMESTAMP_MILLIS` changes the fingerprint because it truncates persisted values.
+are equivalent because both preserve microseconds. If the caller uses
+`TIMESTAMP_MILLIS`, CREATE and REFRESH write their own tables with
+`TIMESTAMP_MICROS` instead. Ordinary writes in the same session still use the
+caller's setting. A STRICT calendar view created by an older engine under
+`TIMESTAMP_MILLIS` has a different stored SQL fingerprint: do not reuse its
+rounded timestamps as repair keys. Rebuild the view to establish a precise baseline.
 Before updating the platform build, refresh existing incremental views on
 their original build with the new engine. A matching legacy SQL fingerprint
 is upgraded on refresh. For subscribed views, the clock and portable scope

@@ -1853,6 +1853,21 @@ private[commands] object MvCommandHelper {
     }
   }
 
+  /** Keys read from an input must still match the rows the command persisted. Never change the caller's writer. */
+  def withPreciseTimestampWrites[A](spark: SparkSession)(body: SparkSession => A): A = {
+    import org.apache.spark.sql.internal.SQLConf
+    import SQLConf.ParquetOutputTimestampType
+    if (spark.sessionState.conf.parquetOutputTimestampType != ParquetOutputTimestampType.TIMESTAMP_MILLIS) body(spark)
+    else
+      org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+        isolated.conf.set(
+          SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key,
+          ParquetOutputTimestampType.TIMESTAMP_MICROS.toString
+        )
+        body(isolated)
+      }
+  }
+
   def withSessionConf[A](spark: SparkSession, overrides: Map[String, String])(body: => A): A = {
     val prev = overrides.keys.map(k => k -> spark.conf.getOption(k)).toList
     try {
@@ -5222,12 +5237,12 @@ case class CreateMaterializedViewCommand(
   }
 
   private def runStatement(
-      spark: SparkSession,
+      caller: SparkSession,
       approval: Option[String],
       observed: Option[MvMetadata],
       discoveryError: Option[AnalysisException] = None,
       preLockFailure: Option[Throwable] = None
-  ): Seq[Row] = {
+  ): Seq[Row] = MvCommandHelper.withPreciseTimestampWrites(caller) { spark =>
     import MvCommandHelper._
 
     val createT0    = System.nanoTime()
@@ -9189,16 +9204,18 @@ case class RefreshMaterializedViewCommand(
       )
     DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
       org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext) {
-        recoveredPublication = false
-        val rows = runRefresh(spark, approval, discovery)
-        // A refresh that published a refresh whose state publication was lost stopped at that refresh's cut. The same
-        // statement then applies the source commits after it, from the state it published (#516).
-        if (!recoveredPublication) rows
-        else {
+        MvCommandHelper.withPreciseTimestampWrites(spark) { writer =>
           recoveredPublication = false
-          // That refresh is a new one from the published state, not the adapter's retry of the one it published.
-          DeltaInputPlan.forget(approval)
-          runRefresh(spark, approval)
+          val rows = runRefresh(writer, approval, discovery)
+          // A refresh that published a refresh whose state publication was lost stopped at that refresh's cut. The same
+          // statement then applies the source commits after it, from the state it published (#516).
+          if (!recoveredPublication) rows
+          else {
+            recoveredPublication = false
+            // That refresh is a new one from the published state, not the adapter's retry of the one it published.
+            DeltaInputPlan.forget(approval)
+            runRefresh(writer, approval)
+          }
         }
       }
     }

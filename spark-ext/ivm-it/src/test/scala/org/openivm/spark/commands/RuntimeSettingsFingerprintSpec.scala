@@ -150,7 +150,7 @@ package org.openivm.spark.commands {
       } finally RuntimeConfRegistration.unregister(entry)
     }
 
-    it("keeps microsecond timestamp encodings incremental and refuses a millisecond writer") {
+    it("keeps a precise baseline incremental across caller timestamp encodings") {
       val key = "spark.sql.parquet.outputTimestampType"
       MvCommandHelper.withSessionConf(spark, Map(key -> "TIMESTAMP_MICROS")) {
         sql("CREATE TABLE rsf_precision_src (k INT, ts TIMESTAMP) USING DELTA")
@@ -162,13 +162,10 @@ package org.openivm.spark.commands {
           refreshMv("rsf_precision")
           assertMvCorrect("rsf_precision", query)
         }
-        val id     = spark.sessionState.sqlParser.parseTableIdentifier("rsf_precision")
-        val before = MvCatalog.lookup(spark, id).get
         sql("INSERT INTO rsf_precision_src VALUES (3, timestamp_micros(1704067200111222))")
         MvCommandHelper.withSessionConf(spark, Map(key -> "TIMESTAMP_MILLIS")) {
-          intercept[Exception](sql("REFRESH MATERIALIZED VIEW rsf_precision").collect())
-          MvCatalog.lookup(spark, id).get shouldBe before
-          assertMvCorrect("rsf_precision", query + " WHERE k < 3")
+          refreshMv("rsf_precision")
+          assertMvCorrect("rsf_precision", query)
         }
       }
     }
