@@ -46,7 +46,7 @@ object PublicOutputNames {
 
   private val ReservedPrefix  = "openivm_"
   private val PhysicalPrefix  = "ivm_alias_"
-  private val NativeAppended  = Set("openivm_multiplicity", "openivm_timestamp")
+  private val RowIdentity     = Set("rowid", "row_id")
   private val Json            = new ObjectMapper()
   private val VerifyAttempts  = 3
   private val IdentifierToken = "[A-Za-z0-9_]+".r
@@ -116,7 +116,7 @@ object PublicOutputNames {
 
   private def reserved(name: String): Boolean = {
     val lower = name.toLowerCase(Locale.ROOT)
-    lower.startsWith(ReservedPrefix) && !NativeAppended(lower)
+    lower.startsWith(ReservedPrefix) || RowIdentity(lower)
   }
 
   /** An output name the compiled program and backing table cannot carry as written. */

@@ -7,8 +7,8 @@ import java.security.MessageDigest
 import java.util.{Comparator, Locale, UUID}
 import java.util.concurrent.{ExecutionException, TimeUnit, TimeoutException}
 
-import org.apache.spark.sql.catalyst.analysis.{UnresolvedFunction, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
+import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedFunction, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.expressions.{Alias, SubqueryExpression}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.LeftOuter
 import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan, UnresolvedWith}
@@ -1184,10 +1184,23 @@ class OpenIvmCompiler private (
     // The marker restorer strips system.main; retain its built-in identity long enough to rewrite qualified add.
     val extracted = restore(SparkFunctionShimSql.rewriteQualifiedSystemIntervals(query))
 
-    // openivm uses `rowid` (a DuckDB-internal hidden column) in the initial-load
-    // plan for COUNT(*) aggregates. That column does not exist in Spark/Delta
-    // tables, so fall back to the original user-supplied view body instead.
-    if ("""(?i)\browid\b""".r.findFirstIn(extracted).isDefined) return ""
+    val translated = LptsSparkDialect.translate(extracted)
+    if ("""(?i)\browid\b""".r.findFirstIn(translated).isDefined) {
+      def mentionsRowId(plan: LogicalPlan, aliases: Boolean): Boolean = plan.exists { node =>
+        node.expressions.exists(_.exists {
+          case attr: UnresolvedAttribute => attr.nameParts.last.equalsIgnoreCase("rowid")
+          case alias: Alias               => aliases && alias.name.equalsIgnoreCase("rowid")
+          case _                          => false
+        }) || node.innerChildren.exists {
+          case subquery: LogicalPlan => mentionsRowId(subquery, aliases)
+          case _                     => false
+        }
+      }
+      val authored = req.sources.valuesIterator.exists(_.fieldNames.exists(_.equalsIgnoreCase("rowid"))) ||
+        Try(CatalystSqlParser.parsePlan(req.viewSql)).toOption.exists(mentionsRowId(_, aliases = true))
+      if (!authored && Try(CatalystSqlParser.parsePlan(translated)).toOption.forall(mentionsRowId(_, aliases = false)))
+        return ""
+    }
 
     LptsSparkDialect.translate(OpenIvmCompiler.reattachInitialLoadSourceReads(extracted, req))
   }
