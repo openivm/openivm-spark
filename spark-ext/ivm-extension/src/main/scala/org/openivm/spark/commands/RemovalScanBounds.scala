@@ -15,7 +15,12 @@ private[commands] object RemovalScanBounds {
   private val MaxPartitionTuples = 32
 
   /** A necessary condition only. `keys` must contain every signed image the caller is replacing. */
-  def predicate(keys: DataFrame, head: Snapshot, allowStringPartitions: Boolean = true): Option[String] = {
+  def predicate(
+      keys: DataFrame,
+      head: Snapshot,
+      allowStringPartitions: Boolean = true,
+      timestampRanges: Boolean = false
+  ): Option[String] = {
     // Bounds and partition values may describe an older physical type.
     if (head.numOfFiles <= 1 || TypeWidening.isSupported(head.protocol)) return None
     val types = keys.schema.fields.map(f => f.name -> f.dataType).toMap
@@ -45,7 +50,12 @@ private[commands] object RemovalScanBounds {
         val data = eligible
           .filter(f => indexed(DeltaColumnMapping.getPhysicalName(f)))
           .sortBy(f => !clustered(DeltaColumnMapping.getPhysicalName(f)))
-        ranges(keys, (partition ++ data).distinct.filter(f => ordered(f.dataType)).take(3))
+        ranges(
+          keys,
+          (partition ++ data).distinct
+            .filter(f => ordered(f.dataType) || (timestampRanges && f.dataType == TimestampType))
+            .take(3)
+        )
       }
   }
 
@@ -55,13 +65,17 @@ private[commands] object RemovalScanBounds {
   }
 
   private def transport(field: StructField): String = field.dataType match {
-    case DateType   => s"unix_date(${quote(field.name)})"
-    case StringType => s"CAST(${quote(field.name)} AS BINARY)"
-    case _          => quote(field.name)
+    case DateType      => s"unix_date(${quote(field.name)})"
+    case TimestampType => s"unix_micros(${quote(field.name)})"
+    case StringType    => s"CAST(${quote(field.name)} AS BINARY)"
+    case _             => quote(field.name)
   }
 
-  private def literal(value: Any, field: StructField): String =
-    if (field.dataType == DateType) s"date_from_unix_date($value)" else Literal.create(value, field.dataType).sql
+  private def literal(value: Any, field: StructField): String = field.dataType match {
+    case DateType      => s"date_from_unix_date($value)"
+    case TimestampType => s"timestamp_micros(CAST('$value' AS BIGINT))"
+    case _             => Literal.create(value, field.dataType).sql
+  }
 
   private def partitionTuples(keys: DataFrame, fields: Seq[StructField]): Option[String] = {
     if (fields.isEmpty) return None

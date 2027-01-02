@@ -204,6 +204,58 @@ class RemovalScanBoundsCdfSpec extends IvmParitySpecBase("removal-scan-bounds") 
   private def measure(head: Snapshot)(run: => Unit): (Long, Long) =
     ParquetScanMetrics.measure(spark, head.deltaLog.dataPath)(run)
 
+  it("reads only candidate files for sparse projection deletes beside a large append") {
+    val name = "rsb_mixed"
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.session.timeZone" -> "America/Los_Angeles")) {
+      sql(
+        s"CREATE TABLE $name(t TIMESTAMP, v STRING) USING DELTA " +
+          "TBLPROPERTIES ('delta.enableDeletionVectors'='true','delta.enableChangeDataFeed'='true')"
+      )
+      sql(s"INSERT INTO $name SELECT timestamp_seconds(id), 'untouched' FROM range(0, 64, 1, 1)")
+      val other  = new Path(spark.table(name).inputFiles.head)
+      val hidden = new Path(other.getParent, "_unrelated")
+      val fs     = other.getFileSystem(spark.sparkContext.hadoopConfiguration)
+      val stamp  = "TIMESTAMP '2026-11-01 01:30:00.123456-08:00'"
+      sql(
+        s"INSERT INTO $name SELECT /*+ COALESCE(1) */ * FROM VALUES " +
+          s"($stamp,'old'),($stamp,'old'),(NULL,'gone'),($stamp,'keep') AS t(t,v)"
+      )
+      val head   = registered(name)
+      val marker = DeltaInputRefresh.nextMarker("projection", head).get
+      val changes = sql(s"SELECT * FROM VALUES ($stamp,'old',-1),(NULL,'gone',-1),($stamp,'new',1) AS t(t,v,n)")
+        .union(sql("SELECT timestamp_seconds(id), 'added', 1 FROM range(100000)"))
+        .selectExpr("t", "v", "CAST(n AS DECIMAL(38,0)) AS openivm_multiplicity")
+      fs.rename(other, hidden) shouldBe true
+      try {
+        DeltaInputRefresh.withTransaction(spark, marker) {
+          org.openivm.spark.analyzer.DeltaWriteTransactions.fenced(head) {
+            NetProjection.write(
+              NetProjection.consolidated(changes),
+              name,
+              head.deltaLog.dataPath.toString,
+              head.version
+            )((_, _) => None)
+          }
+        }
+      } finally fs.rename(hidden, other) shouldBe true
+      val after = registered(name)
+      after.version shouldBe head.version + 1L
+      after.transactions(marker.appId) shouldBe marker.version
+      val actual = spark.table(name)
+      bag(
+        actual.where("v NOT IN ('added','untouched')"),
+        sql(s"SELECT * FROM VALUES ($stamp,'old'),($stamp,'new'),($stamp,'keep') AS t(t,v)")
+      )
+      actual.where("v='added'").count() shouldBe 100000L
+      actual.where("v='untouched'").count() shouldBe 64L
+      bag(
+        feed(after).where("_change_type='delete'").select("t", "v"),
+        sql(s"SELECT * FROM VALUES ($stamp,'old'),($stamp,'old'),(NULL,'gone') AS t(t,v)")
+      )
+      bag(feed(after).where("_change_type='insert'").select("t", "v"), actual.where("v IN ('added','new','old')"))
+    }
+  }
+
   it("reads one published data file rather than all 32 files to delete one row") {
     val query = "SELECT k, payload FROM rsb_cost_source"
     sql("CREATE TABLE rsb_cost_source(k BIGINT, payload STRING) USING DELTA")

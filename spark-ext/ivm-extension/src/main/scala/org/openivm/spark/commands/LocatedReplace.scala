@@ -216,7 +216,11 @@ private[commands] object LocatedReplace extends PredicateHelper {
       !useVectors(head, spark) || head.metadata.schema.map(f => f.name -> f.dataType) != keys.schema
         .map(f => f.name -> f.dataType)
     ) return false
-    val all     = locate(read(spark, path, head), head, deletes, allowDistributed = true, marker = marker)
+    val bounds =
+      if (deletes <= 1024L && head.metadata.partitionColumns.isEmpty)
+        RemovalScanBounds.predicate(keys, head, timestampRanges = true)
+      else None
+    val all     = locate(read(spark, path, head, bounds), head, deletes, allowDistributed = true, marker = marker)
     var written = false
     all.foreach { stored =>
       WindowRankOne.withStagedChanges(UnionRepairKeys.restrict(stored, keys)) { removed =>
