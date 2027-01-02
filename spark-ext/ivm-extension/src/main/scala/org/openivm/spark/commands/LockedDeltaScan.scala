@@ -4,7 +4,7 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
-import org.apache.spark.sql.delta.actions.{Action, AddFile, RemoveFile}
+import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.delta.util.FileNames
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
@@ -97,13 +97,8 @@ private[commands] object LockedDeltaScan {
     if (!paths.zipWithIndex.forall { case (p, v) => FileNames.isDeltaFile(p) && FileNames.deltaVersion(p) == v.toLong })
       return None
     // The pinned snapshot already lists these commits. Re-listing the live
-    // table here adds a directory scan per input and can see a later head. With the lookup cache the refresh has that
-    // listing, or this is its only call.
-    val commits = log.listed(0L, snapshot.version).map(_.map(_._2)).getOrElse {
-      val hadoopConf = log.newDeltaHadoopConf()
-      paths.iterator.map(path => log.store.read(path, hadoopConf).map(Action.fromJson))
-    }
-    commits.foreach { files =>
+    // table here adds a directory scan per input and can see a later head.
+    log.contents(deltas.indices.map(v => v.toLong -> deltas(v))).foreach { files =>
       // A deletion-vector update removes and adds the same data path in
       // one commit. Match the old descriptor before installing the new one.
       files.foreach {

@@ -41,6 +41,14 @@ private[spark] object DeltaCommits {
         val files = StatementSnapshots.commitFiles(log, start, failOnDataLoss = false).takeWhile(_._1 <= end).toVector
         if (files.map(_._1) == (start to end)) Some(read(log, files.iterator)) else None
       }
+
+    /** The commits in `files`, which a snapshot of the log lists, each as [[commits]] reads it. */
+    def contents(files: Seq[(Long, FileStatus)]): Iterator[Seq[Action]] =
+      if (StatementSnapshots.remembers) read(log, files.iterator).map(_._2)
+      else {
+        val conf = log.newDeltaHadoopConf()
+        files.iterator.map { case (_, file) => log.store.read(file, conf).map(Action.fromJson) }
+      }
   }
 
   // Parsed, a commit takes about twice the bytes of its file. Without an ETag its content counts for its listing only.
