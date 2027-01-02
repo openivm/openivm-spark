@@ -183,7 +183,8 @@ private[commands] object ClockedCdf {
         clock: Option[(String, Long)] = None,
         keepDistinct: Boolean = false,
         alternatives: Seq[DataFrame] = Nil,
-        exactCalendar: Boolean = false
+        exactCalendar: Boolean = false,
+        probeAppend: Boolean = false
     )(joined: DataFrame => DataFrame): Unit = {
       lazy val exact = keys
       val slices     = if (alternatives.nonEmpty) alternatives else Seq(exact)
@@ -198,7 +199,19 @@ private[commands] object ClockedCdf {
             val written = exactCalendar && clock.isEmpty && PublishedChanges.replaceSlice(meta, fresh) { prior =>
               UnionRepairKeys.restrict(prior, staged)
             }
-            if (!written) WindowActiveKeys.replaceKeys(target, staged, fresh, clock)
+            // One direct append can still replace a winner. Probe the full staged tuple, including
+            // NULLs, against the verified target version before bypassing the keyed MERGE.
+            def absent: Boolean = calendarFeedTarget.exists { head =>
+              head.version == meta.lastVersion && UnionRepairKeys.matches(staged, fresh, head.metadata.schema) &&
+              profile.timeStep("digest_prior_key_probe") {
+                val old = StatementClockProjection.previousRows(spark, meta)
+                UnionRepairKeys.restrict(old, staged).select().isEmpty
+              }
+            }
+            if (!written) {
+              if (probeAppend && clock.isEmpty && absent) CompactCdfWrite.appendSlice(fresh, meta)
+              else WindowActiveKeys.replaceKeys(target, staged, fresh, clock)
+            }
           }
         } finally staged.unpersist()
       }
