@@ -909,6 +909,8 @@ private[commands] final class UniqueKeys(
       case join: Join if Try(join.distinctKeys).toOption.exists(_.isEmpty) => keyed(join, joinKeys(join))
       case union: Union                                                    => keyed(union, unionKeys(union))
       case generate: Generate                                              => keyed(generate, generatorKeys(generate))
+      case p @ Project(_, a: Aggregate) if a.getTagValue(Marker).isEmpty && p.distinctKeys.isEmpty =>
+        keyed(p, projectedWinnerKey(p, a).toSeq)
       // DISTINCT only drops rows, so its input's keys hold, and so do fewer of its columns that fix the others.
       case distinct: Distinct =>
         val column: Expression => Option[Attribute] = {
@@ -923,6 +925,35 @@ private[commands] final class UniqueKeys(
         }
         keyed(aggregate, reduced(aggregate.child, aggregate.groupingExpressions, output).toSeq)
     }
+  }
+
+  // A projected field of a selected row can carry its GROUP BY key even when the aggregate outputs only the struct.
+  // With a filter or nullable ordering, different groups can have no winner and all project NULL instead.
+  private def projectedWinnerKey(project: Project, aggregate: Aggregate): Option[Seq[Attribute]] = {
+    val groups = aggregate.groupingExpressions
+    if (groups.isEmpty || !groups.forall(_.isInstanceOf[Attribute])) return None
+    val winners = aggregate.aggregateExpressions
+      .collect {
+        case alias @ Alias(a: AggregateExpression, _) if a.filter.isEmpty && !a.isDistinct =>
+          a.aggregateFunction match {
+            case MaxBy(s: CreateNamedStruct, rank) if !rank.nullable => Some(alias.exprId -> s)
+            case MinBy(s: CreateNamedStruct, rank) if !rank.nullable => Some(alias.exprId -> s)
+            case _                                                   => None
+          }
+      }
+      .flatten
+      .toMap
+    if (winners.isEmpty) return None
+    val fields = project.projectList
+      .collect { case alias @ Alias(GetStructField(a: Attribute, index, _), _) =>
+        winners.get(a.exprId).flatMap(_.valExprs.lift(index)).collect { case input: Attribute =>
+          input.exprId -> alias.toAttribute
+        }
+      }
+      .flatten
+      .toMap
+    val key = groups.collect { case a: Attribute => a }.flatMap(a => fields.get(a.exprId))
+    if (key.size == groups.size) Some(key) else None
   }
 
   private def keyed(plan: LogicalPlan, keys: Seq[Seq[Attribute]]): LogicalPlan =
