@@ -51,7 +51,7 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
         "xxhash64(id + 1) AS ballast_more"
       )
     // A single large row group makes nominal file splits a poor measure of runnable work.
-    val hadoop         = spark.sparkContext.hadoopConfiguration
+    val hadoop = spark.sparkContext.hadoopConfiguration
     val savedBlockSize = Option(hadoop.get("parquet.block.size"))
     try {
       hadoop.setLong("parquet.block.size", 134217728L)
@@ -73,14 +73,12 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
       )
       .createOrReplaceTempView(bounds)
     Seq(skewed, balanced).foreach { table =>
-      val scan = nodes(spark.table(table).queryExecution.executedPlan)
-        .collectFirst { case scan: FileSourceScanExec =>
-          scan
-        }
-        .getOrElse(fail(s"$table did not plan a file scan"))
+      val scan = nodes(spark.table(table).queryExecution.executedPlan).collectFirst {
+        case scan: FileSourceScanExec => scan
+      }.getOrElse(fail(s"$table did not plan a file scan"))
       val index = scan.relation.location match {
         case index: TahoeFileIndex => index
-        case other                 => fail(s"$table planned ${other.getClass.getName}, not a Delta file index")
+        case other => fail(s"$table planned ${other.getClass.getName}, not a Delta file index")
       }
       val files = index.matchingFiles(scan.partitionFilters, scan.dataFilters)
       files.size shouldBe 1
@@ -88,7 +86,7 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
         files.head.numLogicalRecords.foreach(_ shouldBe rowCount)
         files.head.size should be >= (16L << 20)
       }
-      val path   = new Path(spark.table(table).inputFiles.head)
+      val path = new Path(spark.table(table).inputFiles.head)
       val reader = ParquetFileReader.open(HadoopInputFile.fromPath(path, hadoop))
       try {
         val groups = reader.getFooter.getBlocks.asScala
@@ -252,10 +250,7 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
   }
 
   it("keeps user-session, feature-disabled and nondeterministic joins on native unbalanced inputs") {
-    Seq(
-      Map(FeatureGate.TextScanGuardScopeKey -> "false"),
-      Map(FeatureGate.EnabledKey            -> "false")
-    ).foreach { settings =>
+    def unchanged(settings: Map[String, String]): Unit =
       withClue(s"$settings: ") {
         check(cartesian(), settings) { (_, before, after, plan) =>
           before.size should be > 4
@@ -264,25 +259,33 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
           wrappers(plan) shouldBe empty
         }
       }
-      val candidates = Seq(cartesian(), nested("left outer")).map(query => spark.sql(query).queryExecution.executedPlan)
-      owned() { session =>
-        val rule = new BalanceRangeJoinInputs(session)
-        candidates.foreach { native =>
-          wrappers(rule(native)) should not be empty
-          // Spark rejects RAND in a SQL ON clause; inject it into the otherwise eligible native physical join.
-          val random = GreaterThan(Rand(Literal(7L)), Literal(0.5d))
-          val nondeterministic = native.transformUp {
-            case join: CartesianProductExec =>
-              join.copy(condition = Some(And(join.condition.getOrElse(Literal(true)), random)))
-            case join: BroadcastNestedLoopJoinExec =>
-              join.copy(condition = Some(And(join.condition.getOrElse(Literal(true)), random)))
-          }
-          val unchanged = rule(nondeterministic)
-          unchanged.fastEquals(nondeterministic) shouldBe true
-          unchanged.outputPartitioning shouldBe nondeterministic.outputPartitioning
-          unchanged.outputOrdering shouldBe nondeterministic.outputOrdering
-          wrappers(unchanged) shouldBe empty
+    unchanged(Map(FeatureGate.TextScanGuardScopeKey -> "false"))
+    val conf = SparkSessionAccess.contextConf(spark)
+    val previous = conf.getOption(FeatureGate.EnabledKey)
+    try {
+      conf.set(FeatureGate.EnabledKey, "false")
+      unchanged(Map.empty)
+    } finally {
+      previous.fold(conf.remove(FeatureGate.EnabledKey))(conf.set(FeatureGate.EnabledKey, _))
+    }
+    val candidates = Seq(cartesian(), nested("left outer")).map(query => spark.sql(query).queryExecution.executedPlan)
+    owned() { session =>
+      val rule = new BalanceRangeJoinInputs(session)
+      candidates.foreach { native =>
+        wrappers(rule(native)) should not be empty
+        // Spark rejects RAND in a SQL ON clause; inject it into the otherwise eligible native physical join.
+        val random = GreaterThan(Rand(Literal(7L)), Literal(0.5d))
+        val nondeterministic = native.transformUp {
+          case join: CartesianProductExec =>
+            join.copy(condition = Some(And(join.condition.getOrElse(Literal(true)), random)))
+          case join: BroadcastNestedLoopJoinExec =>
+            join.copy(condition = Some(And(join.condition.getOrElse(Literal(true)), random)))
         }
+        val unchanged = rule(nondeterministic)
+        unchanged.fastEquals(nondeterministic) shouldBe true
+        unchanged.outputPartitioning shouldBe nondeterministic.outputPartitioning
+        unchanged.outputOrdering shouldBe nondeterministic.outputOrdering
+        wrappers(unchanged) shouldBe empty
       }
     }
   }
