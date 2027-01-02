@@ -231,8 +231,8 @@ object WorkloadFactsRegistry {
   ): Map[String, String] =
     try {
       val log = catalogTable match {
-        // A locationless view's SQL name must not be retried as an unrelated relative Delta path.
-        case Some(view) if view.tableType == CatalogTableType.VIEW && view.storage.locationUri.isEmpty =>
+        // What a view's own folder holds, if it has one, is not what the view reads.
+        case Some(view) if view.tableType == CatalogTableType.VIEW =>
           return Map.empty
         case Some(resolved) => DeltaLog.forTable(spark, resolved)
         case None =>
