@@ -450,6 +450,40 @@ private[commands] object ClockedCdf {
       }
     }
 
+    /** The saved proof of `meta`'s rows, moved to the ends of `batches`, whose change rows cancel: the definition gives
+      * the same rows there. `None` when no saved proof covers the inputs' starts, which leaves the rows unproven.
+      */
+    def carriedProof(
+        spark: SparkSession,
+        meta: MvMetadata,
+        schemas: Map[String, StructType],
+        batches: Seq[CdfChangeBatch],
+        locked: Map[String, CdfChangePropagation.ResolvedSource],
+        collected: Map[String, Snapshot]
+    ): Option[(String, String)] =
+      if (!meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty)) None
+      else {
+        val pinned = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen, locked, collected)
+        val ends   = batches.map(b => b.baseTable -> b.endVersionInclusive).toMap
+        val starts = pinned.before(batches)
+        def window(cut: CdfCreateSnapshots.Captured) = new ExactTextCdf.ClockedWindow(
+          spark,
+          meta,
+          cut,
+          meta.properties(Property),
+          durableGroups = true,
+          definition = definition
+        )
+        val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+        if (
+          ends.forall { case (name, end) => pinned.versions.get(name).contains(end) } &&
+          starts.versions.forall { case (name, start) =>
+            meta.changeWatermarks.get(name).contains(ChangeWatermark.DeltaVersion(start))
+          } && window(starts).groupedRecorded(head)
+        ) window(pinned).groupedEvidence(head)
+        else None
+      }
+
     def refresh(
         spark: SparkSession,
         meta: MvMetadata,
@@ -592,14 +626,15 @@ private[commands] object ClockedCdf {
           head.version
         )
       }
-      // A quiet cut does not use or certify stored groups. Clock-window recompute can still repair an
-      // unproven region, so let it retain its proof.
+      // A quiet cut does not use stored groups, and certifies them only by a proof saved for the cut before it.
+      // Clock-window recompute can still repair an unproven region, so let it retain its proof.
       val checkGroups = proveGroups &&
         (batches.exists(batch => !keptRows(batch.baseTable)) || !plan.unchanged(last) ||
           plan.isInstanceOf[ClockWindow.Recompute])
-      val textWindow = pinned.sources.exists(plan.textWindow) || checkGroups
-      val durableGroups = checkGroups && !plan.isInstanceOf[ClockWindow.Recompute] && pinned.emptySources.isEmpty &&
-        !meta.properties.contains(DeltaSourcePolicy.Property) && proofQuery.isEmpty && agedNames.isEmpty
+      val windowed   = pinned.sources.exists(plan.textWindow)
+      val textWindow = windowed || checkGroups || proveGroups && batches.nonEmpty
+      val durableGroups = textWindow && !plan.isInstanceOf[ClockWindow.Recompute] &&
+        !meta.properties.contains(DeltaSourcePolicy.Property) && proofQuery.isEmpty
       var provedGroups = false
       def certified(update: Update): Update =
         if (!textWindow) update
@@ -611,7 +646,8 @@ private[commands] object ClockedCdf {
                 meta,
                 pinned,
                 state(Property),
-                durableGroups = provedGroups
+                durableGroups = provedGroups,
+                definition = definition
               )
             )
           )
@@ -652,14 +688,16 @@ private[commands] object ClockedCdf {
         val cut = new ExactTextCdf.ClockedWindow(
           spark,
           meta,
-          prior,
+          // The evidence names the inputs' versions. How a comparison would read them does not change their rows.
+          pinned.before(batches),
           meta.properties(Property),
-          durableGroups = durableGroups
+          durableGroups = durableGroups,
+          definition = definition
         )
         val useDurableGroups = cut.supportsGroupedEvidence
         provedGroups = useDurableGroups && cut.groupedRecorded(head)
         if (
-          !provedGroups && !cut.warmKnown && (checkGroups || prior.properties
+          !provedGroups && !cut.warmKnown && (checkGroups || windowed && !cut.known && prior.properties
             .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property))
         ) {
           for (update <- wholeUpdate(proofDue = true)) {

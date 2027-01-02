@@ -1236,12 +1236,27 @@ private[commands] object DeltaInputRefresh extends Logging {
     // is used only after the stored target matches the query at that cut, read byte-exactly.
     val legacyExact   = DeltaInputs.unmarkedExact(meta.properties(Property), winner)
     val windowSources = pinned.sources.filter(program.plan.textWindow).map(_.name).toSet
+    // Only without a skipping input are the rows a cut accepted its inputs' snapshots, which later drivers can name.
+    val durable = !skipsChangeCommits(meta) && program.proofQuery.isEmpty
     def windowCut(inputs: CdfCreateSnapshots.Captured, clock: String, encoded: String) =
-      new ExactTextCdf.ClockedWindow(spark, meta, inputs, clock, Some(encoded))
+      new ExactTextCdf.ClockedWindow(
+        spark,
+        meta,
+        inputs,
+        clock,
+        Some(encoded),
+        durableGroups = durable,
+        definition = program.definition
+      )
     lazy val priorWindow =
       windowCut(pinned.atVersions(positions), meta.properties(ClockedCdf.Property), meta.properties(Property))
+    lazy val priorProven = priorWindow.known || {
+      val recorded = priorWindow.groupedRecorded(snapshot)
+      if (recorded) priorWindow.remember(meta.lastVersion)
+      recorded
+    }
     val proveWindow = !replaced && program.proofQuery.isEmpty &&
-      DeltaInputs.advancedWindowCdf(meta.properties(Property), windowSources) && !priorWindow.known
+      DeltaInputs.advancedWindowCdf(meta.properties(Property), windowSources) && !priorProven
     // Only a lenient baseline needs the retained seed files again. The window probe changes
     // non-skipping CDF reads; its proof uses the verified logical bag for any skipping peer.
     def validate(encoded: String, provenExact: Boolean = false, recoveryClock: Option[Long] = None) =
@@ -1266,7 +1281,9 @@ private[commands] object DeltaInputRefresh extends Logging {
     lazy val stored = MvStateLag.readVersion(meta, snapshot)
     lazy val proveWindowBaseline: Unit =
       if (proveWindow) {
-        ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), previous, committed, snapshot, stored)
+        profile.timeStep("stored_rows_proof") {
+          ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), previous, committed, snapshot, stored)
+        }
         priorWindow.remember(meta.lastVersion)
       }
     lazy val proveExact: Unit =
@@ -1313,7 +1330,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         require(committed.versions == positions, "Delta input cursor differs from the committed cut")
         val cut = new ExactTextCdf.Cut(meta, pinned)
         try {
-          cut.verify(spark, query, stored, positions)
+          profile.timeObservedStepWith("stored_rows_proof", "")(cut.verify(spark, query, stored, positions))(identity)
           Some(cut)
         } catch {
           case changed: ExactTextCdf.StoredRowsChanged =>
@@ -1329,7 +1346,7 @@ private[commands] object DeltaInputRefresh extends Logging {
     // Current source snapshots do not represent rows a skip-listed subscription accepted.
     val proveGroups = program.proveGroups && !exactText && program.proofQuery.isEmpty && !skipping
     if (
-      proveGroups && !replaced && !recovering && !unprovenTarget && !priorWindow.known &&
+      proveGroups && !replaced && !recovering && !unprovenTarget && !priorProven &&
       (pinned.versions != positions || EvaluationClock.dependsOn(query))
     ) {
       require(committed.versions == positions, "Delta input cursor differs from the committed cut")
@@ -1912,8 +1929,25 @@ private[commands] object DeltaInputRefresh extends Logging {
     }
     exact.foreach(_.remember(completed.meta.lastVersion))
     // A quiet subscription need not read the target, but cannot certify it for the next active cut.
-    if (if (proveGroups) priorWindow.known else windowSources.nonEmpty)
+    val grouped = (if (proveGroups) priorWindow.known else windowSources.nonEmpty) && {
       windowCut(cut.pinned, clock, cut.encoded).remember(completed.meta.lastVersion)
-    completed.copy(exactText = exactOutput)
+      priorWindow.known && !completed.unchangedState
+    }
+    val proofs =
+      if (completed.unchangedState) Nil
+      else
+        exact.flatMap(_.evidence(spark, completed.meta.lastVersion)).toSeq ++
+          // Only the version this refresh proved: a later commit by another writer is not covered.
+          (if (grouped) Some(target.update()) else None).filter(_.version == completed.meta.lastVersion).flatMap {
+            windowCut(
+              pinned.atVersions(cut.pinned.versions),
+              completed.meta.properties(ClockedCdf.Property),
+              completed.meta.properties(Property)
+            ).groupedEvidence(_)
+          }
+    completed.copy(
+      meta = completed.meta.copy(properties = completed.meta.properties ++ proofs),
+      exactText = exactOutput
+    )
   }
 }

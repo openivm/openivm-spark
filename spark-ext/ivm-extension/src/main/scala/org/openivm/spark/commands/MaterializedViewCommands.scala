@@ -12912,8 +12912,36 @@ case class RefreshMaterializedViewCommand(
           MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut ++ history ++ normalizedSettings)
       }
 
+      // Changes that cancel leave the rows a saved proof covers as the definition gives them at the new cut (#813).
+      def carriedGroupProof: Option[(String, String)] =
+        try
+          ClockedCdf
+            .prepare(spark, meta.querySql, originalAnalyzed, meta.sourceTables, registered = Some(meta))
+            .flatMap(
+              _.carriedProof(
+                spark,
+                meta,
+                meta.sourceTables.map { source =>
+                  source -> projectionRows
+                    .get(source)
+                    .orElse(resolvedCdf.get(source).map(_.rows))
+                    .getOrElse(StatementSnapshots.table(spark, source))
+                    .schema
+                }.toMap,
+                cdfChangeBatches,
+                resolvedCdf,
+                clockedCut -- resolvedCdf.keySet
+              )
+            )
+        catch {
+          case NonFatal(e) =>
+            logWarning(s"[openivm-mv] refresh view='${sqlIdent(name)}' stored_rows_record_failed: $e")
+            None
+        }
+
       if (noWriteOutcome.nonEmpty) {
         val outcome = noWriteOutcome.get
+        val carried = if (clocked) carriedGroupProof else None
         verifySkippedCut()
         consumeFrozenSourceDeltas()
         publishSkippedCut(meta.properties)
@@ -12928,7 +12956,7 @@ case class RefreshMaterializedViewCommand(
             spark,
             name,
             meta.properties ++ MvMetadata.changeWatermarkProperties(advanced) ++
-              historyProperties(CdfChangePropagation.consumedVersions(changeBatches))
+              historyProperties(CdfChangePropagation.consumedVersions(changeBatches)) ++ carried
           )
         }
         val recorded = acknowledgeQuietMaintenance().getOrElse(meta.lastVersion)
