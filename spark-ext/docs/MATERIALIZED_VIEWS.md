@@ -409,6 +409,12 @@ incremental. A view that stores hidden columns, such as a grouped view with an
 average, is overwritten once by a switch; its readers then compare its rows
 before and after.
 
+Where the compiler uses group recompute, OpenIVM refuses a `WHERE` directly above
+a `SELECT DISTINCT` or `UNION` (without `ALL`) subquery rather than risk dropping
+the predicate. Move the filter below `DISTINCT` or into both `UNION` inputs when
+that is equivalent. Recreate affected existing views with the rewritten
+definition before refreshing them.
+
 For `AUTO` views, `spark.openivm.refresh.costGuard.ratio` enables an optional
 choice between incremental repair and an in-place recompute. A view must be
 proven to have no downstream consumers: an overwrite would turn a small

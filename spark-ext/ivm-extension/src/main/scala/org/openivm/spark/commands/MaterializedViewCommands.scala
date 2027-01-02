@@ -6233,6 +6233,7 @@ case class CreateMaterializedViewCommand(
           sparkInitialLoadSql,
           analyzed.output.map(_.name)
         )
+    LostOuterSetFilter.requireSupported(spark, name, originalQueryText, compiled.refreshType)
     val publicationHaving =
       publicationHavingPredicate(spark, compiled.refreshType, expressionBridge, analyzed, sparkInitialLoadSql)
     val rawHavingPred: Option[String] = publicationHaving.toOption.flatten
@@ -9524,6 +9525,9 @@ case class RefreshMaterializedViewCommand(
             MaterializedViewReplacement.requireEquivalent(spark, cmd, live)
           }
           currentMeta.foreach(MaterializedViewLifecycle.requireAttached(spark, name, _))
+          currentMeta.foreach { meta =>
+            LostOuterSetFilter.requireSupported(spark, meta.name, meta.querySql, meta.refreshType, existing = true)
+          }
         }
         timeLockPhase("lock_publication_check") {
           // A CREATE that recovers the view with this refresh, or after an ALTER rebuilt it, records and publishes it.
