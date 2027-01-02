@@ -187,6 +187,21 @@ class CancelledImagesCdfSpec extends IvmParitySpecBase("cancelled-images") with 
     mvDataVersion(view) shouldBe before
     outcome shouldBe "no_pending_deltas"
 
+    sql(
+      "INSERT INTO cimg7_f VALUES (NULL, 2, 'x', TIMESTAMP '2026-03-03', 'first'), " +
+        "(NULL, 2, 'x', TIMESTAMP '2026-03-04', 'second')"
+    )
+    rewritten(view)(refreshMv(view)) shouldBe ((0L, 1L))
+    assertMvCorrect(view, expected)
+    profiled(view, "slice_append") should have size 1
+    sql(
+      "INSERT INTO cimg7_f VALUES (NULL, 2, 'x', TIMESTAMP '2026-03-05', 'third'), " +
+        "('new', 3, 'n', TIMESTAMP '2026-03-05', 'fourth')"
+    )
+    rewritten(view)(refreshMv(view)) shouldBe ((1L, 2L))
+    assertMvCorrect(view, expected)
+    profiled(view, "slice_append") should have size 1
+
     sql("INSERT INTO cimg7_d SELECT * FROM cimg7_d WHERE id = 'e1'")
     sql("UPDATE cimg7_d SET k = '-1' WHERE id = 'e2'")
     sql("DELETE FROM cimg7_d WHERE id = 'e3'")

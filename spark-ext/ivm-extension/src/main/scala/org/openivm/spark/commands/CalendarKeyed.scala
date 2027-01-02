@@ -780,7 +780,10 @@ private[commands] object CalendarKeyed extends PredicateHelper {
                 _ => rows,
                 projected,
                 keepDistinct = grid.isDefined || expanded,
-                exactCalendar = exactCalendar
+                exactCalendar = exactCalendar,
+                probeAppend = ranked && reason == "digest_key_repair" && input.insertOnly && input.regional &&
+                  input.originalTables.isEmpty && input.agedPrior.isEmpty && feeds.size == 1 &&
+                  !keys.queryExecution.analyzed.exists(_.isInstanceOf[Join])
               ) { staged =>
                 UnionRepairKeys.restrict(rows, staged, rankedLookup = ranked && reason == "digest_key_repair")
               }
