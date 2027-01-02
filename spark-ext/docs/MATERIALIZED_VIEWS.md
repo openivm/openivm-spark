@@ -4092,6 +4092,16 @@ fed a generator of slices, or `clock_window_region_skipped` with the reason.
 Set `spark.openivm.clockWindow.clockDelta.enabled=false` to recompute the whole view at every
 refresh.
 
+When writing recomputed rows, repeated deterministic joins, aggregates, windows and
+deduplications can be evaluated once and shared by their readers. Sharing happens after
+input versions and maintained state are bound, and after any regional restriction.
+Shared stages evaluate only the columns their readers need, including through nested
+references, so unused expressions are not evaluated just to stage a subplan. Each shared
+read keeps the filters its readers need; staged rows are released after the write, including
+on failure. This does not change the refresh type or admit unsupported clock expressions.
+With refresh profiling enabled, `clock_window_shared_plan` records the input and shared
+logical-plan node counts and the number of recovered definitions.
+
 A row-local projection, including `UNION ALL` branches, can slide even when a filter uses
 a calendar key the view does not expose. This also applies when no input changed, or when
 several independent inputs changed. The `clock_window_signed_projection` step counts the
