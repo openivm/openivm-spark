@@ -176,11 +176,15 @@ private[commands] object StrictWindowOrder {
     val inputs = windows.map(w => from(w.child))
     val schema = inputs.head.schema
     if (!inputs.forall(_.schema == schema)) return None
-    val used = schema.fields.indices.filter(i => inputs.exists(p => live(p.output(i).exprId)))
+    // An omitted derived value may already be fixed by these fields (for example a unique upstream winner).
+    // The final window proof must still cover every value observed by every copy.
+    val used = schema.fields.indices.filter { i =>
+      inputs.exists(p => live(p.output(i).exprId)) &&
+      (legacy || inputs.forall(p => live(p.output(i).exprId) || storedColumn(p, p.output(i))))
+    }
     val choices = windows.zip(inputs).map { case (w, p) =>
       val columns = used.map(p.output)
-      if (!legacy && columns.exists(a => !live(a.exprId) && !storedColumn(p, a))) None
-      else terms(w, saved, columns.iterator.map(_.exprId).toSet, legacy)
+      terms(w, saved, columns.iterator.map(_.exprId).toSet, legacy)
     }
     choices.distinct match {
       case Seq(one) => one

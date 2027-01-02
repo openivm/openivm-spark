@@ -47,6 +47,45 @@ class SiblingWindowCdfSpec extends IvmParitySpecBase("sibling-window") with CdfM
     }
   }
 
+  it("uses a prior winner's key instead of forcing derived values in a nested shared window") {
+    sql("CREATE TABLE ssk_nested(k INT, id INT, t INT, v STRING) USING DELTA")
+    sql("INSERT INTO ssk_nested VALUES (1,1,8,'7'),(1,1,8,'5'),(1,2,8,'3')")
+    val query = """WITH one AS (
+      |  SELECT k,id,t,CAST(v AS INT) amount FROM (
+      |    SELECT *,row_number() OVER (PARTITION BY k,id ORDER BY t DESC) n FROM ssk_nested
+      |  ) a WHERE n=1
+      |), picked AS (
+      |  SELECT k,id,t,amount FROM (
+      |    SELECT *,row_number() OVER (PARTITION BY k ORDER BY t DESC) n FROM one
+      |  ) b WHERE n=1
+      |)
+      |SELECT x.k,x.id,x.amount,z.m FROM picked x JOIN (SELECT k,max(t) m FROM picked GROUP BY k) z ON x.k=z.k
+      |""".stripMargin
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "true")) {
+      create("ssk_nested_mv", "INCREMENTAL STRICT", query)
+      assertMvCorrect("ssk_nested_mv", "SELECT * FROM VALUES (1,1,5,8) t(k,id,amount,m)")
+      sql("INSERT INTO ssk_nested VALUES (1,2,9,'6')")
+      refresh("ssk_nested_mv").getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect("ssk_nested_mv", "SELECT * FROM VALUES (1,2,6,9) t(k,id,amount,m)")
+    }
+  }
+
+  it("refuses a shared winner when omitting a pruned cast leaves an observable tie") {
+    sql("CREATE TABLE ssk_partial(k INT, t INT, v STRING) USING DELTA")
+    val query = """WITH r AS (
+      |  SELECT k,t,amount FROM (
+      |    SELECT *,row_number() OVER (PARTITION BY k ORDER BY t) n
+      |    FROM (SELECT k,t,CAST(v AS INT) amount FROM ssk_partial) s
+      |  ) ranked WHERE n=1
+      |)
+      |SELECT x.k,x.amount,z.m FROM (SELECT k,max(t) m FROM r GROUP BY k) z JOIN r x ON z.k=x.k""".stripMargin
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "true")) {
+      intercept[AnalysisException](create("ssk_partial_mv", "INCREMENTAL STRICT", query)).getMessage should include(
+        "NONDETERMINISTIC_WINDOW_ORDER"
+      )
+    }
+  }
+
   it("completes tied sibling-window orders at CREATE and EXPLAIN but never rewrites an existing view at ALTER") {
     sql("CREATE TABLE ssk_s (k STRING, t TIMESTAMP, v INT, x STRING) USING DELTA")
     sql("CREATE TABLE ssk_f (k STRING, t TIMESTAMP, v INT, x STRING) USING DELTA")
