@@ -556,7 +556,18 @@ private[commands] object ClockedCdf {
             startUnread = !plan.readsPriorInputs,
             replacementDiff = aged.get(batch).exists(_.replacementDiff),
             observe = (previous, actions) => {
-              onlyAppends &&= previous.id == s.tableId && DeltaCommitClassifier.onlyAppendedFiles(actions)
+              import org.apache.spark.sql.delta.actions.{CommitInfo, Metadata}
+              // Read the original pinned CDF interval, not the compacted files. A property-only
+              // commit can preserve the snapshot too, but is not evidence of an unchanged contract.
+              def maintenance = feed && actions.exists {
+                case c: CommitInfo =>
+                  DeltaCommitClassifier.isOptimize(c.operation) ||
+                  c.operation == "VACUUM START" || c.operation == "VACUUM END"
+                case _ => false
+              } && !actions.exists(_.isInstanceOf[Metadata]) && DeltaSourceChanges.preservesSnapshot(previous, actions)
+              onlyAppends &&= previous.id == s.tableId && (DeltaCommitClassifier.onlyAppendedFiles(
+                actions
+              ) || maintenance)
               keepsRows &&= DeltaSourceChanges.addsNoChangeRows(previous, actions, feed)
               retracts ||= DeltaSourceChanges.mayRetract(actions)
             }
@@ -796,7 +807,7 @@ private[commands] object ClockedCdf {
           agedPrior = staging.filter(_ => aged.nonEmpty && plan.beforeImagePlans.nonEmpty),
           keptRows = keptRows,
           appended =
-            if (!onlyAppends || before != batches) None
+            if (!onlyAppends) None
             else
               Some { batch: CdfChangeBatch =>
                 val source = inputs(batch.baseTable)

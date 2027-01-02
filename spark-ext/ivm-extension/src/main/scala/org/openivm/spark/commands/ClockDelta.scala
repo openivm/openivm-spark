@@ -699,6 +699,7 @@ private[commands] object ClockDelta extends PredicateHelper {
     val head = input.calendarFeedTarget.getOrElse(return false)
     if (head.version != input.meta.lastVersion || !ExactTextCdf.losslessGroupLoad(spark, frozen, head)) return false
     val (key, lower, ceiling) = expiryBounds(spark, shape, from, to).getOrElse(return false)
+    if (lower.isEmpty && input.batches.isEmpty) return false
     if (!frozen.output.exists(a => a.exprId == key.exprId && a.name == key.name)) return false
     val name    = quote(key.name)
     val drivers = drivingInputs(shape, frozen).getOrElse(return false)
@@ -716,6 +717,17 @@ private[commands] object ClockDelta extends PredicateHelper {
       DeltaTableVersion.requireLatest(spark, input.meta.location) == head.version,
       "Clock-window target changed after its rows were proven"
     )
+    // Within an hour a truncated floor can stay fixed while the ceiling advances.
+    if (lower.isEmpty) {
+      inserts.write
+        .format("delta")
+        .mode("append")
+        .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit))
+        .save(input.meta.location)
+      input.profile.appendStep("clock_window_region", s"ceiling_append=$name", 0L)
+      input.profile.appendStep("clock_window_ceiling_append", s"column=$name;inputs=${active.size}", 0L)
+      return true
+    }
     // The insert bag lies outside the delete predicate. Delta must emit both sides in one CDF commit.
     val settings = Map(
       DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key    -> "true",
@@ -725,7 +737,7 @@ private[commands] object ClockDelta extends PredicateHelper {
       inserts.write
         .format("delta")
         .mode("overwrite")
-        .option("replaceWhere", s"$name < $lower")
+        .option("replaceWhere", s"$name < ${lower.get}")
         .option("partitionOverwriteMode", "static")
         .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit))
         .save(input.meta.location)
@@ -740,7 +752,7 @@ private[commands] object ClockDelta extends PredicateHelper {
       shape: Shape,
       from: Long,
       to: Long
-  ): Option[(Attribute, String, Option[String])] = {
+  ): Option[(Attribute, Option[String], Option[String])] = {
     val zone    = spark.sessionState.conf.sessionLocalTimeZone
     var floor   = Option.empty[(Attribute, String)]
     var ceiling = Option.empty[(Attribute, String)]
@@ -764,7 +776,12 @@ private[commands] object ClockDelta extends PredicateHelper {
         }
       }
     }
-    floor.collect { case (key, lower) if ceiling.forall(_._1.exprId == key.exprId) => (key, lower, ceiling.map(_._2)) }
+    floor match {
+      case Some((key, lower)) if ceiling.forall(_._1.exprId == key.exprId) =>
+        Some((key, Some(lower), ceiling.map(_._2)))
+      case None => ceiling.map { case (key, old) => (key, None, Some(old)) }
+      case _    => None
+    }
   }
 
   private def drivingInputs(shape: Shape, frozen: LogicalPlan): Option[Set[String]] = {
