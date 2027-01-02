@@ -184,6 +184,39 @@ class StoredRowsProofReuseCdfSpec extends IvmParitySpecBase("stored-rows-proof-r
     assertMvCorrect(view, projection(src))
   }
 
+  it("reuses and reconstructs a proof after refreshing NULL or empty text partitions") {
+    val src   = "prp_src"
+    val view  = "prp_proj"
+    val query = projection(src)
+    seed(src, 50)
+    sql(
+      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES " +
+        s"('${MaterializedViewLifecycle.QueryHashKey}'='$hash', " +
+        """'openivm.contract.uniqueKey'='["dim_key"]') """ +
+        s"PARTITIONED BY (g) REFRESH POLICY INCREMENTAL STRICT AS $query"
+    )
+    recorded(view) shouldBe None
+    Seq("NULL", "''").zipWithIndex.foreach { case (region, i) =>
+      val before = backingVersion(view)
+      sql(s"INSERT INTO $src VALUES (${1000000 + i}, 'partition $i', $region, 1.0000000000)")
+      val (outcome, _, proof) = refresh(view)
+      outcome shouldBe "incremental_executed"
+      if (i > 0) proof shouldBe s"outcome=reused;from=recorded;version=$before"
+      recorded(view) should not be empty
+      newDriver()
+    }
+    record(view, None)
+    change(src)
+    proved(view)
+    val expected = NetProjection.storedPartitions(spark.sql(query), Set("g"))
+    val actual   = spark.table(view).selectExpr(expected.columns.toSeq: _*)
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
+    newDriver()
+    change(src)
+    refresh(view)._3 should startWith("outcome=reused;from=recorded")
+  }
+
   it("proves the rows again after another writer changed the view's table, and refuses or recomputes as before") {
     val src                  = "prw_src"
     val (strict, auto, same) = ("prw_strict", "prw_auto", "prw_same")

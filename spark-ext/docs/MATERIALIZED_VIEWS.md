@@ -395,6 +395,26 @@ REFRESH MATERIALIZED VIEW sales_summary FULL;
 | `INCREMENTAL` | Require an incrementalizable definition on CREATE or ALTER; allow a safe runtime fallback if incremental maintenance is unavailable for a refresh. |
 | `INCREMENTAL STRICT` | Require an incrementalizable, [deterministic](#deterministic-definitions-under-incremental-strict) definition and fail a refresh rather than silently switching to full recomputation. |
 
+In CDF mode, a refresh under `FULL`, `REFRESH ... FULL` and a switch of the
+policy to or from `FULL` compute the view once, compare it with the stored rows
+and commit only the rows that differ, or nothing. So the views that read it
+maintain only those rows. The refresh profile's `full_refresh_difference` step
+counts the stored rows that lose copies and the rows added. They overwrite the
+table instead if its stored columns change, if the query can return other rows
+for the same input, such as a ranking with ties, if it adds floating-point
+values, if a column has a type that can't be compared, such as a map, if the
+table holds more than 1 TB or lost a file, or if another writer commits to it
+meanwhile. A switch keeps the view's table, so views that read it stay
+incremental. A view that stores hidden columns, such as a grouped view with an
+average, is overwritten once by a switch; its readers then compare its rows
+before and after.
+
+Where the compiler uses group recompute, OpenIVM refuses a `WHERE` directly above
+a `SELECT DISTINCT` or `UNION` (without `ALL`) subquery rather than risk dropping
+the predicate. Move the filter below `DISTINCT` or into both `UNION` inputs when
+that is equivalent. Recreate affected existing views with the rewritten
+definition before refreshing them.
+
 For `AUTO` views, `spark.openivm.refresh.costGuard.ratio` enables an optional
 choice between incremental repair and an in-place recompute. A view must be
 proven to have no downstream consumers: an overwrite would turn a small
@@ -727,11 +747,13 @@ write, refresh enables Delta's `spark.databricks.delta.replaceWhere.dataColumnsW
 on the isolated writer so downstream views receive inserts as well as deletes.
 The caller's setting is unchanged.
 
-Tracing a change to its keys can cost more than computing the view. CREATE records
-how long its load took and each refresh how long it repaired or computed the view,
-with the cluster size. Times of less than
-`spark.openivm.refresh.repairLimit.minMs` (default 3000 ms) change nothing; above it,
-they bound the refresh in three ways:
+Tracing a change to its keys can cost more than computing the view. By default a
+refresh repairs the view anyway, and one whose repair cannot be built refuses; give
+such a view `REFRESH POLICY FULL`. Setting `spark.openivm.refresh.repairLimit.minMs`,
+for example to 3000, lets the refresh choose instead. CREATE always records how long
+its load took; with the setting, each refresh also records how long it repaired or
+computed the view, with the cluster size. Shorter times than the setting change
+nothing; longer ones bound the refresh in three ways:
 
 - A window, joined-group or lookup view of at most 64 GB is computed once at the
   collected source versions and compared with the stored rows if its last repair
@@ -754,9 +776,9 @@ they bound the refresh in three ways:
   computing the view takes. It then computes the view once and writes the rows that
   differ.
 
-If such a repair cannot be built, an `INCREMENTAL STRICT` refresh that has written
-nothing computes the view instead, under the same conditions as above, with the
-reason `window_repair_refused`, `group_repair_refused` or `left_join_repair_refused`.
+If such a repair cannot be built, an `INCREMENTAL STRICT` refresh with the setting
+that has written nothing computes the view instead, under the same conditions as
+above, with the reason `window_repair_refused`, `group_repair_refused` or `left_join_repair_refused`.
 The profile's `repair_limit` step names why as `repair_refused`. Later refreshes
 compute the view without trying the repair until its definition, the engine or an
 SQL setting changes. A view larger than 64 GB, one whose rows a tie can decide and
@@ -771,10 +793,22 @@ change of the engine.
 For a view without a recorded computation on this cluster, its load on another one or
 the size of its inputs gives the estimate, so views of older engines need no new
 `CREATE`. The rows and the net change feed are those of the full repair. These choices
-apply only to definitions without ties, returned floating-point sums or averages, or other values a
-second evaluation could change, and all only on the cluster size CREATE measured. With
+apply only to definitions without ties or other values a second evaluation could change,
+and all only on the cluster size CREATE measured. A definition that returns floating-point
+sums or averages computes first until a computation differs from the stored rows by
+rounding alone; from then on it repairs. With
 `spark.openivm.profile.refresh=true` the `window_repair_limit`,
 `group_repair_limit` or `left_join_repair_limit` step reports the decision.
+
+A sum of floating-point values can end in other digits whenever Spark adds the values
+again, for example after it loses an executor with its shuffle files. Where a value or
+the rows themselves depend on such a sum, a refresh that compares computed with stored
+rows therefore keeps the rows that differ once, apart from how it computed them: its
+counts, the rows it removes and appends and the change feed all read that copy. If an
+executor is lost with part of it before anything was committed, the same statement
+refreshes once more from the stored state (`lost_block_retry` in the refresh profile).
+If that is lost too, it fails without having written the view and can run again.
+Other rows Spark computes again where a block is lost, and they come out the same.
 
 Lookup changes are traced to candidate partitions before ranking. When
 reconstructing composite keys from both source cuts, Spark includes every
@@ -935,6 +969,23 @@ values remain in the result, not the key. At least one lossless field is
 required. Spark compares the full slice for each key, replacing it only if
 membership changes. Removing one of several identical copies alone does
 not rewrite the slice.
+
+A view that projects or filters the rows of a `UNION`, such as `SELECT
+CAST(id AS STRING) AS id, qty FROM (SELECT * FROM a UNION SELECT * FROM b)`, is
+repaired the same way, also where OpenIVM stores hidden key columns for it. The
+values a change row shows in the view select the input rows that show them,
+below the `UNION`'s `DISTINCT`, so different input rows that the view shows
+alike keep their number of copies. Only tuples whose rows differ are replaced,
+by position where the view has deletion vectors, partitioned or not. A view
+that is the `UNION` itself, or that shows a `FLOAT` or `DOUBLE` column, still
+replaces every row that shares a changed row's first column.
+
+Such a view is often partitioned by a value computed from a time it shows, as in
+`DATE_FORMAT(observed_at, 'yyyyMMdd') AS day`. Once it is larger than one split
+(`spark.sql.files.maxPartitionBytes`), its refresh reads only the files of the
+view and of its inputs that can hold the changed rows' times, by the minimum
+and maximum that Delta keeps for each file. A view clustered by such a time is
+read the same way.
 
 For a `SIMPLE_PROJECTION` over a `LEFT JOIN`, the first right-hand match
 withdraws a NULL-extended row even if the compiler's key probe contains only
@@ -1328,6 +1379,15 @@ refuse it and leave the view stale. A check that depends on the rows, such as
 a tie between shared values, stays with the refresh. `ALTER MATERIALIZED VIEW
 ... SET REFRESH POLICY INCREMENTAL STRICT` builds the same trace and refuses
 such a view with the same reason, and the view keeps its policy.
+
+For a two-input inner or left join that keeps the first row of each exposed
+window key, sparse appends can avoid tracing the old inputs. Delta file bounds
+must separate the same join value on both inputs, and that column must pass
+unchanged through any lower window as a partition column. The refresh ranks
+only the new files and checks the **full, null-safe window key** against the
+stored keys before appending. This is reported as `scope=disjoint_input_slice`.
+Missing file statistics, overlapping keys, skipped change commits, or dense
+changes leave the ordinary repair in place.
 
 An uncorrelated scalar subquery, such as the latest date in
 `WHERE dt = (SELECT MAX(dt) FROM s)`, reads its whole table, so the trace can't
@@ -4030,9 +4090,12 @@ every input is bounded:
   holds only that window's rows. It is read whole without the size limit and
   listed under `windowed_views`. Its window is not applied to the reading view,
   because it holds the window of its own last refresh.
-  During one admission, an upstream definition is analyzed once even when
-  several dependency paths reach it. Each path still has its own cycle check
-  and the same four-level limit; this reuse does not extend between admissions.
+  `CREATE` records with each view whether a window bounds its rows, in terms of
+  the inputs its definition reads. A view that reads it takes that from its row
+  and doesn't analyze the definition again. For a view an older build created,
+  a driver analyzes the definition once. Changing a plain catalog view that the
+  definition reads doesn't renew the record; only the size limit depends on it.
+  Each dependency path has its own cycle check and the same four-level limit.
 - **As maintained state**: in CDF and `WITH (...)` views, a read of a lookup, a
   probe or a windowed view that only feeds an aggregate is kept as state next to
   the view instead. Each such read is a `MIN`, `MAX`, `COUNT` or integral `SUM`,
@@ -4497,6 +4560,45 @@ The bounded terminal-projection fold also consolidates signed changes before
 publishing its replacement. A balanced restamp therefore consumes its input cut
 without replacing a terminal view's files, including with compact writes enabled.
 
+## Opt-in lookup cache for remote storage and catalogs
+
+Where storage and the catalog answer over a network, a refresh can wait longer
+for lookups than for Spark: it lists the same Delta logs, reads the same
+commit files and asks for the same catalog entries many times, one call after
+the other. Set `spark.openivm.lookupCache.enabled=true` (default `false`) in
+the session or in Spark's configuration to avoid most of these calls. Each
+refresh reads the setting when it starts.
+
+With the cache, a refresh
+
+- looks up at the same time what it is about to need, with up to 16 threads per
+  driver;
+- looks at each catalog entry and lists each log once while it plans, from its
+  locks until it has collected its changes;
+- analyzes a plan that it only inspects without a query, once a query of each
+  source succeeded. A user without rights to a source still fails in every
+  refresh;
+- keeps the content of finished commits in driver memory for later refreshes,
+  up to 256 MB or 2% of the heap, whichever is less. A commit counts only
+  when a new listing names its file with the same path, length, modification
+  time and ETag. Storage without ETags keeps nothing between refreshes.
+
+It writes nothing for the cache to storage and never keeps an error, a missing
+table or the finding that nothing changed.
+
+When it has planned, the refresh looks again at each table and catalog entry it
+planned with, and every later check looks again as it does without the cache.
+If a name leads to another table or view by now, or a table has another ID, the
+refresh starts over without the cache. It also does so when it would have to
+write while it plans, for example to recover a refresh that stopped. It has
+changed nothing by then. The driver log says `a refresh starts over without the
+lookup cache` and why.
+
+Only an ordinary refresh that reads change data feeds uses the cache. `CREATE`,
+`ALTER`, `REFRESH ... FULL`, intercept mode and sessions that keep OpenIVM's
+state in Delta tables work as without it. The `lookup_cache` step of the
+[refresh profile](#refresh-timing) counts the answers a refresh took from it.
+
 ## Opt-in running-window refresh
 
 Set `spark.openivm.refresh.windowRunningIncremental.enabled=true` before starting
@@ -4825,6 +4927,22 @@ Set `spark.openivm.refresh.windowTupleSlice.enabled=false` to replace every
 partition the per-column scope reaches again.
 
 ## Refresh timing
+
+`acquire_locks` is the historical acquisition envelope, not just mutex waiting.
+With `spark.openivm.profile.refresh=true`, successful refresh acquisitions also
+record separate `lock_*` intervals. `lock_dependency_resolution`,
+`lock_downstream_resolution` and `lock_owner_resolution` precede
+`lock_mutex_wait`; `lock_group_commit` measures admission after the mutex.
+`lock_catalog_lookup`, `lock_registration_check`, `lock_publication_check`,
+`lock_dependency_check` and `lock_witness_check` separate the checks under it.
+`lock_state_admission` includes state restoration, writer admission and barrier
+acquisition, and precedes `lock_guard_check`,
+`lock_upstream_identity_check` and `lock_streaming_check`.
+
+These acquisition subphases do not overlap one another. Compare their sum with
+`acquire_locks` to find its remaining overhead; do not add that sum to the
+enclosing acquisition interval. Their details include monotonic starts,
+durations and status. Timing does not change the locks, source cuts or check order.
 
 Plain-table publishers record `publish` around the complete publication, including
 receipt validation and catalog work. Its `publish_read`, `publish_write` and

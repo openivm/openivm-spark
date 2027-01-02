@@ -102,15 +102,51 @@ class RepairRefusalCdfSpec extends IvmParitySpecBase("repair-refusal") with CdfM
     change(6)
     val version = MvCatalog.lookup(spark, identifier(view)).get.lastVersion
     def refuses(): Unit = {
-      intercept[Exception](refreshMv(view)).getMessage should include("MIN_BY or MAX_BY")
+      val message = intercept[Exception](refreshMv(view)).getMessage
+      Seq(view, "MIN_BY or MAX_BY", "SET REFRESH POLICY FULL").foreach(message should include(_))
       MvCatalog.lookup(spark, identifier(view)).get.lastVersion shouldBe version
     }
-    spark.conf.set(FeatureGate.RepairLimitMinMsKey, Long.MaxValue.toString)
+    spark.conf.unset(FeatureGate.RepairLimitMinMsKey)
     try refuses()
     finally spark.conf.set(FeatureGate.RepairLimitMinMsKey, "1")
     val stored = MvCatalog.lookup(spark, identifier(view)).get
     MvCatalog.upsert(spark, stored.copy(properties = stored.properties + (TieOrder.DependentKey -> "true")))
     refuses()
+  }
+
+  it("repairs a view whatever its last times were unless the limit is set") {
+    sql("CREATE TABLE rrd_events (machine STRING, at INT, cores INT) USING DELTA")
+    sql("INSERT INTO rrd_events VALUES ('a', 1, 1), ('a', 2, 2), ('b', 1, 3)")
+    val view = "rrd_running"
+    val body =
+      "SELECT machine, at, SUM(cores) OVER (PARTITION BY machine ORDER BY at ROWS UNBOUNDED PRECEDING) AS total " +
+        "FROM rrd_events"
+    val costs = Map(
+      RepairLimit.RepairMsProperty  -> RepairLimit.recorded(600000L, RepairLimit.cluster(spark)),
+      RepairLimit.ComputeMsProperty -> RepairLimit.recorded(1L, RepairLimit.cluster(spark))
+    )
+    def decisions(change: String): Seq[String] = {
+      val stored = MvCatalog.lookup(spark, identifier(view)).get
+      stored.properties should contain key RecomputeDiff.LoadMsProperty
+      MvCatalog.upsert(spark, stored.copy(properties = stored.properties ++ costs))
+      val before = steps(view).map(_.refreshId).toSet
+      sql(change)
+      refreshMv(view)
+      assertMvCorrect(view, body)
+      steps(view)
+        .filter(s => !before(s.refreshId) && s.stepName.endsWith("repair_limit"))
+        .map(_.detail.takeWhile(_ != ';'))
+    }
+    def saved = MvCatalog.lookup(spark, identifier(view)).get.properties.filter { case (key, _) => costs.contains(key) }
+
+    spark.conf.unset(FeatureGate.RepairLimitMinMsKey)
+    try {
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
+      decisions("UPDATE rrd_events SET cores = 5 WHERE machine = 'a' AND at = 1")
+        .filterNot(_ == "decision=repair") shouldBe empty
+      saved shouldBe costs
+    } finally spark.conf.set(FeatureGate.RepairLimitMinMsKey, "1")
+    decisions("UPDATE rrd_events SET cores = 6 WHERE machine = 'a' AND at = 1") shouldBe Seq("decision=compute_first")
   }
 
   it("records a grouped trial under its repair family") {

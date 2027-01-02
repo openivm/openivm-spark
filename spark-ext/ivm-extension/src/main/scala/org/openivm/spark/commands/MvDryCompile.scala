@@ -446,6 +446,7 @@ object MvDryCompile {
       sparkInitialLoadSql,
       analyzed.output.map(_.name)
     )
+    LostOuterSetFilter.requireSupported(spark, name, queryText, compiled.refreshType)
     val publicationHaving =
       publicationHavingPredicate(spark, compiled.refreshType, expressionBridge, analyzed, sparkInitialLoadSql)
     val rawHavingPred                 = publicationHaving.toOption.flatten

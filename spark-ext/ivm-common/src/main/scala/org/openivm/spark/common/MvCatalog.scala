@@ -1574,6 +1574,17 @@ object MvCatalog {
     if (!name.catalog.fold(spark.catalog.currentCatalog() == "spark_catalog")(_.equalsIgnoreCase("spark_catalog"))) None
     else name.database.flatMap(db => Try(SessionCatalogLookup.databaseName(spark, db)).toOption.flatten)
 
+  /** Whether `one` and `other`, each with its database, name one table of one session-catalog database, told from the
+    * name the catalog keeps each database under. A managed lakehouse reports a schema's internal database for the
+    * schema's own name too, so this takes no analysis of either name. False also when the catalog can't tell, as for a
+    * name in another catalog, which only [[catalogEntry]] resolves. A statement asks for each database once.
+    */
+  private[spark] def sameTable(spark: SparkSession, one: TableIdentifier, other: TableIdentifier): Boolean = {
+    def database(id: TableIdentifier): Option[String] =
+      StatementSnapshots.once((spark, "catalogDatabase", id.catalog, id.database))(catalogDatabase(spark, id))
+    spark.sessionState.conf.resolver(one.table, other.table) && database(one).exists(database(other).contains)
+  }
+
   private def tableSql(name: TableIdentifier): String =
     (name.catalog.toSeq ++ name.database.toSeq :+ name.table)
       .map(part => s"`${part.replace("`", "``")}`")
@@ -1697,9 +1708,14 @@ object MvCatalog {
       case Some(id) => spark.sessionState.catalog.isTempView(id) || SessionCatalogLookup.tableExists(spark, id)
       case None if StatementRelations.registered(spark, Seq(sqlName)).nonEmpty => true
       case None =>
-        try spark.catalog.tableExists(sqlName)
+        try resolves(spark, sqlName) || spark.catalog.tableExists(sqlName)
         catch { case _: AnalysisException if sessionRegistered(spark, sqlName) => true }
     }
+
+  // `spark.catalog.tableExists` starts a query for a name it has to analyze. A statement that uses the lookup cache
+  // takes the analysis it keeps or makes, and leaves any other answer than "it exists" to Spark.
+  private def resolves(spark: SparkSession, sqlName: String): Boolean =
+    StatementSnapshots.remembers && Try(StatementRelations.analysis(spark, sqlName)).isSuccess
 
   private def sessionRegistered(spark: SparkSession, sqlName: String): Boolean =
     Try {
@@ -2174,14 +2190,17 @@ object MvCatalog {
         meta.name.database.nonEmpty && resolver(meta.name.table, qualified.table) &&
         !meta.name.database.zip(qualified.database).exists { case (a, b) => resolver(a, b) }
       }
-      if (others.isEmpty) None
-      else
-        catalogEntry(spark, tableSql(qualified)).flatMap { entry =>
-          others.filter(meta => catalogEntry(spark, tableSql(meta.name)).contains(entry)) match {
-            case Seq(only) => read(only.name)
-            case _         => None
+      others.filter(meta => sameTable(spark, qualifiedName(spark, meta.name), qualified)) match {
+        case Seq(only)           => read(only.name)
+        case _ if others.isEmpty => None
+        case _ =>
+          catalogEntry(spark, tableSql(qualified)).flatMap { entry =>
+            others.filter(meta => catalogEntry(spark, tableSql(meta.name)).contains(entry)) match {
+              case Seq(only) => read(only.name)
+              case _         => None
+            }
           }
-        }
+      }
     }
 
   def lookupReadOnly(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {

@@ -2,6 +2,7 @@ package org.openivm.spark.streaming
 
 import com.fasterxml.jackson.databind.{DeserializationFeature, JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
+import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.{QueryPlanningTracker, TableIdentifier}
@@ -290,8 +291,11 @@ object StreamingTableMetadata {
   def quoteMultipart(name: Seq[String]): String =
     name.map(part => s"`${part.replace("`", "``")}`").mkString(".")
 
-  def normalizePath(spark: SparkSession, path: Path): String = {
-    val fs        = path.getFileSystem(spark.sessionState.newHadoopConf())
+  def normalizePath(spark: SparkSession, path: Path): String = normalizePath(spark.sessionState.newHadoopConf(), path)
+
+  /** [[normalizePath]] with a configuration the caller made, for many paths: making one copies every setting. */
+  def normalizePath(conf: Configuration, path: Path): String = {
+    val fs        = path.getFileSystem(conf)
     val qualified = fs.makeQualified(path)
     val uri       = qualified.toUri.normalize()
     val scheme    = Option(uri.getScheme).getOrElse("")

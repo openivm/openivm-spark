@@ -197,7 +197,8 @@ abstract class RefreshFullScenarios extends IvmParitySpecBase("refresh-full") {
             case Right(_)    =>
           }
           seen shouldBe List(policy -> layout)
-          backing(view).version shouldBe version + 1
+          // Under CDF a recompute commits only rows that differ, and here none does.
+          backing(view).version shouldBe version + (if (changeFeedMode == ChangeFeedMode.Cdf) 0 else 1)
           meta(view).refreshPolicy shouldBe policy
           assertMvCorrect(view, query)
           val after = (meta(view), backing(view).version)

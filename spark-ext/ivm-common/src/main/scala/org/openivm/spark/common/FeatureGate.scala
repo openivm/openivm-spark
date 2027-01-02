@@ -583,7 +583,7 @@ object FeatureGate {
 
   /** The shortest time in milliseconds, of a view's load, repair or computation, that lets a refresh choose between
     * repairing the view's keys and computing the view. Below it both are mostly driver work. Read from the session
-    * conf. Default 3000; the largest long turns the choice off.
+    * conf. Off by default: without it a repair runs to its end and one that cannot be built refuses the refresh.
     */
   val RepairLimitMinMsKey: String = "spark.openivm.refresh.repairLimit.minMs"
 
@@ -1138,6 +1138,17 @@ object FeatureGate {
         }
     }
 
+  /** Keep the content of finished Delta commits that a driver already read, look several things up at a time and let a
+    * refresh share its looks while it plans (default `false`). See [[LookupCache]] and [[StatementSnapshots]].
+    */
+  val LookupCacheEnabledKey: String = "spark.openivm.lookupCache.enabled"
+
+  /** Reads a driver makes at the same time for [[LookupCache]]. */
+  private[spark] val LookupCacheThreads: Int = 16
+
+  def lookupCacheEnabled(spark: SparkSession): Boolean =
+    sessionConf(spark, LookupCacheEnabledKey).exists(_.trim.equalsIgnoreCase("true"))
+
   /** The entries of [[DeltaInputsSkipChangeCommitsDatabasesKey]], in order and without blanks or repeats. */
   def deltaInputsSkipChangeCommitsDatabases(spark: SparkSession): Seq[String] =
     spark.conf
@@ -1253,7 +1264,7 @@ object FeatureGate {
     spark.conf.getOption(MaintainedReadsMinLoadMsKey).fold(30000L)(_.trim.toLong)
 
   def repairLimitMinMs(spark: SparkSession): Long =
-    spark.conf.getOption(RepairLimitMinMsKey).fold(3000L)(_.trim.toLong)
+    spark.conf.getOption(RepairLimitMinMsKey).fold(Long.MaxValue)(_.trim.toLong)
 
   def windowSnapshotCacheEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowSnapshotCacheEnabledKey, default = true)

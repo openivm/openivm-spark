@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.functions.{col, count, lit, min, udf, when, xxhash64}
 import org.apache.spark.sql.types.StructType
+import org.openivm.spark.common.StatementSnapshots
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 import scala.collection.mutable
@@ -68,7 +69,7 @@ private[commands] object WindowDuplicateInserts {
     if (SparkTimeTravelSql.hasSnapshotPin(querySql)) return Left("snapshot_pin")
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return Left("ambiguous_source_names"))
 
-    val root = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    val root = InlineCTE(alwaysInline = true)(StatementSnapshots.analysis(spark, querySql))
     if (root.exists(_.expressions.exists(_.exists(_.isInstanceOf[SubqueryExpression]))))
       return Left("subquery_expression")
     if (MvDeterminism.varyingExpressions(root).nonEmpty) return Left("nondeterministic")

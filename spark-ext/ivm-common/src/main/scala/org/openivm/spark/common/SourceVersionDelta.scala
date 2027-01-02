@@ -5,6 +5,7 @@ import org.apache.spark.sql.functions.{col, current_timestamp, lit, when}
 import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, MapType, StructType, TimestampType}
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.storage.StorageLevel
+import org.openivm.spark.common.DeltaCommits._
 import org.slf4j.LoggerFactory
 
 import scala.util.control.NonFatal
@@ -126,14 +127,14 @@ object SourceVersionDelta {
       DeltaTableVersion.deltaLogOption(spark, batch.baseTable).fold(Set.empty[String]) { deltaLog =>
         try {
           val changes = deltaLog
-            .getChanges(batch.startVersionInclusive + 1L, failOnDataLoss = false)
+            .commits(batch.startVersionInclusive + 1L, failOnDataLoss = false)
             .takeWhile(_._1 <= batch.endVersionInclusive)
             .flatMap(_._2.collect { case metadata: Metadata => metadata })
             .toVector
           if (changes.isEmpty) Set.empty
           else
             SourceColumnIdentity.changed(
-              deltaLog.getSnapshotAt(batch.startVersionInclusive).metadata.schema,
+              StatementSnapshots.version(deltaLog, batch.startVersionInclusive).metadata.schema,
               changes.last.schema
             )
         } catch { case NonFatal(_) => Set.empty }

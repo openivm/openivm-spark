@@ -16,6 +16,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   NamedExpression,
   SubqueryExpression
 }
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{
@@ -119,7 +120,7 @@ private[commands] object AppendOnlyProjection {
       countedSnapshot: Option[String],
       cut: LogicalPlan => LogicalPlan = identity
   ): Option[DataFrame] = try {
-    val input = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed) match {
+    val input = InlineCTE(alwaysInline = true)(StatementSnapshots.plan(spark, query)) match {
       case Distinct(child) => child
       case _               => return None
     }
@@ -240,6 +241,32 @@ private[commands] object AppendOnlyProjection {
   def distinctUnionInput(plan: LogicalPlan): Option[LogicalPlan] =
     distinctInput(plan).filter(child => child.exists(_.isInstanceOf[Union]) && rowLocalUnion(child))
 
+  /** `plan` with every GROUP BY that computes no aggregate written as the DISTINCT of its keys that it is. */
+  def groupsAsDistinct(plan: LogicalPlan): LogicalPlan = plan.transformUp {
+    case a: Aggregate
+        if a.groupingExpressions.nonEmpty && a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
+          !a.aggregateExpressions.exists(_.exists(_.isInstanceOf[AggregateExpression])) =>
+      val keys = a.groupingExpressions.map(_.asInstanceOf[Attribute]).distinct
+      Project(a.aggregateExpressions, Distinct(Project(keys, a.child)))
+  }
+
+  /** `rows`, the input of a DISTINCT, without the DISTINCTs in it that this one makes redundant: a UNION of three inputs
+    * is one over another.
+    */
+  def belowDistinct(rows: LogicalPlan): LogicalPlan = rows.transformUp { case Distinct(inner) => inner }
+
+  /** `plan`, row-local projections and filters of a DISTINCT UNION, without its DISTINCT: what they show of every input
+    * row, duplicates included.
+    */
+  def distinctUnionRows(plan: LogicalPlan): Option[LogicalPlan] = plan match {
+    case p: Project if p.projectList.forall(rowLocal) => distinctUnionRows(p.child).map(c => p.copy(child = c))
+    case f: Filter if rowLocal(f.condition)           => distinctUnionRows(f.child).map(c => f.copy(child = c))
+    case a: SubqueryAlias                             => distinctUnionRows(a.child).map(c => a.copy(child = c))
+    case Distinct(child) =>
+      Some(belowDistinct(child)).filter(rows => rows.exists(_.isInstanceOf[Union]) && rowLocalUnion(rows))
+    case _ => None
+  }
+
   def appendAggregate(query: LogicalPlan): Boolean =
     InlineCTE(alwaysInline = true)(query) match {
       case group: Aggregate if group.groupingExpressions.nonEmpty =>
@@ -260,7 +287,7 @@ private[commands] object AppendOnlyProjection {
       aliases: Map[String, String] = Map.empty
   ): Option[DataFrame] = try {
     val parser   = spark.sessionState.sqlParser
-    val analyzed = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
+    val analyzed = InlineCTE(alwaysInline = true)(StatementSnapshots.plan(spark, query))
     val visible  = analyzed.output.map(_.name)
     val fields   = target.schema.fields.toSeq
     val appends = sources.flatMap { source =>
@@ -327,7 +354,7 @@ private[commands] object AppendOnlyProjection {
   def projectedUnionIsUnchanged(spark: SparkSession, query: String, sources: Seq[String]): Option[Boolean] = {
     val signed =
       try {
-        val analyzed = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
+        val analyzed = InlineCTE(alwaysInline = true)(StatementSnapshots.plan(spark, query))
         @scala.annotation.tailrec
         def stripWrapper(plan: LogicalPlan): LogicalPlan = plan match {
           case p: Project if p.projectList.forall(rowLocal) => stripWrapper(p.child)
@@ -427,7 +454,7 @@ private[commands] object AppendOnlyProjection {
       replacementRows: => DataFrame
   ): Option[DataFrame] = try {
     val delta    = replacementRows
-    val analyzed = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
+    val analyzed = InlineCTE(alwaysInline = true)(StatementSnapshots.plan(spark, query))
     val body = analyzed match {
       case Distinct(child) if distinct => child
       case _ if distinct               => return None
@@ -594,7 +621,7 @@ private[commands] object AppendOnlyProjection {
           val read = StatementRelations.tables(spark, sources, live = false)
           sources.distinct.map(source => source -> read(source)).toMap
         }.toOption
-    known.flatMap(analyzeWithResolvedSources(spark, sql, _)).getOrElse(spark.sql(sql).queryExecution.analyzed)
+    known.flatMap(analyzeWithResolvedSources(spark, sql, _)).getOrElse(StatementSnapshots.analysis(spark, sql))
   }
 
   /** UNION ALL, projections, filters and joins to unchanged right-hand lookups

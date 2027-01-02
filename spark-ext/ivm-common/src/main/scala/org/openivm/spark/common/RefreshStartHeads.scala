@@ -11,6 +11,7 @@ import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{AddFile, DeletionVectorDescriptor, RemoveFile}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.openivm.spark.common.DeltaCommits._
 
 import scala.collection.mutable
 import scala.util.control.NonFatal
@@ -160,7 +161,7 @@ private[spark] object RefreshStartHeads {
   private[spark] def missingRetired(log: DeltaLog, version: Long, latest: Long): (Seq[Path], Int) = {
     val commits =
       if (latest <= version) Vector.empty
-      else log.getChanges(version + 1L, failOnDataLoss = true).takeWhile(_._1 <= latest).map(_._2).toVector
+      else log.commits(version + 1L, failOnDataLoss = true).takeWhile(_._1 <= latest).map(_._2).toVector
     val added = commits.flatMap(_.collect { case add: AddFile => add.path }).toSet
     val retired = commits
       .flatMap(_.collect { case remove: RemoveFile => remove })

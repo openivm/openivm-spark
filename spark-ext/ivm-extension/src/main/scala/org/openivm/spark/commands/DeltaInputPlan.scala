@@ -462,7 +462,7 @@ object DeltaInputPlan {
       recorded.get(input.name).flatMap { node =>
         Try {
           val log  = DeltaLog.forTable(spark, new Path(input.path))
-          val last = log.getSnapshotAt(node.path("version").asLong())
+          val last = StatementSnapshots.version(log, node.path("version").asLong())
           require(last.metadata.id == node.path("table_id").asText())
           val head = log.update()
           (
@@ -535,7 +535,7 @@ object DeltaInputPlan {
       } else {
         val declared = options
         val sql      = PublicOutputNames.plan(spark, c.originalQueryText).fold(c.originalQueryText)(_.physicalSql)
-        val query    = spark.sql(sql).queryExecution.analyzed
+        val query    = StatementSnapshots.analysis(spark, sql)
         val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
         val kept                     = DeltaInputs.kept(spark, c)
         val recorded                 = kept.fold(Map.empty[String, DeltaSourcePolicy])(DeltaInputs.recordedPolicies)
@@ -549,7 +549,7 @@ object DeltaInputPlan {
       // statement names, while the catalog row of a view without input options keeps only its db.table (#475).
       val published = MvCatalog.publishedName(spark, c.name)
       MvCatalog.lookupReadOnly(spark, published).flatMap { meta =>
-        lazy val query = spark.sql(meta.querySql).queryExecution.analyzed
+        lazy val query = StatementSnapshots.analysis(spark, meta.querySql)
         if (meta.properties.contains(DeltaSourcePolicy.Property)) {
           val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
           val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, query)

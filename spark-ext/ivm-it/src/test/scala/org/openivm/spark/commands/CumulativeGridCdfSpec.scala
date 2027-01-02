@@ -9,7 +9,6 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
   override protected def sparkMaster: String = "local[2]"
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.openivm.profile.refresh" -> "true",
-    FeatureGate.RepairLimitMinMsKey -> Long.MaxValue.toString,
     "spark.sql.ansi.enabled"        -> "false"
   )
 
@@ -135,7 +134,7 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
     // The first refresh that could measure either repairs the grid, though its load allows a computation.
     spark.conf.set(FeatureGate.RepairLimitMinMsKey, "1")
     try check()
-    finally spark.conf.set(FeatureGate.RepairLimitMinMsKey, Long.MaxValue.toString)
+    finally spark.conf.unset(FeatureGate.RepairLimitMinMsKey)
     sql("DELETE FROM grid_h WHERE k='b'")
     sql("UPDATE grid_f SET tag='new' WHERE k='a' AND z='u'")
     sql("INSERT INTO grid_f VALUES ('c','u',1,'empty')")

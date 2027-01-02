@@ -58,7 +58,7 @@ private[commands] object WindowRankOne {
   def recognize(spark: SparkSession, query: String, hiddenOrder: Boolean = false): Option[Shape] =
     try
       recognize(
-        InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed),
+        InlineCTE(alwaysInline = true)(StatementSnapshots.plan(spark, query)),
         hiddenOrder
       )
         .map(_._2)
@@ -122,6 +122,17 @@ private[commands] object WindowRankOne {
     rankedInput(plan, allowNested).exists { case (prefix, _, partition) =>
       val matched = keys.filter(plan.outputSet.contains).flatMap(atWindow(_, prefix)).map(_.exprId).toSet
       partition.forall(k => matched.contains(k.exprId))
+    }
+
+  private[commands] def exposedOwners(plan: LogicalPlan): Option[(Window, Seq[String])] =
+    rankedInput(plan, allowNested = true).flatMap { case (prefix, window, partition) =>
+      val names = partition.flatMap { key =>
+        plan.output.filter(a => atWindow(a, prefix).exists(_.semanticEquals(key))) match {
+          case Seq(a) if CdfNetChangeGrouping.lossless(a.dataType) => Some(a.name)
+          case _                                                   => None
+        }
+      }
+      if (names.size == partition.size && names.distinct.size == names.size) Some(window -> names) else None
     }
 
   private def rankedInput(
@@ -218,7 +229,7 @@ private[commands] object WindowRankOne {
     * the source batches contain only insertions. */
   def deltaWinners(spark: SparkSession, query: String, expected: Shape): Option[DataFrame] =
     try {
-      val plan = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
+      val plan = InlineCTE(alwaysInline = true)(StatementSnapshots.plan(spark, query))
       if (!expected.stableInput) return None
       recognize(plan).collect { case (window, `expected`) =>
         StreamingDatasetAccess.ofRows(spark, keepTies(plan, window))
@@ -233,7 +244,7 @@ private[commands] object WindowRankOne {
       sources: Seq[String]
   ): Option[DataFrame] =
     try {
-      val plan = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
+      val plan = InlineCTE(alwaysInline = true)(StatementSnapshots.plan(spark, query))
       if (!expected.stableInput) return None
       val window = recognize(plan).collect { case (node, `expected`) => node }.getOrElse(return None)
       AppendOnlyProjection.stagedInput(spark, window.child, sources, appendOnly = true).map { input =>
@@ -258,7 +269,7 @@ private[commands] object WindowRankOne {
       appended: DataFrame
   ): Either[String, DataFrame] =
     try {
-      val plan = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
+      val plan = InlineCTE(alwaysInline = true)(StatementSnapshots.plan(spark, query))
       if (!expected.stableInput) return Left("unstable_input")
       val window = recognize(plan, expected.hiddenOrder)
         .collect { case (node, `expected`) => node }
@@ -365,18 +376,21 @@ private[commands] object WindowRankOne {
       case Some(bytes) => ShuffleSizing.withSized(rows.sparkSession, bytes)(body)
       case None        => body
     }
+    // Rows that depend on a floating-point sum are kept as first computed, so every read returns them or fails. Spark
+    // computes other rows again where a block is lost, and they come out the same (#842).
+    val detach = StableGrouping.varies(rows)
     val staged = sized {
-      WideConstraints
-        .planning(rows)(rows.queryExecution.toRdd)
-        .map(_.copy())
-        .persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+      val data = WideConstraints.planning(rows)(rows.queryExecution.toRdd).map(_.copy())
+      if (detach) DetachedRows.mark(data)
+      else DetachedRows.repeats(data.persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK))
     }
     try {
       val held = StreamingDatasetAccess.fromInternalRows(rows.sparkSession, staged, rows.schema)
-      if (keyBudget <= 0L) use(held)
+      if (keyBudget <= 0L && !detach) use(held)
       else {
         val (count, bytes) = sized(WindowPartitionKeys.stagedSize(staged, keyBudget))
-        use(WindowPartitionKeys.measuredKeys(held, count, bytes, keyBudget))
+        if (detach) DetachedRows.verify(staged)
+        use(if (keyBudget <= 0L) held else WindowPartitionKeys.measuredKeys(held, count, bytes, keyBudget))
       }
     } finally staged.unpersist()
   }
