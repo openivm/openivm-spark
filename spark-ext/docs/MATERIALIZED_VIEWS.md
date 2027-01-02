@@ -256,6 +256,9 @@ an incremental feed removing more than half its logical rows can replace its
 files in one transaction instead of locating every removed copy and writing
 explicit change files. This requires complete row counts accounting for existing
 deletion vectors; sparse changes and takeovers retain their existing paths.
+With adaptive coalescing enabled, large publication reads and writes size their
+shuffle partitions from their inputs. Small statements keep their existing
+settings, and the caller's settings are restored after each operation.
 The table identity and properties stay unchanged. Delta derives the replacement's
 complete delete/insert feed from the retired and added files, including unchanged
 rows, rather than storing a separate net-only feed. This does not change the MV's

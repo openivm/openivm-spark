@@ -354,13 +354,23 @@ private[commands] object WindowRankOne {
 
   // A normal SQL cache references the target and is invalidated as soon as the
   // write commits. Keep only the changed rows for the tie check and the write.
-  def withStagedChanges[A](rows: DataFrame, keyBudget: Long = 0L)(use: DataFrame => A): A = {
-    val staged = rows.queryExecution.toRdd.map(_.copy()).persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+  def withStagedChanges[A](
+      rows: DataFrame,
+      keyBudget: Long = 0L,
+      shuffleInputBytes: Option[BigInt] = None
+  )(use: DataFrame => A): A = {
+    def sized[T](body: => T): T = shuffleInputBytes match {
+      case Some(bytes) => ShuffleSizing.withSized(rows.sparkSession, bytes)(body)
+      case None        => body
+    }
+    val staged = sized {
+      rows.queryExecution.toRdd.map(_.copy()).persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+    }
     try {
       val held = StreamingDatasetAccess.fromInternalRows(rows.sparkSession, staged, rows.schema)
       if (keyBudget <= 0L) use(held)
       else {
-        val (count, bytes) = WindowPartitionKeys.stagedSize(staged, keyBudget)
+        val (count, bytes) = sized(WindowPartitionKeys.stagedSize(staged, keyBudget))
         use(WindowPartitionKeys.measuredKeys(held, count, bytes, keyBudget))
       }
     } finally staged.unpersist()

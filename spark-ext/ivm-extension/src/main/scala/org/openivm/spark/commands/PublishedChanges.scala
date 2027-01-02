@@ -173,10 +173,14 @@ private[commands] object PublishedChanges {
       if (explicitCdf) txn.writeFiles(data) else PublishedTable.write(txn, data)
     val budget       = math.max(0L, spark.sessionState.conf.autoBroadcastJoinThreshold)
     var readComplete = false
-    def staged: Seq[Action] = WindowRankOne.withStagedChanges(NetProjection.consolidated(signed), budget) { net =>
+    lazy val inputBytes = ShuffleSizing.inputBytes(signed.queryExecution.analyzed)
+    def staged: Seq[Action] =
+      WindowRankOne.withStagedChanges(NetProjection.consolidated(signed), budget, Some(inputBytes)) { net =>
       val sign = col(SignColumn)
       val stats = observed("publish_read") {
-        net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
+        ShuffleSizing.withSized(spark, inputBytes) {
+          net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
+        }
       }
       readComplete = true
       if (stats.isNullAt(0)) Nil
@@ -226,14 +230,18 @@ private[commands] object PublishedChanges {
         def dataActions: Seq[Action] = {
           val (retired, replacement) = if (vectors) {
             val (actions, deleted, _) = observed("publish_write") {
-              LocatedReplace.retire(spark, head.deltaLog, txn, files, selected)
+              ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(selected.queryExecution.analyzed)) {
+                LocatedReplace.retire(spark, head.deltaLog, txn, files, selected)
+              }
             }
             if (deleted != stats.getLong(1)) throw new MissingPublishedCopies
             actions -> NetProjection.expand(net.filter(col(SignColumn) > 0))
           } else {
             // Without deletion vectors, rewrite only files holding the requested copies, not the whole table.
             val counts = observed("publish_read") {
-              selected.groupBy(col(File)).count().collect()
+              ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(selected.queryExecution.analyzed)) {
+                selected.groupBy(col(File)).count().collect()
+              }
             }
             if (counts.iterator.map(_.getLong(1)).sum != stats.getLong(1)) throw new MissingPublishedCopies
             val paths = counts.iterator.map(r => new Path(java.net.URI.create(r.getString(0))).toUri.getPath).toSet

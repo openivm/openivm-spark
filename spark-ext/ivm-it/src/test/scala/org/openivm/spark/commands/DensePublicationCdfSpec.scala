@@ -1,12 +1,21 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
+import org.apache.spark.sql.SaveMode
+import org.apache.spark.sql.delta.{DeltaOperations, Snapshot}
 import org.apache.spark.sql.delta.actions.{AddCDCFile, RemoveFile}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.execution.SparkPlanInfo
+import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
+import org.apache.spark.sql.functions.max
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
+import scala.collection.mutable
+
 class DensePublicationCdfSpec extends IvmParitySpecBase("dense-publication") with CdfMode {
+  override protected def sparkMaster: String = "local[4]"
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.databricks.delta.stats.collect"                   -> "true",
     DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX.key -> "true",
@@ -16,6 +25,60 @@ class DensePublicationCdfSpec extends IvmParitySpecBase("dense-publication") wit
 
   private def head(table: String): Snapshot =
     DeltaTableVersion.registeredDeltaLogOption(spark, table).get.update()
+
+  it("sizes the publication writer shuffle from its input without changing the caller settings") {
+    val initial = "spark.sql.adaptive.coalescePartitions.initialPartitionNum"
+    val saved   = spark.conf.getOption(initial)
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map(
+        "spark.sql.shuffle.partitions"                  -> "2",
+        "spark.sql.adaptive.enabled"                    -> "true",
+        "spark.sql.adaptive.coalescePartitions.enabled" -> "true",
+        ShuffleSizing.PartitionBytesKey                 -> "1024"
+      )
+    ) {
+      sql(
+        "CREATE TABLE pubshuffle_input USING DELTA AS " +
+          "SELECT id % 10000 AS publisher_key, sha2(CAST(id AS STRING),256) AS payload FROM range(30000)"
+      )
+      sql("CREATE TABLE pubshuffle_output (publisher_key BIGINT, payload STRING) USING DELTA")
+      val rows  = spark.table("pubshuffle_input").groupBy("publisher_key").agg(max("payload").as("payload"))
+      val parts = mutable.ArrayBuffer.empty[Int]
+      val hash  = """hashpartitioning\(publisher_key#.*,\s*(\d+)\)""".r
+      def visit(plan: SparkPlanInfo): Unit = {
+        hash.findAllMatchIn(plan.simpleString).foreach(m => parts += m.group(1).toInt)
+        plan.children.foreach(visit)
+      }
+      val listener = new SparkListener {
+        override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+          case e: SparkListenerSQLExecutionStart          => visit(e.sparkPlanInfo)
+          case e: SparkListenerSQLAdaptiveExecutionUpdate => visit(e.sparkPlanInfo)
+          case _                                          =>
+        }
+      }
+      val sc = spark.sparkContext
+      OpenIvmCostCountBus.drain(sc)
+      sc.addSparkListener(listener)
+      try {
+        head("pubshuffle_output").deltaLog.withNewTransaction(None) { txn =>
+          txn.commit(PublishedTable.write(txn, rows), DeltaOperations.Write(SaveMode.Append, Some(Nil)))
+        }
+        OpenIvmCostCountBus.drain(sc)
+      } finally sc.removeSparkListener(listener)
+      withClue(s"publication shuffle partitions: $parts") {
+        parts should not be empty
+        parts.max should be > 2
+      }
+      spark.conf.getOption(initial) shouldBe saved
+      spark.conf.get("spark.sql.shuffle.partitions") shouldBe "2"
+      assertMvCorrect(
+        "pubshuffle_output",
+        "SELECT publisher_key,max(payload) AS payload FROM pubshuffle_input GROUP BY publisher_key"
+      )
+    }
+    spark.conf.getOption(initial) shouldBe saved
+  }
 
   it("replaces a dense publication once, preserving sparse changes, duplicate CDF and incremental readers") {
     val source   = "densepub_src"

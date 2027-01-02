@@ -712,7 +712,9 @@ private[commands] object PublishedTable {
       val options = txn.metadata.configuration.get("delta.parquet.vorder.enabled").map { enabled =>
         new DeltaOptions(Map("parquet.vorder.enabled" -> enabled), rows.sparkSession.sessionState.conf)
       }
-      txn.writeFiles(rows, options)
+      ShuffleSizing.withSized(rows.sparkSession, ShuffleSizing.inputBytes(rows.queryExecution.analyzed)) {
+        txn.writeFiles(rows, options)
+      }
     }
 
   def replace(txn: OptimisticTransaction, rows: => DataFrame): Seq[Action] = {
