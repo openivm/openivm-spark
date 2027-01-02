@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{FeatureGate, MvCatalog}
 
 import java.io.IOException
@@ -154,6 +155,44 @@ class BackgroundPublicationCdfSpec extends LookupCacheTwins("background-publicat
       publications() should have size 1
     })
     assertMvCorrect("bp_drop_out", query("bp_drop"))
+  }
+
+  it("names the views that are still being published when the wait takes too long") {
+    createPublished("bp_long")
+    change("bp_long")
+    background(held("bp_long") { _ =>
+      refresh("bp_long")
+      val hour = BackgroundPublication.waitMs
+      BackgroundPublication.waitMs = 1000L
+      try
+        the[IllegalStateException] thrownBy publications() should have message
+          "Publications still run after 1 seconds, of bp_long_view"
+      finally BackgroundPublication.waitMs = hour
+    })
+    publications() shouldBe Seq("bp_long_view")
+    published("bp_long")
+  }
+
+  it("refuses a handoff at the version before the publication it waited for") {
+    createPublished("bp_hand")
+    val head     = DeltaLog.forTable(spark, TableIdentifier("bp_hand_out")).update()
+    val owner    = head.metadata.configuration("openivm.publication.generation")
+    val previous = s"$owner@${head.metadata.id}@${head.version}"
+    change("bp_hand")
+    background(held("bp_hand") { go =>
+      refresh("bp_hand")
+      val next = Future(
+        sql(
+          "CREATE MATERIALIZED VIEW bp_hand_next TBLPROPERTIES ('openivm.publish.table'='bp_hand_out'," +
+            s"'openivm.publish.previous'='$previous') AS ${query("bp_hand")}"
+        )
+      )
+      an[java.util.concurrent.TimeoutException] should be thrownBy Await.ready(next, 3.seconds)
+      go()
+      (the[Exception] thrownBy Await.result(next, 5.minutes)).getMessage should include("version")
+    })
+    publications() should have size 1
+    published("bp_hand")
   }
 
   it("lets a refresh that reads the table, OPTIMIZE and VACUUM wait for the publication") {

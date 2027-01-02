@@ -13,7 +13,7 @@ import org.apache.spark.sql.types.{LongType, StringType}
 import org.openivm.spark.common.{LakehouseRoots, LogInputs, MvCatalog, MvMetadata, StatementSnapshots}
 
 import java.util.Locale
-import java.util.concurrent.{CompletableFuture, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.{CompletableFuture, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit, TimeoutException}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.mutable
@@ -24,6 +24,8 @@ import scala.util.control.NonFatal
   */
 private[spark] object BackgroundPublication extends Logging {
   private val Threads = 8
+
+  @volatile private[commands] var waitMs: Long = TimeUnit.HOURS.toMillis(1L)
 
   /** One publication, which is `done` with the reason why it failed, if it did. */
   final class Publication private[BackgroundPublication] (
@@ -162,10 +164,21 @@ private[spark] object BackgroundPublication extends Logging {
     MvCatalog.lookupForRelation(spark, name).exists(PublishedTable.behind(spark, _))
 
   /** Waits for every publication, then publishes each registered view whose table still lacks a version, whether its
-    * publication failed or the driver that refreshed it stopped, and fails if that fails.
+    * publication failed or the driver that refreshed it stopped, and fails if that fails or takes too long.
     */
   def await(spark: SparkSession): Seq[Row] = {
-    val all    = of(spark)
+    val until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+    def finished(open: Seq[(String, CompletableFuture[_])]): Unit =
+      try CompletableFuture.allOf(open.map(_._2): _*).get(math.max(0L, until - System.nanoTime()), TimeUnit.NANOSECONDS)
+      catch {
+        case _: TimeoutException =>
+          val views = open.collect { case (view, work) if !work.isDone => view }
+          throw new IllegalStateException(
+            s"Publications still run after ${waitMs / 1000L} seconds, of ${views.mkString(", ")}"
+          )
+      }
+    val all = of(spark)
+    finished(all.map(publication => publication.view -> publication.done))
     val failed = all.flatMap(publication => publication.done.join().map(publication.view -> _))
     failed.foreach { case (view, failure) => logWarning(s"[openivm] the publication of $view failed", failure) }
     val looks = MvCatalog.list(spark).filter(PublishedTable.ordinary).map { meta =>
@@ -179,11 +192,13 @@ private[spark] object BackgroundPublication extends Logging {
       }
       meta -> look
     }
+    finished(looks.map { case (meta, look) => MvCommandHelper.metaName(meta.name) -> look })
     val again = looks.collect {
       case (meta, look) if look.join() =>
         publication(spark, meta.name, meta, s"${MvCommandHelper.metaName(meta.name)}_catch_up")
     }
     again.foreach(workers.execute(_))
+    finished(again.map(publication => publication.view -> publication.done))
     val lacking = again.flatMap(publication => publication.done.join().map(publication -> _))
     started.synchronized(Option(started.get(spark.sparkContext)).foreach(_ --= all))
     if (lacking.nonEmpty) {

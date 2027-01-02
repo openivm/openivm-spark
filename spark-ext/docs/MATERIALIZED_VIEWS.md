@@ -360,9 +360,12 @@ written in the background. At the end of a run, call:
 WAIT FOR PUBLICATIONS;
 ```
 
-It waits for every publication of the driver, tries each that failed once more
-and fails if one failed again, with the names of the views. Without this
-statement a failure is only logged. In dbt, set the option in `on-run-start`
+It waits for every publication of the driver, publishes each view whose table
+is still behind, also from a driver that stopped,
+and fails if one failed again or still runs after an hour, with the names of
+the views. Without this statement a failure is only logged, and a session that
+ends early leaves the public table on its last complete version until the next
+refresh of the view. In dbt, set the option in `on-run-start`
 and make the statement the first `on-run-end` hook, which also runs after a
 model failed.
 
