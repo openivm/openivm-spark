@@ -1149,6 +1149,23 @@ other peer-sensitive functions, and `RANGE` frames stay as written, even when
 two functions share a named window. This does not rewrite existing views or
 change `AUTO` or `FULL`.
 
+Grouped `MAX_BY` calls can also share a winner. For example, consider
+`MAX_BY(old_value, CASE WHEN changed THEN event_date END)` and
+`MAX_BY(new_value, CASE WHEN changed THEN event_date END)` in one `GROUP BY`.
+When the date alone does not determine the result, STRICT can order both calls by
+`STRUCT(event_date, old_value, new_value)` and apply
+`FILTER (WHERE changed AND event_date IS NOT NULL)` to each. A tie returns the
+two values from **one** qualifying row, not the largest old and new values from
+different rows. A group with no qualifying non-null date returns NULL for both.
+EXPLAIN reports the shared order in `completed_grouped_orders`; the CREATE
+profile records `complete_grouped_order`.
+
+This completion requires direct, exactly orderable rank and value columns, a
+common guard and rank, and compatible grouped pickers. Different guards, mixed
+`MIN_BY`/`MAX_BY` directions, and lossy ordering types do not use this rule.
+They still need an independent determinism proof or are refused. Windowed
+`MAX_BY` is not changed by this grouped rule.
+
 Any remaining ambiguity is refused when its partition, grouping and ordering don't
 order its input rows totally. `RANK`, `DENSE_RANK`, `PERCENT_RANK`,
 `CUME_DIST`, aggregates over a `RANGE` frame or the whole partition, and
