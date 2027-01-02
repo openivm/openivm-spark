@@ -172,6 +172,20 @@ class SliceOverwriteCdfSpec extends IvmParitySpecBase("slice-overwrite-cdf") wit
     finally spark.conf.unset(ansi)
     sameBag(spark.table("sou_t"), spark.sql(query))
   }
+
+  it("keeps different aggregate demands separate across disjoint filters under ANSI") {
+    spark.sql("CREATE TABLE soa_src (kind INT, raw STRING) USING DELTA")
+    spark.sql("INSERT INTO soa_src VALUES (1, '7'), (2, 'bad')")
+    spark.sql("CREATE TABLE soa_t (value BIGINT) USING DELTA")
+    val query =
+      """WITH g AS (SELECT kind, SUM(CAST(raw AS INT)) AS s, COUNT(*) AS n FROM soa_src GROUP BY kind)
+        |SELECT s AS value FROM g WHERE kind = 1 UNION ALL SELECT n AS value FROM g WHERE kind = 2""".stripMargin
+    MvCommandHelper.withSessionConf(spark, Map(SQLConf.ANSI_ENABLED.key -> "true")) {
+      overwrite("soa_t", spark.sql(query), "true")
+      sameBag(spark.table("soa_t"), spark.sql("SELECT 7L AS value UNION ALL SELECT 1L AS value"))
+    }
+  }
+
   it("evaluates only the columns that readers of nested shared CTEs read") {
     spark.sql(
       "CREATE TABLE son_src USING DELTA AS SELECT id AS k, concat('v', CAST(id AS STRING)) AS v FROM range(100)"
