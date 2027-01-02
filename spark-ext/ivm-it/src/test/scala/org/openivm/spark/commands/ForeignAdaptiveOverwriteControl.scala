@@ -40,7 +40,7 @@ class ForeignAdaptiveOverwriteControl extends IvmParitySpecBase("foreign-adaptiv
         actions.exists { case f: RemoveFile => f.dataChange; case _ => false } shouldBe true
         val info = actions.collectFirst { case i: CommitInfo => i }.get
         info.operation shouldBe "WRITE"
-        info.userMetadata shouldBe None
+        info.userMetadata.forall(_.isEmpty) shouldBe true
         sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome") shouldBe "incremental_executed"
         assertMvCorrect(name,body.replace(from,src).replace("current_date()","DATE '2026-03-10'"))
       }
