@@ -153,7 +153,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
         renewed.allFiles.collect().toSet shouldBe actual.allFiles.collect().toSet
         renewed.deltaLog.checkpoint(renewed)
         val fs = renewed.deltaLog.logPath.getFileSystem(spark.sparkContext.hadoopConfiguration)
-        (0L until renewed.version).foreach { version =>
+        (0L until actual.version).foreach { version =>
           fs.delete(new Path(renewed.deltaLog.logPath, f"$version%020d.json"), false) shouldBe true
         }
         DeltaLog.clearCache()
