@@ -1581,6 +1581,10 @@ recovery decisions rather than bypassing those proofs. Change images and
 their intercept cascades retain the original bytes. Retained appends keep
 their existing decoder.
 
+When replay needs older Delta file metadata, changed paths travel as a
+distributed key set rather than as literals in Spark's filter. The replay
+still uses the file metadata from the recorded source version.
+
 For a deterministic projection over one non-skipping, unmanaged Delta input,
 refresh can replace the view in one commit when changed-file actions retire
 all of the previous snapshot or at least 90% by file bytes. It evaluates the
