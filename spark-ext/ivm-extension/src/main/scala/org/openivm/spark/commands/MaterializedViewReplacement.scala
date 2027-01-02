@@ -774,10 +774,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
                   "complete the pending publisher handoff with the original CREATE MATERIALIZED VIEW IF NOT EXISTS, then retry CREATE OR REPLACE to refresh"
                 )
               Some(cmd.copy(orReplace = false, ifNotExists = true))
-            // An owned view reads its inputs through a subscription that retains nothing of its own.
-            case Some(live)
-                if cmd.sourceOptions.nonEmpty ||
-                  live.properties.contains(DeltaSourcePolicy.Property) && OwnedInnerView.binding(live).isEmpty =>
+            case Some(live) if cmd.sourceOptions.nonEmpty || OwnedInnerView.subscribes(live) =>
               if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))
                 reject(
                   cmd.name,
@@ -858,7 +855,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
       MaterializedViewLifecycle.requireFeatureLevel(meta)
       // Check the definition first so this analysis can reuse the current statement's body plan.
       lazy val recordedQuery =
-        meta.properties.get(RestatementSettingsKey).map(_ => StatementSnapshots.analyzed(spark, cmd.originalQueryText))
+        meta.properties.get(RestatementSettingsKey).map { _ =>
+          StatementSnapshots
+            .analyzed(spark, OwnedInnerView.binding(meta).fold(cmd.originalQueryText)(_ => meta.querySql))
+        }
       lazy val settingsMatch = meta.properties.get(RestatementSettingsKey).exists { recorded =>
         FullSourceSnapshot.restatementSettingsMatch(spark, recorded, plans = recordedQuery.toSeq)
       }
@@ -884,7 +884,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       else if (observed.nonEmpty) declare(spark, cmd, approval, None, beforeKeyWrite, recordRefresh)
       else {
         lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
-          !meta.properties.contains(DeltaSourcePolicy.Property) &&
+          !OwnedInnerView.subscribes(meta) &&
           sameDefinition(spark, cmd, meta, declaring = true, recomputable = true, analyzedPlan = recordedQuery) &&
           settingsMatch
         // sameDefinition checked the live source types of this exact SQL. A different stored body (including an

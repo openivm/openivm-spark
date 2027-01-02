@@ -60,9 +60,7 @@ private[spark] object OwnedInnerLifecycle extends Logging {
   private[commands] def refuseDirect(spark: SparkSession, name: TableIdentifier, statement: String): Unit =
     if (!inside.get && hidden(name.table))
       MvCatalog.lookupForRelation(spark, name).flatMap(OwnedInnerView.owner).foreach { owner =>
-        refuse(
-          s"$statement ${sqlIdent(name)}: it is a part of ${sqlIdent(owner.name)}. Run the statement on that view."
-        )
+        refuse(s"$statement ${sqlIdent(name)}: it is a part of ${sqlIdent(owner.name)}. Use that view instead.")
       }
 
   /** Refuses a view `name` that reads the child of another view. */
@@ -136,10 +134,32 @@ private[spark] object OwnedInnerLifecycle extends Logging {
   }
 
   private def settle(spark: SparkSession, name: TableIdentifier, rows: Seq[MvMetadata]): Unit = {
+    val registered = for {
+      child <- rows
+      owner <- OwnedInnerView.owner(child)
+      if key(owner.name) == key(name)
+    } yield child -> owner
+    val folders = unregistered(spark, name, rows)
+    if (registered.nonEmpty || folders.nonEmpty)
+      current(spark, name).foreach { current =>
+        for ((child, owner) <- registered if !current(owner.generation))
+          quietly(Seq(child.name)) {
+            RefreshMutex.withLocks(mvLockKeys(spark, child.name, Some(child))) {
+              MaterializedViewLifecycle.dropOne(spark, child.name, child, UUID.randomUUID().toString)
+            }
+          }
+        for ((folder, tableId, owner) <- folders if !current(owner.generation))
+          quietly(Seq(name.copy(table = folder.getName)))(reclaim(spark, name, folder, tableId))
+      }
+  }
+
+  /** The generations of the children that `name` reads, or None while a stopped swap can still go either way. The table
+    * that serves the view names its child as well, also when OpenIVM's state is older than the table.
+    */
+  private def current(spark: SparkSession, name: TableIdentifier): Option[Set[String]] = {
     val row = MvCatalog.lookupForRelation(spark, name)
-    // A swap that stopped is recovered first, and can still go either way.
-    if (!row.exists(_.properties.contains(MaterializedViewReplacement.JournalKey))) {
-      // The table that serves the view names its child as well, also when OpenIVM's state is older than the table.
+    if (row.exists(_.properties.contains(MaterializedViewReplacement.JournalKey))) None
+    else {
       val served = Seq(dataTableId(name), name)
         .flatMap(SessionCatalogLookup.tableMetadata(spark, _))
         .filterNot(_.tableType == CatalogTableType.VIEW)
@@ -150,27 +170,15 @@ private[spark] object OwnedInnerLifecycle extends Logging {
           ._2
           .get(OwnedInnerView.GenerationProperty)
       }
-      val current = (row.flatMap(OwnedInnerView.binding).map(_.owner.generation) ++ tables).toSet
-      def stale(owner: OwnedInnerView.Owner) = key(owner.name) == key(name) && !current(owner.generation)
-
-      rows.filter(OwnedInnerView.owner(_).exists(stale)).foreach { child =>
-        quietly(Seq(child.name)) {
-          RefreshMutex.withLocks(mvLockKeys(spark, child.name, Some(child))) {
-            MaterializedViewLifecycle.dropOne(spark, child.name, child, UUID.randomUUID().toString)
-          }
-        }
-      }
-      unregistered(spark, name).foreach { case (folder, id, owner) =>
-        if (stale(owner) && !MvCatalog.list(spark).exists(meta => new Path(meta.location).getName == folder.getName))
-          quietly(Seq(name.copy(table = folder.getName)))(reclaim(spark, name, folder, id))
-      }
+      Some((row.flatMap(OwnedInnerView.binding).map(_.owner.generation) ++ tables).toSet)
     }
   }
 
-  // The tables in the folder of `name` that say they belong to one of its children.
+  // The tables beside `name`'s that say they belong to one of its children, and that no row of `rows` registers.
   private def unregistered(
       spark: SparkSession,
-      name: TableIdentifier
+      name: TableIdentifier,
+      rows: Seq[MvMetadata]
   ): Seq[(Path, String, OwnedInnerView.Owner)] = {
     val folder = new Path(mvLocation(spark, name)).getParent
     val children = foundBy(spark).folders.computeIfAbsent(
@@ -180,11 +188,15 @@ private[spark] object OwnedInnerLifecycle extends Logging {
         if (!fs.exists(folder)) Nil else fs.listStatus(folder).toSeq.map(_.getPath).filter(path => hidden(path.getName))
       }
     )
+    val known = rows.map(row => new Path(row.location).getName).toSet
     for {
       path             <- children
+      // Only the record in the table decides whose it is. The name spares reading the children of other views.
+      if path.getName.toLowerCase(Locale.ROOT).startsWith(name.table.toLowerCase(Locale.ROOT)) && !known(path.getName)
       (id, properties) <- deltaIdentityAt(spark, path.toString)
       tableId          <- id
       owner            <- OwnedInnerView.owner(properties)
+      if key(owner.name) == key(name)
     } yield (path, tableId, owner)
   }
 

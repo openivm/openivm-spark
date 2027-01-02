@@ -65,6 +65,10 @@ private[commands] object OwnedInnerView {
     }
   }
 
+  /** Whether the SQL of `meta` subscribes to Delta inputs. An owned view does so only inside, and retains nothing. */
+  def subscribes(meta: MvMetadata): Boolean =
+    meta.properties.contains(DeltaSourcePolicy.Property) && binding(meta).isEmpty
+
   def owner(meta: MvMetadata): Option[Owner] = owner(meta.properties)
 
   def owner(properties: Map[String, String]): Option[Owner] =

@@ -5769,9 +5769,9 @@ case class CreateMaterializedViewCommand(
           MaterializedViewReplacement.admit(spark, this, meta, lockedReplacedPath, readerRebuild)
         )
       case Some(meta) if ifNotExists =>
-        if (sourceOptions.nonEmpty || meta.properties.contains(DeltaSourcePolicy.Property)) {
+        if (sourceOptions.nonEmpty || OwnedInnerView.subscribes(meta)) {
           require(
-            sourceOptions.nonEmpty && meta.properties.contains(DeltaSourcePolicy.Property),
+            sourceOptions.nonEmpty && OwnedInnerView.subscribes(meta),
             "Existing Delta input policy differs from CREATE IF NOT EXISTS"
           )
           val live                     = StatementSnapshots.plan(spark, originalQueryText)
