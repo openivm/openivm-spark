@@ -738,13 +738,15 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     assertMvCorrect(out, query)
   }
 
-  it("reconciles mixed raw and normalized copies before a legacy text delete") {
+  it("reconciles mixed raw and normalized copies after backing maintenance and before a legacy text delete") {
     val out   = "pub_mixed_text_out"
     val view  = "pub_mixed_text_mv"
     val query = "SELECT v FROM pub_mixed_text_src"
     sql(s"CREATE TABLE pub_mixed_text_src (k INT,v STRING) USING DELTA TBLPROPERTIES ($cdfTblProps)")
     sql("INSERT INTO pub_mixed_text_src VALUES (1,CAST(X'80' AS STRING)),(2,CAST(X'80' AS STRING))")
-    sql(publish(view, out, query))
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.files.maxRecordsPerFile" -> "1")) {
+      sql(publish(view, out, query))
+    }
     sql(
       s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true','delta.enableDeletionVectors'='false')"
     )
@@ -757,6 +759,20 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
       )
     )
     txn.commit(PublishedTable.replace(txn, legacy), DeltaOperations.Write(SaveMode.Overwrite))
+    val legacyHead = head(out)
+    val backing    = DeltaLog.forTable(spark, new Path(meta(view).location))
+    val oldBacking = backing.update()
+    sql(s"OPTIMIZE delta.`${meta(view).location}`").collect()
+    val compacted = backing.update()
+    compacted.version should be > oldBacking.version
+    backing.checkpoint(compacted)
+    refreshMv(view)
+    val maintained = head(out)
+    maintained.version shouldBe legacyHead.version + 1L
+    maintained.allFiles.collect().toSet shouldBe legacyHead.allFiles.collect().toSet
+    maintained.deltaLog.getChanges(maintained.version).next()._2.collectFirst { case info: CommitInfo =>
+      info.userMetadata.exists(_.contains(";text=exact-v1"))
+    } shouldBe Some(false)
     sql("DELETE FROM pub_mixed_text_src WHERE k=1")
     MvCommandHelper.withSessionConf(spark, Map(DeltaSQLConf.DELTA_USER_METADATA.key -> "run-42"))(refreshMv(view))
     assertMvCorrect(out, query)
