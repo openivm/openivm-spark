@@ -7,8 +7,11 @@ import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{IsNull, LessThan, Literal, Or}
+import org.apache.spark.sql.execution.QueryExecution
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.functions.{col, lit, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -28,19 +31,34 @@ class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") 
   )
 
   private def peakTasks(run: => Unit): Long = {
-    val peak = new AtomicLong()
+    val peak        = new AtomicLong()
+    val cachedDiffs = new AtomicLong()
     val listener = new SparkListener {
       override def onStageCompleted(event: SparkListenerStageCompleted): Unit =
         peak.updateAndGet(previous => math.max(previous, event.stageInfo.numTasks.toLong))
     }
+    val queries = new QueryExecutionListener {
+      override def onSuccess(name: String, execution: QueryExecution, durationNs: Long): Unit =
+        execution.withCachedData.foreach {
+          case relation: InMemoryRelation if relation.output.exists(_.name.startsWith("openivm_diff_")) =>
+            cachedDiffs.incrementAndGet()
+          case _ =>
+        }
+      override def onFailure(name: String, execution: QueryExecution, error: Exception): Unit = ()
+    }
     val sc = spark.sparkContext
     OpenIvmCostCountBus.drain(sc)
     sc.addSparkListener(listener)
+    spark.listenerManager.register(queries)
     try {
       run
       OpenIvmCostCountBus.drain(sc)
+      cachedDiffs.get() shouldBe 0L
       peak.get()
-    } finally sc.removeSparkListener(listener)
+    } finally {
+      spark.listenerManager.unregister(queries)
+      sc.removeSparkListener(listener)
+    }
   }
 
   private def same(actual: DataFrame, expected: DataFrame): Unit = {
