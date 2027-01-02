@@ -14388,6 +14388,12 @@ case class RefreshMaterializedViewCommand(
             )
           )
         decisionReason = Some(reason)
+        val inputSnapshotRecovery = reason == "cdf_rebaseline" && propagation.mode == ChangeFeedMode.Cdf &&
+          !meta.properties.contains(DeltaSourcePolicy.Property) && stateLag.isEmpty &&
+          !staticSettingsChanged && !sqlSettingsChanged && preparedSourceAdvance.isEmpty && policyChange.isEmpty &&
+          layoutBatches.isEmpty && wrapperResets.isEmpty && checkedCdf.reasons.nonEmpty &&
+          cdfRebaselineReasons == checkedCdf.reasons &&
+          checkedCdf.reasons.values.forall(_.startsWith("cdf_change_data_unavailable"))
         // A recompute publishes the snapshots it captured, which its commits do not record (#389).
         adoptablePublication = false
         val strictRepair =
@@ -14416,7 +14422,7 @@ case class RefreshMaterializedViewCommand(
         // exact whatever routed the refresh here.
         if (
           meta.refreshPolicy == RefreshPolicy.IncrementalStrict && !initializingPolicy && strictRepair.isEmpty &&
-          (meta.refreshType != RefreshTypeCode.ClockWindowRecompute || reason == MvStateLag.HistoryChanged)
+          !inputSnapshotRecovery && (meta.refreshType != RefreshTypeCode.ClockWindowRecompute || reason == MvStateLag.HistoryChanged)
         ) {
           emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
           if (reason == MvStateLag.HistoryChanged) throw MvStateLag.rewritten(sqlIdent(name))
@@ -14761,7 +14767,7 @@ case class RefreshMaterializedViewCommand(
           lazy val stored = head.metadata.schema
           lazy val plan   = rows.queryExecution.analyzed
           if (
-            !(forcedFull || initializingPolicy) || propagation.mode != ChangeFeedMode.Cdf ||
+            !(forcedFull || initializingPolicy || inputSnapshotRecovery) || propagation.mode != ChangeFeedMode.Cdf ||
             !CDCReader.isCDCEnabledOnTable(head.metadata, spark) || !RecomputeDiff.supports(stored) ||
             SnapshotFacts.bytes(head) > MaxDifferenceBytes ||
             rows.schema.map(f => f.name -> f.dataType).toSet != stored.map(f => f.name -> f.dataType).toSet ||
