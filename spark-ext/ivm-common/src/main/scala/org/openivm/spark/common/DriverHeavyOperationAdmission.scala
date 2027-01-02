@@ -78,15 +78,20 @@ object DriverHeavyOperationAdmission {
 
   private val states: java.util.Map[String, State] =
     Collections.synchronizedMap(new java.util.HashMap[String, State]())
+  private val admitted = new ThreadLocal[Set[String]] {
+    override def initialValue(): Set[String] = Set.empty
+  }
 
   def withPermit[A](spark: SparkSession, operation: String)(body: => A): A = {
     if (!FeatureGate.driverAdmissionEnabled(spark)) return body
-    val max       = FeatureGate.driverAdmissionMaxConcurrent(spark)
-    val threshold = FeatureGate.driverAdmissionMinHeapHeadroomBytes(spark)
     val appId = Option(spark.sparkContext.applicationId)
       .filter(_.nonEmpty)
       .getOrElse("local")
-    val key = s"$appId:$max:$threshold"
+    val previous = admitted.get()
+    if (previous(appId)) return body
+    val max       = FeatureGate.driverAdmissionMaxConcurrent(spark)
+    val threshold = FeatureGate.driverAdmissionMinHeapHeadroomBytes(spark)
+    val key       = s"$appId:$max:$threshold"
     val state = states.synchronized {
       val existing = states.get(key)
       if (existing != null) existing
@@ -96,6 +101,10 @@ object DriverHeavyOperationAdmission {
         created
       }
     }
-    state.withPermit(operation)(body)
+    state.withPermit(operation) {
+      admitted.set(previous + appId)
+      try body
+      finally if (previous.isEmpty) admitted.remove() else admitted.set(previous)
+    }
   }
 }
