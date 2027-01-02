@@ -3,12 +3,12 @@ package org.openivm.spark.commands
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 
-import org.apache.spark.{OpenIvmCostCountBus, TaskContext}
+import org.apache.spark.{OpenIvmCancellationGate, OpenIvmCostCountBus, TaskContext}
 import org.apache.spark.scheduler.{
   SparkListener,
   SparkListenerEvent,
-  SparkListenerJobEnd,
   SparkListenerJobStart,
+  SparkListenerStageCompleted,
   SparkListenerStageSubmitted
 }
 import org.apache.spark.sql.{DataFrame, Row}
@@ -17,7 +17,7 @@ import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.collection.mutable
-import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration._
 import scala.util.Try
 
@@ -161,17 +161,27 @@ class RowExistenceSpec extends IvmParitySpecBase("row-existence") with CdfMode {
 
   it("ends a cancelled shuffle job before SQL cleanup without retrying a concurrent query") {
     import org.apache.spark.sql.functions.{spark_partition_id, udf}
-    val context  = spark.sparkContext
-    val jobs     = mutable.Map.empty[Int, Long]
-    val events   = mutable.ArrayBuffer.empty[(String, Long)]
-    val attempts = mutable.ArrayBuffer.empty[Int]
+    val context    = spark.sparkContext
+    val executions = mutable.Map.empty[Int, Long]
+    val cancelled  = Promise[(Long, Int, String)]()
+    val events     = mutable.ArrayBuffer.empty[(String, Long)]
+    val attempts   = mutable.ArrayBuffer.empty[Int]
+    val gate       = new OpenIvmCancellationGate
+    context.register(gate)
     val listener = new SparkListener {
       override def onJobStart(event: SparkListenerJobStart): Unit =
         Option(event.properties.getProperty("spark.sql.execution.id")).foreach { id =>
-          jobs.synchronized(jobs(event.jobId) = id.toLong)
+          executions.synchronized(executions(event.stageIds.max) = id.toLong)
         }
-      override def onJobEnd(event: SparkListenerJobEnd): Unit =
-        jobs.synchronized(jobs.get(event.jobId)).foreach(id => events.synchronized(events += "job" -> id))
+      // Spark wakes JobWaiter before posting JobEnd, but after posting the cancelled StageCompleted.
+      override def onStageCompleted(event: SparkListenerStageCompleted): Unit =
+        event.stageInfo.failureReason.foreach { reason =>
+          val stage = event.stageInfo.stageId
+          executions.synchronized(executions.get(stage)).foreach { id =>
+            events.synchronized(events += "stage" -> stage.toLong)
+            cancelled.trySuccess((id, stage, reason))
+          }
+        }
       override def onStageSubmitted(event: SparkListenerStageSubmitted): Unit =
         attempts.synchronized(attempts += event.stageInfo.attemptNumber())
       override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
@@ -192,6 +202,7 @@ class RowExistenceSpec extends IvmParitySpecBase("row-existence") with CdfMode {
         false
       } else if (partition == 1) {
         require(RowExistenceSpec.shuffleWaiting.await(30L, TimeUnit.SECONDS), "Shuffle sibling never started")
+        gate.add(1)
         true
       } else false
     }).asNondeterministic()
@@ -201,18 +212,27 @@ class RowExistenceSpec extends IvmParitySpecBase("row-existence") with CdfMode {
     val concurrent = Future(peer.count())(ExecutionContext.global)
     try {
       RowExistenceSpec.peerStarted.await(30L, TimeUnit.SECONDS) shouldBe true
-      ClockedCdf.nonEmpty(probe) shouldBe true
+      val returned = new CountDownLatch(1)
+      val result = Future {
+        try ClockedCdf.nonEmpty(probe)
+        finally returned.countDown()
+      }(ExecutionContext.global)
+      gate.holdCancellation(context, returned)
+      Await.result(result, 30.seconds) shouldBe true
+      val (executionId, stageId, reason) = Await.result(cancelled.future, 30.seconds)
+      reason should include regex "(?i)cancel"
       RowExistenceSpec.peerRelease.countDown()
       Await.result(concurrent, 30.seconds) shouldBe 64L
       OpenIvmCostCountBus.drain(context)
       attempts.synchronized(attempts.toVector).forall(_ == 0) shouldBe true
       val observed = events.synchronized(events.toVector)
-      jobs.synchronized(jobs.values.toSet).foreach { id =>
-        val end = observed.indexOf("sql" -> id)
-        end should be >= 0
-        observed.lastIndexOf("job" -> id) should be < end
-      }
+      val end      = observed.indexOf("sql" -> executionId)
+      val stageEnd = observed.indexOf("stage" -> stageId.toLong)
+      end should be >= 0
+      stageEnd should be >= 0
+      stageEnd should be < end
     } finally {
+      gate.release()
       RowExistenceSpec.peerRelease.countDown()
       context.removeSparkListener(listener)
     }
