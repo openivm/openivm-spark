@@ -587,6 +587,11 @@ object FeatureGate {
     */
   val RepairLimitMinMsKey: String = "spark.openivm.refresh.repairLimit.minMs"
 
+  /** Overwrite a view with its definition's rows where that took less time than refreshing it, and the views behind it
+    * with it. Read from the session conf. Default OFF.
+    */
+  val CostGuardRebuildKey: String = "spark.openivm.refresh.costGuard.rebuild"
+
   /** Emit the running-window suffix-extend refresh for cumulative
     * `SUM/MIN/MAX/COUNT/AVG OVER (PARTITION BY k ORDER BY d)` WINDOW MVs on a
     * proven insert-only batch: affected partitions whose new rows sort strictly
@@ -1251,6 +1256,12 @@ object FeatureGate {
 
   def maintainedReadsMinLoadMs(spark: SparkSession): Long =
     spark.conf.getOption(MaintainedReadsMinLoadMsKey).fold(30000L)(_.trim.toLong)
+
+  def costGuardRebuildEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(CostGuardRebuildKey)
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(CostGuardRebuildKey))
+      .exists(_.trim.equalsIgnoreCase("true"))
 
   def repairLimitMinMs(spark: SparkSession): Long =
     spark.conf.getOption(RepairLimitMinMsKey).fold(3000L)(_.trim.toLong)

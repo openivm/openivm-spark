@@ -968,7 +968,8 @@ private[commands] object DeltaInputRefresh extends Logging {
       schemaDrift: (SourceFingerprint.Verdict, Option[String]) => Throwable,
       reviewed: Option[ReviewedCut],
       resume: Boolean = false,
-      fullSample: Boolean = false
+      fullSample: Boolean = false,
+      whole: Boolean = false
   ): Result =
     try
       refresh(
@@ -984,7 +985,8 @@ private[commands] object DeltaInputRefresh extends Logging {
         schemaDrift,
         reviewed,
         resume,
-        fullSample
+        fullSample,
+        whole
       )
     catch {
       case change: DeltaSourceChanges.ReadContractChange if change.subscription.isEmpty =>
@@ -1138,7 +1140,8 @@ private[commands] object DeltaInputRefresh extends Logging {
       schemaDrift: (SourceFingerprint.Verdict, Option[String]) => Throwable,
       reviewed: Option[ReviewedCut],
       resume: Boolean,
-      fullSample: Boolean
+      fullSample: Boolean,
+      whole: Boolean
   ): Result = {
     val view                     = metaName(meta.name)
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
@@ -1769,30 +1772,34 @@ private[commands] object DeltaInputRefresh extends Logging {
             .mode("overwrite")
             .option("partitionOverwriteMode", "static")
             .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
-          if (!cut.projectionOverwrite) writer.option("replaceWhere", "true")
-          writer.save(meta.location)
+          if (!cut.projectionOverwrite && !(whole && RefreshCostGuard.overwritable(snapshot)))
+            writer.option("replaceWhere", "true")
+          if (whole) RefreshCostGuard.sized(rows, snapshot)(writer.save(meta.location))
+          else writer.save(meta.location)
           scanned().foreach(n => profile.appendStep(AnyRowsLimit.ScanStep, n.toString, 0L))
         }
       )
     }
-    val costFull = RefreshCostGuard.configured(spark) && !cut.preserveTarget && !cut.overwrite && !netZero &&
-      cut.active.nonEmpty && cut.replaced.isEmpty && cut.recoveryReason.isEmpty && !resume &&
-      program.plan.reason == CalendarRanking.Reason &&
-      // A single append across a date boundary can expire whole partitions without staging keys.
-      !(cut.insertOnly && cut.active.size == 1 && !program.plan.unchanged(previous)) &&
-      RefreshCostGuard.chooseFull(
-        spark,
-        meta,
-        profile,
-        cut.pinned.sources.map { source =>
-          val log = cut.pinned.verifiedLog(spark, source)
-          StatementSnapshots.at(log, source.version)
-        },
-        snapshot,
-        cut.active.size,
-        MvCommandHelper.provenTerminalMv(Some(inventory), Set(view), meta.name.identifier)
-      )
+    val guarded = whole && DeltaInputs.holdsHistory(cut.encoded)
+    val costFull = (guarded || RefreshCostGuard.configured(spark)) && !cut.preserveTarget && !cut.overwrite &&
+      !netZero && cut.active.nonEmpty && cut.replaced.isEmpty && cut.recoveryReason.isEmpty && !resume && (guarded ||
+        program.plan.reason == CalendarRanking.Reason &&
+        // A single append across a date boundary can expire whole partitions without staging keys.
+        !(cut.insertOnly && cut.active.size == 1 && !program.plan.unchanged(previous)) &&
+        RefreshCostGuard.chooseFull(
+          spark,
+          meta,
+          profile,
+          cut.pinned.sources.map { source =>
+            val log = cut.pinned.verifiedLog(spark, source)
+            StatementSnapshots.at(log, source.version)
+          },
+          snapshot,
+          cut.active.size,
+          MvCommandHelper.provenTerminalMv(Some(inventory), Set(view), meta.name.identifier)
+        ))
     if (costFull) cut = cut.copy(overwrite = true, recoveryReason = Some(RefreshCostGuard.Reason))
+    val planning = System.nanoTime()
     val instruction =
       if (cut.preserveTarget) ClockedCdf.Unchanged
       else if (cut.overwrite || (fullSample && !skipping)) fullRecompute(cut)
@@ -1936,13 +1943,20 @@ private[commands] object DeltaInputRefresh extends Logging {
           else if (after.version == base && cut.active.nonEmpty && program.plan.unchanged(previous))
             "cdf_net_zero_skip"       -> None
           else "incremental_executed" -> Some(update.step)
+        val times =
+          if (!FeatureGate.costGuardRebuildEnabled(spark)) Map.empty
+          else if (costFull)
+            RefreshCostGuard.rebuilt(spark, meta, (System.nanoTime() - planning) / 1000000L, after.version)
+          else if (cut.overwrite || cut.projectionOverwrite) Map.empty
+          else RepairLimit.measured(spark, meta, whole = false, planning, profile)
+        val timed = meta.copy(properties = meta.properties ++ times)
         val nextMeta =
           if (program.plan.isInstanceOf[ClockWindow.Recompute] && FeatureGate.clockWindowRegionProofEnabled(spark))
-            meta.copy(properties =
-              meta.properties ++
+            timed.copy(properties =
+              timed.properties ++
                 ExactTextCdf.clockWindowRows(spark, meta, tableId, after.version, clock, program.definition)
             )
-          else meta
+          else timed
         result(spark, nextMeta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
     }
     exact.foreach(_.remember(completed.meta.lastVersion))

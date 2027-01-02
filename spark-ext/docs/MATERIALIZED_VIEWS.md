@@ -351,7 +351,30 @@ including compensation for skipped commits, not the current physical rows.
 A single insert-only batch across a calendar boundary stays incremental so
 the ranking plan can prove a new day and expire old partitions directly.
 For non-vector targets, partitioning by the visible date at creation avoids copying survivors.
-The guard never overrides `INCREMENTAL` or `INCREMENTAL STRICT`.
+The ratio never overrides `INCREMENTAL` or `INCREMENTAL STRICT`.
+
+`spark.openivm.refresh.costGuard.rebuild` (default `false`) lets a refresh in CDF
+mode, without an `EXPECT` clause, choose by the times that earlier loads and
+refreshes took on a cluster of the same size, under every incremental policy.
+Where loading the view and a quarter took less time than refreshing it, a refresh
+computes the view and overwrites it in one commit, as `REFRESH ... FULL` does. A
+rebuilt view reports every row as changed, so the next refresh of each view that
+reads it rebuilds that view too. A view is therefore only rebuilt where this takes
+less time than refreshing along every chain of views behind it. A view whose
+inputs did not change is never rebuilt.
+The refresh reports `full_refresh_executed` with reason `refresh_cost_guard`.
+Each rebuild takes a twentieth off the recorded refresh time, so a later refresh
+tries the incremental way again and measures it. A view over
+[Delta inputs](#relation-local-delta-inputs) is computed from the changes it
+accepted, so commits it skips stay skipped.
+
+The ordinary refresh decides, and under `INCREMENTAL STRICT` may refuse, where the
+SQL settings the rows depend on changed, where the session skips missing or corrupt
+files, where an input was replaced or altered since the last refresh, and where the
+view's own table is not at the version that refresh recorded. The setting does not admit a definition that `INCREMENTAL
+STRICT` refuses at CREATE either. A rebuild that fails leaves the view as it was:
+the same statement then refreshes it, and this engine build does not rebuild that
+view again.
 
 For a skip-listed calendar ranking, `calendar_window_new_day` also supports a
 binary STRING partition key projected as `CAST(day AS INT)`, with a moving

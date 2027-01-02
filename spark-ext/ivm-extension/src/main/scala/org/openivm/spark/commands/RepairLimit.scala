@@ -194,6 +194,18 @@ private[commands] object RepairLimit {
 
     def limitMs: Option[Long] = compute.filter(_ => enabled).filter(_ >= minMs)
 
+    /** What writing the view took when it was last refreshed, the cheaper way where both were measured. */
+    def refreshMs: Option[Long] = (repair ++ computed).reduceOption(_ min _).filter(_ >= minMs)
+
+    /** What is recorded once the view was rebuilt in `ms` instead. Each time takes a twentieth off what a refresh took,
+      * so that a later one tries it again.
+      */
+    def rebuilt(ms: Long): Map[String, String] =
+      Map(RecomputeDiff.LoadMsProperty -> ms.toString, ClusterProperty -> current) ++
+        Seq(RepairMsProperty -> repair, ComputeMsProperty -> computed).collect { case (key, Some(took)) =>
+          key -> recorded(took - took / 20, current)
+        }
+
     // A view created by an older engine or on another cluster. A wrong estimate costs one refresh time, which then
     // records what computing the view takes.
     private def estimate: Option[Long] = load.orElse {

@@ -9170,7 +9170,9 @@ case class RefreshMaterializedViewCommand(
     // ALTER tries an ordinary refresh before its rebuild. Both attempts require retained input history.
     explicitResume: Boolean = false,
     declaration: Option[CreateMaterializedViewCommand] = None,
-    onCompleted: Option[MaterializedViewCommandResult => Unit] = None
+    onCompleted: Option[MaterializedViewCommandResult => Unit] = None,
+    // Once the cost guard has decided: whether to compute a view over Delta input subscriptions whole.
+    whole: Option[Boolean] = None
 ) extends LeafRunnableCommand {
 
   require(expectedTableId.isEmpty || expectedQueryHash.isDefined, "A table ID pin requires an expected query hash")
@@ -9216,6 +9218,7 @@ case class RefreshMaterializedViewCommand(
     catch {
       case NonFatal(refused) if ResumeMaterializedViewInputsCommand.rebaselines(refused) && resumable.exists(_()) =>
         copy(reconciled = Some(DeltaInputRefresh.Resumed), resumeInputs = true).run(spark)
+      case RefreshCostGuard.GaveUp if !full && whole.isEmpty => copy(whole = Some(false)).run(spark)
     }
   }
 
@@ -9245,6 +9248,17 @@ case class RefreshMaterializedViewCommand(
         s"Unset $txnAppId and $txnVersion before refreshing a materialized view: " +
           "Delta can skip writes to the view or its catalog."
       )
+    val ordinary = !full && whole.isEmpty && reconciled.isEmpty && !resumeInputs && !explicitResume &&
+      policyChange.isEmpty && sourceVersionAdvance.isEmpty && declaration.isEmpty && expectedQueryHash.isEmpty
+    (if (ordinary) RefreshCostGuard.rebuilds(spark, name) else None) match {
+      case None => ()
+      case Some(view) =>
+        val rebuild =
+          if (view.properties.contains(DeltaSourcePolicy.Property)) copy(whole = Some(true))
+          else copy(full = true, reconciled = Some(RefreshCostGuard.Reason))
+        try return rebuild.run(spark)
+        catch { case failed if RefreshCostGuard.givesUp(spark, name, failed) => throw RefreshCostGuard.GaveUp }
+    }
     DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
       org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext) {
         MvCommandHelper.withPreciseTimestampWrites(spark) { writer =>
@@ -9617,7 +9631,7 @@ case class RefreshMaterializedViewCommand(
             name,
             declaration = None,
             refreshId = id,
-            rebuild = full || resumeInputs || policyChange.nonEmpty,
+            rebuild = full || whole.contains(true) || resumeInputs || policyChange.nonEmpty,
             expected = Some(expected)
           )
         }
@@ -11236,7 +11250,8 @@ case class RefreshMaterializedViewCommand(
               subscriptionDrift,
               reviewedCut,
               resumeInputs,
-              fullSample = full && AnyRowsLimit.recorded(meta)
+              fullSample = full && AnyRowsLimit.recorded(meta),
+              whole = whole.contains(true)
             )
           catch {
             case refused: DeltaInputRefresh.UnprovenTarget =>
@@ -13207,6 +13222,7 @@ case class RefreshMaterializedViewCommand(
 
       var policyLayoutChanged      = false
       var policyBaselineProperties = Map.empty[String, String]
+      var rebuiltMs                = Option.empty[Long]
       // When the refresh chose to repair the view's keys, whichever writer does it. Publication records what it took.
       var repairStarted            = Option.empty[Long]
       var sumsRound                = false
@@ -13330,6 +13346,7 @@ case class RefreshMaterializedViewCommand(
           RefreshPolicyTransition.wrapper(previous) != RefreshPolicyTransition.wrapper(cleanupMeta)
         )
           policyBaselineProperties += RefreshPolicyTransition.WrapperVersionKey -> dataVersion.toString
+        rebuiltMs.foreach(ms => policyBaselineProperties ++= RefreshCostGuard.rebuilt(spark, meta, ms, dataVersion))
         // This version holds the clock-window view's rows at the instant the refresh records, for the next one (#597).
         clockWindowState.foreach { case (clock, definition) =>
           policyBaselineProperties ++=
@@ -14088,7 +14105,17 @@ case class RefreshMaterializedViewCommand(
           .filter(p => p.plan.isInstanceOf[ClockWindow.Recompute] && FeatureGate.clockWindowRegionProofEnabled(spark))
           .flatMap(p => p.state.get(ClockedCdf.Property).map(_ -> p.definition))
 
+      // Settings that no longer hold, and views whose readers decode text, stay with the ordinary refresh.
+      lazy val guardHolds = !staticSettingsChanged && (
+        if (clocked)
+          clockedProgram.exists(program =>
+            Try(program.previous(meta.properties)).isSuccess && !LatestDistinctSnapshot.textOutput(program.plan)
+          )
+        else WindowPartitionKeys.SettingsKeys.exists(meta.properties.contains) && settingsDrift.isEmpty
+      )
+
       def executeFull(reason: String): Seq[Row] = {
+        if (full && reason == RefreshCostGuard.Reason && !guardHolds) throw RefreshCostGuard.GaveUp
         // This recompute would read an advance's pinned sources at their previous versions while the advance publishes
         // the new ones.
         if (preparedSourceAdvance.nonEmpty && MvCommandHelper.LookupRecomputeReasons(reason))
@@ -14745,6 +14772,8 @@ case class RefreshMaterializedViewCommand(
           beginPinnedGuardBeforeMutation()
           preparedSourceAdvance.foreach { advance => advance.trackPath(cascadePath); advance.begin(spark, meta) }
           val fullRefreshClockMicros = EvaluationClock.now()
+          val writing                = System.nanoTime()
+          val guarded                = full && reason == RefreshCostGuard.Reason
           CommandLocalState.withDmlBypass {
             assembled.statements.foreach { writerLog =>
               val kind     = RefreshPerf.classify(writerLog, "")
@@ -14833,14 +14862,17 @@ case class RefreshMaterializedViewCommand(
                             else {
                               if (schemaChange) writer.option("overwriteSchema", "true")
                               else {
-                                writer.option("replaceWhere", "true")
+                                if (guarded && RefreshCostGuard.overwritable(fullRefreshTargetHead))
+                                  writer.option("partitionOverwriteMode", "static")
+                                else writer.option("replaceWhere", "true")
                                 if (propagation.mode == ChangeFeedMode.Cdf)
                                   writer.option(
                                     "userMetadata",
                                     DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit)
                                   )
                               }
-                              writer.save(meta.location)
+                              if (guarded) RefreshCostGuard.sized(df, fullRefreshTargetHead)(writer.save(meta.location))
+                              else writer.save(meta.location)
                             }
                             policyLayoutChanged = schemaChange
                             sqlLog.recordExecutedStatement(fullRefreshSql)
@@ -14871,6 +14903,7 @@ case class RefreshMaterializedViewCommand(
               stmtCounter += 1
             }
           }
+          if (guarded) rebuiltMs = Some((System.nanoTime() - writing) / 1000000L)
           // Authoritative post-apply pinned-identity gate: immediately after the
           // final source-consuming MV write (the recompute INSERT OVERWRITE) and
           // BEFORE the cascade write, staging record, markConsumed, watermark, and

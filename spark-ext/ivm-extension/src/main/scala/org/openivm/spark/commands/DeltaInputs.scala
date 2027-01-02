@@ -970,9 +970,14 @@ private[commands] object DeltaInputs extends Logging {
           s"DROP MATERIALIZED VIEW $view and CREATE it again to restart from the current snapshots."
       )
 
+  /** Whether the inputs as `encoded` records them still give every row their view accepted. Otherwise only the view
+    * has some of them.
+    */
+  def holdsHistory(encoded: String): Boolean =
+    !readCut(encoded).get("sources").elements().asScala.exists(_.path("accepted_source").asText() == ViewRows)
+
   def requireHistory(view: String, encoded: String): Unit =
-    if (readCut(encoded).get("sources").elements().asScala.exists(_.path("accepted_source").asText() == ViewRows))
-      throw new HistoryInView(view)
+    if (!holdsHistory(encoded)) throw new HistoryInView(view)
 
   def markHistory(encoded: String): String = {
     val state   = readCut(encoded)
