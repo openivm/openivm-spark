@@ -47,4 +47,36 @@ class RemoteCallBudgetSpec extends IvmParitySpecBase("remote-call-budget") with 
       plans should be <= 5
     }
   }
+
+  it("bounds the post-query calls of an unchanged source-free publication") {
+    val session = spark.newSession()
+    val tables  = s"$warehouseDir/Tables"
+    session.conf.set("spark.openivm.managedTablesRoot", tables)
+    FabricLakehouseCatalog.schema(session, "rcbp", Some(tables))
+    session
+      .sql(
+        "CREATE MATERIALIZED VIEW rcbp.rcbp_mv TBLPROPERTIES ('openivm.publish.table'='rcbp_public') " +
+          "AS SELECT 1 AS k, 'constant' AS v"
+      )
+      .collect()
+    session.sql("REFRESH MATERIALIZED VIEW rcbp.rcbp_mv").collect()
+    val (_, events) = RemoteCallCounts.during(session.sql("REFRESH MATERIALIZED VIEW rcbp.rcbp_mv").collect())
+    events should not be empty
+    val rows = RefreshProfileCatalog.scanAll(session)
+    rows.exists(r => r.viewName.endsWith("rcbp_mv") && r.stepName == "publish") shouldBe true
+    val steps = RemoteCallCounts.bySteps(events, rows, "rcbp_mv")
+    val afterQuery =
+      Set("gc_prepare", "state_backup", "state_backup_enqueue", "gc_collect", "after_query_span", "(end)") ++
+        steps.keySet.filter(_.startsWith("publish"))
+    val (lookups, plans) = calls(steps, afterQuery)
+    withClue(s"publication lookups=$lookups plans=$plans; by step ${steps.toSeq.sortBy(_._1).mkString(", ")}; ") {
+      lookups should be > 0
+      lookups should be <= 5
+      plans should be <= 1
+    }
+    val actual   = session.table("rcbp.rcbp_public")
+    val expected = session.sql("SELECT 1 AS k, 'constant' AS v")
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
+  }
 }
