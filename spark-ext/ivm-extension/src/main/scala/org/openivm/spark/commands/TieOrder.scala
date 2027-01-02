@@ -356,6 +356,25 @@ private[commands] object TieOrder {
       else s"in GROUP BY ${aggregate.groupingExpressions.map(text(_)).mkString(", ")}"
     val calls = mutable.LinkedHashMap.empty[AggregateExpression, String]
     aggregate.aggregateExpressions.foreach(named => orderDependent(named).foreach(calls.getOrElseUpdate(_, named.name)))
+    lazy val winners = calls.keysIterator
+      .map(_.aggregateFunction)
+      .collect {
+        case MaxBy(value, rank) => (true, value, rank)
+        case MinBy(value, rank) => (false, value, rank)
+      }
+      .toVector
+    // Sibling pickers see the same input rows. Ranking each by its own value can assemble a row no input held.
+    lazy val sharedTerms = winners.headOption.flatMap { case (direction, _, rank) =>
+      val simple = winners.forall { case (d, value, r) =>
+        d == direction && r.semanticEquals(rank) && value.isInstanceOf[Attribute] &&
+        UniqueKeys.exact(value.dataType) && UniqueKeys.orderable(value.dataType)
+      }
+      if (simple)
+        keys
+          .gap(aggregate.child, aggregate.groupingExpressions :+ guarded(rank), star = false, winners.map(_._2))
+          .flatMap(_.terms)
+      else None
+    }
     calls.toSeq.flatMap { case (call, column) =>
       val ranking = call.aggregateFunction match {
         case MaxBy(_, ordering) => Some(ordering)
@@ -377,11 +396,16 @@ private[commands] object TieOrder {
         val fn      = call.aggregateFunction.prettyName
         val written = brief(text(call), s"$fn(...) AS ${UniqueKeys.ident(column)}")
         val message = (call.aggregateFunction, ranking) match {
+          case (_, Some(ordering)) if winners.size > 1 && sharedTerms.isEmpty =>
+            s"$written $group picks any of the rows that tie on ${text(ordering)}. " +
+              "Break ties using one shared input-row precedence across the aggregates, not each returned value " +
+              "separately. Preserve each ranking, its NULL exclusion, and its FILTER."
           case (_, Some(ordering)) =>
             val rank = text(ordering)
             // Structs compare field by field, so the tiebreak extends a struct ranking's fields rather than nesting it.
             val parts = fields(ordering).map(text(_))
-            val tiebreak = gap.terms.map {
+            val terms = if (winners.size > 1) sharedTerms else gap.terms
+            val tiebreak = terms.map {
               case Seq("struct(*)") => s"struct(${(parts :+ "*").mkString(", ")})"
               case terms            => s"struct(${(parts ++ terms).mkString(", ")})"
             }
@@ -618,7 +642,11 @@ private[commands] final class UniqueKeys(
     def expand(e: Expression): Seq[Expression] = e match {
       case a: Attribute if derived.contains(a.exprId) => a +: expand(derived(a.exprId))
       case struct: CreateNamedStruct                  => struct.valExprs.flatMap(expand)
-      case other                                      => Seq(other)
+      // Unlike sorting only the entries, the array in its original order can reconstruct the entire observable map.
+      case e @ org.apache.spark.sql.catalyst.expressions.MapEntries(a: Attribute)
+          if memo.storedMapOrder && exact(a.dataType) && StrictWindowOrder.storedMap(input, a) =>
+        e +: expand(a)
+      case other => Seq(other)
     }
     val expanded = ordering.flatMap(expand)
     val ids      = expanded.collect { case a: Attribute => a.exprId }.toSet
@@ -686,7 +714,7 @@ private[commands] final class UniqueKeys(
 
   // The view a reader names `identifier`, read without taking its state, once per check. Published views are listed
   // once per check.
-  private def publishedView(identifier: TableIdentifier): Option[MvMetadata] =
+  private def publishedView(identifier: TableIdentifier, analyzed: Option[LogicalRelation] = None): Option[MvMetadata] =
     memo.views.getOrElseUpdate(
       identifier, {
         def views = memo.published.getOrElse {
@@ -694,7 +722,7 @@ private[commands] final class UniqueKeys(
           memo.published = Some(listed)
           listed
         }
-        memo.read(MvCatalog.lookupPublishedRelation(spark, identifier, views)).flatten
+        memo.read(MvCatalog.lookupPublishedRelation(spark, identifier, views, analyzed)).flatten
       }
     )
 
@@ -815,8 +843,7 @@ private[commands] final class UniqueKeys(
       case relation: LogicalRelation =>
         relation.catalogTable
           .flatMap(table =>
-            upstream(table.identifier, relation.output)
-              .orElse(stub(table.properties, relation.output))
+            upstream(table.identifier, relation.output, Some(relation)).orElse(stub(table.properties, relation.output))
           )
           .fold[LogicalPlan](relation)(withKeys(relation, _))
       case relation: DataSourceV2Relation =>
@@ -1166,8 +1193,12 @@ private[commands] final class UniqueKeys(
   // Each upstream view's keys are derived once per check, the same whichever reader asks, however many views above it
   // read it. Another application may maintain an upstream view, so this reads what it published without claiming its
   // state.
-  private def upstream(identifier: TableIdentifier, output: Seq[Attribute]): Option[Seq[Seq[Attribute]]] = {
-    val keys = derived(identifier)
+  private def upstream(
+      identifier: TableIdentifier,
+      output: Seq[Attribute],
+      analyzed: Option[LogicalRelation] = None
+  ): Option[Seq[Seq[Attribute]]] = {
+    val keys = publishedView(identifier, analyzed).flatMap(_ => derived(identifier))
     (keys.toSeq.flatten ++ assumed.getOrElse(identifier, Nil)) match {
       case Nil => keys.map(resolve(_, output)).filter(_.nonEmpty)
       case all => Some(resolve(all, output)).filter(_.nonEmpty)
@@ -1292,7 +1323,7 @@ private[commands] object UniqueKeys {
     * checked declares (see [[MvColumnContract.UniqueKeyProperty]]), by output name, which its CREATE and every refresh
     * verify.
     */
-  final class Memo(val declared: Seq[String] = Nil) {
+  final class Memo(val declared: Seq[String] = Nil, val storedMapOrder: Boolean = false) {
     val upstream                           = mutable.HashMap.empty[TableIdentifier, Option[Seq[Seq[String]]]]
     val visiting                           = mutable.HashSet.empty[TableIdentifier]
     val views                              = mutable.HashMap.empty[TableIdentifier, Option[MvMetadata]]

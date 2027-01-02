@@ -1054,7 +1054,27 @@ The last case covers three shapes:
   `collect_set`.
 - A `LIMIT`, `OFFSET` or `tail`.
 
-Any of these is refused when its partition, grouping and ordering don't
+For a new `INCREMENTAL STRICT` view, CREATE, EXPLAIN CREATE and VALIDATE ONLY
+append the input row to an ambiguous, order-sensitive `ROWS` window when they
+can prove the result deterministic. For sortable columns the engine writes
+the field list explicitly, so a later schema change cannot widen the key. A
+stored MAP with exactly sortable keys and values is ordered by its sorted
+entries and then its original entry sequence; a computed or unsupported MAP
+is not guessed. EXPLAIN lists the added terms in `completed_window_orders`,
+and the CREATE profile lists them under `complete_window_order`.
+
+Completing the order selects one result the authored query already permits.
+Rows identical in every observable field are interchangeable.
+The registered query includes the tie-breaker, so refresh
+and verification use the same order. Restating the authored CREATE reuses its original
+choice of calls, even if a change upstream adds or invalidates a uniqueness proof.
+Approval and recovery of an interrupted first load use that same choice.
+Already-total orders, `RANK` and the
+other peer-sensitive functions, and `RANGE` frames stay as written, even when
+two functions share a named window. This does not rewrite existing views or
+change `AUTO` or `FULL`.
+
+Any remaining ambiguity is refused when its partition, grouping and ordering don't
 order its input rows totally. `RANK`, `DENSE_RANK`, `PERCENT_RANK`,
 `CUME_DIST`, aggregates over a `RANGE` frame or the whole partition, and
 sorted lists such as `sort_array(collect_set(...))` or
@@ -1327,12 +1347,19 @@ ranking can be NULL, the suggested fix keeps those rows out with
 branch, such as `CASE WHEN active THEN struct(updated_at, status) END`, ranks
 rows by that branch.
 
+Use the same tie-break order for sibling winners. With tied inputs `(a,b) =
+(1,9), (9,1)`, ranking each `max_by` by its own return column can produce
+`(9,9)`, which neither row contains. For a shared `updated_at` ranking, use
+`struct(updated_at, a, b)` for both calls and keep each call's NULL guard and filter.
+
 `struct(*)` names the columns of the query's `FROM` clause. Spark rejects it
 in a query's own `ORDER BY` (list the columns instead) and, outside an
 aggregate function, in a `GROUP BY` query, so the engine suggests it only
-where it is valid. `MAP`, `VARIANT` and `INTERVAL` columns can't be ordered:
-select only the columns that the view needs before the window, then add the
-tiebreak.
+where it is valid. For a top-level `MAP` with exactly comparable, sortable keys
+and values, completion orders its entries both sorted and in their original
+sequence; NULL and empty maps remain distinct. If an input has no proven
+sortable representation, select only the columns the view needs before the
+window or provide a unique key.
 
 Rows can also tie because a view the query joins matches a row more than once.
 When the columns that would break the tie reach the output only through an
