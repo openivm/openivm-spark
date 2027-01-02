@@ -115,7 +115,7 @@ object DeltaCommitClassifier {
             case f: RemoveFile               => !f.dataChange
             case _                           => false
           } =>
-        if (neutral(DeltaSourceChanges.neutralMetadata)) Vector(info) else actions
+        if (keepsRowCount(actions) && neutral(DeltaSourceChanges.neutralMetadata)) Vector(info) else actions
       // A commit of the metadata alone that changes only read-neutral properties of a view's own table, as Fabric's
       // separate V-Order setting does (#726).
       case Vector(info) if actions.size == 2 =>
