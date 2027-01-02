@@ -2,10 +2,34 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
-import org.openivm.spark.common.{DeltaSourcePolicy, MvCatalog}
+import org.openivm.spark.common.{ChangeWatermark, DeltaSourcePolicy, MvCatalog, MvMetadata, RefreshPolicy}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class OwnedInnerReuseProbe extends IvmParitySpecBase("owned-inner-reuse-probe") with CdfMode {
+  private def refreshChild(meta: MvMetadata): DeltaInputRefresh.Result = {
+    val query   = spark.sql(meta.querySql).queryExecution.analyzed
+    val profile = RefreshProfile.start(spark, meta.name.table, RefreshProfile.Mode.Refresh)
+    val staging = new AgedCdf
+    try
+      DeltaInputRefresh.run(
+        spark,
+        meta,
+        query,
+        lag = None,
+        profile = profile,
+        expectedScope = None,
+        requireStrictReads = () => require(!spark.sessionState.conf.ignoreMissingFiles),
+        recordFingerprint = (_, _, _, _) => fail("Unchanged source schema must not need fingerprint repair"),
+        staging = staging,
+        schemaDrift = (verdict, hint) => new IllegalStateException(s"$verdict $hint"),
+        reviewed = None
+      )
+    finally {
+      staging.release()
+      profile.flush()
+    }
+  }
+
   it("replaces the analyzed inner aggregate while preserving the outer bag and attributes") {
     sql(
       "CREATE TABLE oir_plan_src (k INT NOT NULL, v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
@@ -58,32 +82,51 @@ class OwnedInnerReuseProbe extends IvmParitySpecBase("owned-inner-reuse-probe") 
     catalog.tableExists(TableIdentifier("oir_parent")) shouldBe false
     sql("DELETE FROM oir_src WHERE k = 1 AND v = 7")
     sql("INSERT INTO oir_src VALUES (2, 9), (3, 6)")
-    val query   = spark.sql(meta.querySql).queryExecution.analyzed
-    val profile = RefreshProfile.start(spark, name.table, RefreshProfile.Mode.Refresh)
-    val staging = new AgedCdf
-    try {
-      val result = DeltaInputRefresh.run(
-        spark,
-        meta,
-        query,
-        lag = None,
-        profile = profile,
-        expectedScope = None,
-        requireStrictReads = () => require(!spark.sessionState.conf.ignoreMissingFiles),
-        recordFingerprint = (_, _, _, _) => fail("Unchanged source schema must not need fingerprint repair"),
-        staging = staging,
-        schemaDrift = (verdict, hint) => new IllegalStateException(s"$verdict $hint"),
-        reviewed = None
-      )
-      val actual   = spark.read.format("delta").option("versionAsOf", result.meta.lastVersion).load(meta.location)
-      val expected = sql("SELECT k, MIN(v) AS lo, MAX(v) AS hi FROM oir_src GROUP BY k")
-      actual.select("k", "lo", "hi").exceptAll(expected).count() shouldBe 0L
-      expected.exceptAll(actual.select("k", "lo", "hi")).count() shouldBe 0L
-      result.meta.lastVersion should be > meta.lastVersion
-      catalog.tableExists(TableIdentifier("oir_parent")) shouldBe false
-    } finally {
-      staging.release()
-      profile.flush()
+    val result   = refreshChild(meta)
+    val actual   = spark.read.format("delta").option("versionAsOf", result.meta.lastVersion).load(meta.location)
+    val expected = sql("SELECT k, MIN(v) AS lo, MAX(v) AS hi FROM oir_src GROUP BY k")
+    actual.select("k", "lo", "hi").exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual.select("k", "lo", "hi")).count() shouldBe 0L
+    result.meta.lastVersion should be > meta.lastVersion
+    catalog.tableExists(TableIdentifier("oir_parent")) shouldBe false
+  }
+
+  it("creates a source-local child over a managed input at the supplied cut, then consumes the later change") {
+    sql("CREATE TABLE oir_cut_raw (k INT, v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("INSERT INTO oir_cut_raw VALUES (1, 2), (2, 4)")
+    sql("CREATE MATERIALIZED VIEW oir_cut_source REFRESH POLICY INCREMENTAL STRICT AS SELECT k, v FROM oir_cut_raw")
+    val text                     = "SELECT k, MIN(v) AS lo, MAX(v) AS hi FROM oir_cut_source GROUP BY k"
+    val analyzed                 = spark.sql(text).queryExecution.analyzed
+    val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(analyzed)
+    val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, analyzed)
+    sql("INSERT INTO oir_cut_raw VALUES (1, 9), (3, 6)")
+    refreshMv("oir_cut_source")
+    val name = TableIdentifier("oir_cut_child__ivm_data")
+    CreateMaterializedViewCommand(
+      name,
+      spark.sessionState.sqlParser.parsePlan(text),
+      Map.empty,
+      ifNotExists = false,
+      provider = None,
+      originalQueryText = text,
+      refreshPolicy = RefreshPolicy.IncrementalStrict,
+      inputDefaults = false,
+      ownedInputCut = Some(cut)
+    ).run(spark)
+    val meta = MvCatalog.lookup(spark, name).get
+    meta.properties should contain key DeltaSourcePolicy.Property
+    meta.changeWatermarks shouldBe cut.versions.map { case (source, version) =>
+      source -> ChangeWatermark.DeltaVersion(version)
     }
+    val initial  = spark.table(name.table).select("k", "lo", "hi")
+    val captured = cut.initialRows(spark, analyzed)
+    initial.exceptAll(captured).count() shouldBe 0L
+    captured.exceptAll(initial).count() shouldBe 0L
+    val result   = refreshChild(meta)
+    val actual   = spark.read.format("delta").option("versionAsOf", result.meta.lastVersion).load(meta.location)
+    val expected = spark.sql(text)
+    actual.select("k", "lo", "hi").exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual.select("k", "lo", "hi")).count() shouldBe 0L
+    result.meta.lastVersion should be > meta.lastVersion
   }
 }
