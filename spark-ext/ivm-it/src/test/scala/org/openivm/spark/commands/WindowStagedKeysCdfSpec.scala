@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.OpenIvmCostCountBus
-import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted, SparkListenerTaskEnd}
 import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
 import org.apache.spark.sql.util.QueryExecutionListener
@@ -109,7 +109,6 @@ class WindowStagedKeysCdfSpec extends IvmParitySpecBase("window-staged-keys") wi
   }
 
   it("bounds affected stored rows by the staged owners of an outer rank-one result") {
-    val name = "wsk_outer_rank"
     val query = """WITH ranked_lookup AS (
                   |  SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC) AS r FROM wsk_rank_lkp
                   |), lookup AS (
@@ -123,21 +122,48 @@ class WindowStagedKeysCdfSpec extends IvmParitySpecBase("window-staged-keys") wi
     sql("CREATE TABLE wsk_rank_lkp (k INT, v INT) USING DELTA")
     sql("INSERT INTO wsk_rank_in SELECT CAST(id AS INT), 0 FROM range(120000)")
     sql("INSERT INTO wsk_rank_lkp VALUES (1, 1), (1, 2)")
-    sql(
-      s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-        s"REFRESH POLICY INCREMENTAL STRICT AS $query"
-    )
+    val targets = Seq("wsk_outer_rank" -> true, "wsk_no_stats" -> false)
+    val stats   = "spark.databricks.delta.stats.collect"
+    val saved   = spark.conf.getOption(stats)
+    try
+      targets.foreach { case (name, collect) =>
+        spark.conf.set(stats, collect.toString)
+        sql(
+          s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+            s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+        )
+      }
+    finally saved.fold(spark.conf.unset(stats))(spark.conf.set(stats, _))
+
     sql("INSERT INTO wsk_rank_in SELECT CAST(id AS INT), 1 FROM range(6000)")
-    sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS")
-      .head()
-      .getAs[String]("outcome") shouldBe "incremental_executed"
-    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
-      .collect()
-      .filter(_.getAs[String]("view_name").endsWith(name))
-      .map(_.getAs[String]("step_name"))
-    steps should contain("window_affected_count_bound")
-    steps should not contain "window_affected_count"
-    assertMvCorrect(name, query)
+    targets.foreach { case (name, known) =>
+      val counted = new java.util.concurrent.atomic.AtomicLong()
+      val listener = new SparkListener {
+        override def onStageCompleted(event: SparkListenerStageCompleted): Unit = {
+          val stage = event.stageInfo
+          if (stage.name.startsWith("count at "))
+            Option(stage.taskMetrics).foreach(m => counted.addAndGet(m.inputMetrics.recordsRead))
+        }
+      }
+      val sc = spark.sparkContext
+      OpenIvmCostCountBus.drain(sc)
+      sc.addSparkListener(listener)
+      try {
+        sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS")
+          .head()
+          .getAs[String]("outcome") shouldBe "incremental_executed"
+        OpenIvmCostCountBus.drain(sc)
+      } finally sc.removeSparkListener(listener)
+      counted.get() should be < 120000L
+      val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+        .collect()
+        .filter(_.getAs[String]("view_name").endsWith(name))
+        .map(_.getAs[String]("step_name"))
+      if (known) steps should contain("window_affected_count_bound")
+      else steps should not contain "window_affected_count_bound"
+      steps should not contain "window_affected_count"
+      assertMvCorrect(name, query)
+    }
   }
 
 }

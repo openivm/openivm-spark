@@ -35,6 +35,7 @@ import org.apache.spark.sql.catalyst.plans.{
 }
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.execution.{LogicalRDD, SQLExecution}
@@ -848,6 +849,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       .agg(sum(greatest(col("net"), lit(0L))), sum("current"))
       .head()
     !row.isNullAt(0) && row.getLong(0) * 2 > row.getLong(1)
+  }
+
+  // Never scan the target to price a dense repair. Logical records exclude deletion vectors; one unknown file
+  // leaves the ordinary keyed repair in place.
+  private def storedRows(head: Snapshot): Option[Long] = {
+    def add(a: Option[Long], b: Option[Long]): Option[Long] =
+      for (x <- a; y <- b if y >= 0L && x <= Long.MaxValue - y) yield x + y
+
+    head.checksumOpt.flatMap(c => c.allFiles.filter(_.size == c.numFiles)) match {
+      case Some(files) => files.iterator.map(_.numLogicalRecords).foldLeft(Option(0L))(add)
+      case None        => head.allFiles.rdd.map(_.numLogicalRecords).fold(Option(0L))(add)
+    }
   }
 
   /** At most how many rows `keys` holds, where every input of it is staged. */
@@ -5335,10 +5348,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       // One new row can change every row of a large owner. Where the owners hold most of the view, computing it once
       // costs less than reading, comparing and replacing the rows of the owners.
-      lazy val total = stored.count()
       lazy val keyless = ordinal.isEmpty && groupedOwner.isEmpty && planner.extrema.isEmpty &&
         table.schema.forall(f => CdfNetChangeGrouping.supports(f.dataType))
-      lazy val whole = keyless && total >= WholeViewMinRows
+      lazy val wholeLimit =
+        if (keyless)
+          storedRows(head).filter(_ >= WholeViewMinRows).map(_ * LeftJoinKeyedRepairGuard.MaxAffectedFraction)
+        else None
       // A view whose owners were selected without a change to most of its rows keeps them, so that the views that read
       // its feed see only what changed.
       def writeWhole(reason: String): Boolean = {
@@ -5366,7 +5381,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           faster
         }
         else None
-      val byInput = planner.mostlyChanged(WholeViewMinRows) && whole
+      val byInput = planner.mostlyChanged(WholeViewMinRows) && wholeLimit.nonEmpty
       if (byInput && writeWhole("input")) return
       val applied = limit.filter(_ => keyless && planner.repeatable(meta))
       val traced = planner.limited(applied) {
@@ -5400,19 +5415,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         profile.appendStep(s"${kind}_execution_scope", "scope=affected_keys;changed_keys=0;selected_rows=0", 0L)
         return
       }
-      val keyed = keyCount(keys.queryExecution.analyzed)
-      // A projection's key is its row, less the columns that can't key it. Keys this far below the limit hold most of
-      // the view only through many copies of a row, and counting their rows reads the whole view.
-      lazy val few = meta.refreshType == RefreshTypeCode.SimpleProjection &&
-        keyed.exists(_ * FewKeysFactor <= total * LeftJoinKeyedRepairGuard.MaxAffectedFraction)
-      val most = !byInput && traced.nonEmpty && whole && !few && keyed
+      val most = !byInput && traced.nonEmpty && keyCount(keys.queryExecution.analyzed)
         .filter(_ >= WholeViewMinRows * WholeViewProbeFraction)
         .exists { owners =>
-          val limit = total * LeftJoinKeyedRepairGuard.MaxAffectedFraction
-          if (owners <= limit && planner.uniqueOwners(keys)) {
-            profile.appendStep(s"${kind}_affected_count_bound", s"rows_at_most=$owners", 0L)
-            false
-          } else profile.timeStep(s"${kind}_affected_count")(UnionRepairKeys.restrict(candidates, keys).count()) > limit
+          wholeLimit.exists { limit =>
+            // A projection's keys far below the limit could hold most of the view only through many copies.
+            if (meta.refreshType == RefreshTypeCode.SimpleProjection && owners * FewKeysFactor <= limit) false
+            else if (owners <= limit && planner.uniqueOwners(keys)) {
+              profile.appendStep(s"${kind}_affected_count_bound", s"rows_at_most=$owners", 0L)
+              false
+            } else
+              profile.timeStep(s"${kind}_affected_count")(UnionRepairKeys.restrict(candidates, keys).count()) > limit
+          }
         }
       if (most && writeWhole("owners")) return
       val optimized = ranged(scoped)
