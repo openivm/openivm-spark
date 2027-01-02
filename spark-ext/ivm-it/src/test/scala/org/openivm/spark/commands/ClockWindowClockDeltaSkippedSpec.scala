@@ -129,6 +129,40 @@ class ClockWindowClockDeltaSkippedSpec extends IvmParitySpecBase("clock-window-c
     steps("clock_window_region_skipped")
   }
 
+  it("expires the pinned ordinary feed only across pure appends") {
+    val feeds = new Feeds("ordinary", 2)
+    feeds.seed()
+    val view  = "ordinary_window"
+    val query = feeds.body(feeds.ledgers)
+    EvaluationClock.withFixedClock(T0) {
+      sql(
+        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+      ).collect()
+    }
+    def check(hour: Int, expiry: Boolean): Unit = {
+      val at = hours(hour)
+      val id = EvaluationClock.withFixedClock(at) {
+        sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getString(4)
+      }
+      assertMvCorrect(view, frozen(query, at))
+      RefreshProfileCatalog
+        .scanAll(spark)
+        .exists(r => r.refreshId == id && r.stepName == "clock_window_range_expiry") shouldBe expiry
+    }
+    val source = feeds.ledgers.head
+    val late   = feeds.row(0, "late", hours(-1))
+    sql(s"INSERT INTO $source VALUES $late, $late, ${feeds.row(0, "stale", hours(-300))}")
+    check(6, expiry = true)
+    sql(s"UPDATE $source SET id = 'changed' WHERE id = 'late'")
+    check(7, expiry = false)
+    sql(s"ALTER TABLE $source SET TBLPROPERTIES ('note'='new')")
+    sql(s"INSERT INTO $source VALUES $late")
+    check(8, expiry = false)
+    sql(s"INSERT INTO ${feeds.dim} VALUES ('ordinary_t1')")
+    check(9, expiry = false)
+  }
+
   it("stays equal to a whole recompute across skipped UPDATEs and DELETEs, accepted appends and a VACUUM") {
     val feeds        = new Feeds("cwcdk_vac", 3)
     val (view, twin) = ("cwcdk_vac_v", "cwcdk_vac_whole")

@@ -1785,7 +1785,11 @@ private[commands] object DeltaInputRefresh extends Logging {
           reconcileOwners = cut.reconcileOwners,
           agedPrior = Option(staging).filter(_.sources.nonEmpty),
           policies = cut.policies,
-          appendFiles = cut.appendFiles,
+          appended = cut.appendFiles.map { plans => batch =>
+            plans(batch.baseTable)
+              .read(spark, byteExact = true)
+              .drop("_change_type", "_commit_version", "_commit_timestamp")
+          },
           // A recovered or replaced cut reads its inputs anew, so only a whole recompute proves its rows.
           regional = cut.recoveryReason.isEmpty && cut.replaced.isEmpty
         )

@@ -112,8 +112,8 @@ private[commands] object ClockedCdf {
       // row outside such a region is already the definition's (#597).
       rowsProven: Boolean = false,
       calendarFeedTarget: Option[Snapshot] = None,
-      // Some only for a verified subscription cut without rewrites, metadata drift or skipped mutations.
-      appendFiles: Option[Map[String, DeltaSourceChanges.Plan]] = None
+      // Only a verified cut without rewrites, metadata drift or skipped mutations can supply these rows.
+      appended: Option[CdfChangeBatch => DataFrame] = None
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
@@ -496,6 +496,9 @@ private[commands] object ClockedCdf {
           s"Clocked CDF source '$name' does not match the recorded Delta identity at version $start"
         )
       }
+      val conf = spark.sessionState.conf
+      var onlyAppends = appends.isEmpty && aged.isEmpty && unread.isEmpty &&
+        !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles
       val verified = batches.map { batch =>
         val name = batch.baseTable
         val s    = inputs(name)
@@ -534,6 +537,7 @@ private[commands] object ClockedCdf {
             startUnread = !plan.readsPriorInputs,
             replacementDiff = aged.get(batch).exists(_.replacementDiff),
             observe = (previous, actions) => {
+              onlyAppends &&= previous.id == s.tableId && DeltaCommitClassifier.onlyAppendedFiles(actions)
               keepsRows &&= DeltaSourceChanges.addsNoChangeRows(previous, actions, feed)
               retracts ||= DeltaSourceChanges.mayRetract(actions)
             }
@@ -702,7 +706,6 @@ private[commands] object ClockedCdf {
             val source = inputs(batch.baseTable)
             // Keep the Catalyst bytes for collected feeds too. They still use the
             // collected relation's range, identity, schema and scan-time file checks.
-            val conf     = spark.sessionState.conf
             val captured = collected.contains(source.name)
             val direct = !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles && !aged.contains(batch) &&
               (captured || locked.get(source.name).exists(s => !LogInputs.isLogInput(s.log)))
@@ -759,6 +762,21 @@ private[commands] object ClockedCdf {
           profile = profile,
           checkOutput = checkOutput,
           agedPrior = staging.filter(_ => aged.nonEmpty && plan.beforeImagePlans.nonEmpty),
+          appended =
+            if (!onlyAppends || before != batches) None
+            else
+              Some { batch: CdfChangeBatch =>
+                val source = inputs(batch.baseTable)
+                readChanges(
+                  spark,
+                  source,
+                  projected(source),
+                  batch,
+                  locked,
+                  byteExact = true,
+                  collected = collected.get(batch.baseTable)
+                ).drop("_change_type")
+              },
           policies = plan match {
             case window: ClockWindow.Recompute =>
               lazy val targets = DeltaSourcePolicy.managedTargets(spark)
