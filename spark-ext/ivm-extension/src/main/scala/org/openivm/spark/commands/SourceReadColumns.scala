@@ -8,7 +8,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, Except, Inte
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.StructType
-import org.openivm.spark.common.{MvMetadata, MvProjectionSource, PathInputs, UsedAttributes}
+import org.openivm.spark.common.{MvMetadata, MvProjectionSource, PathInputs, StatementSnapshots, UsedAttributes}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -118,7 +118,7 @@ private[spark] object SourceReadColumns {
 
   /** The columns `meta`'s query reads per source: as recorded at CREATE, else as its query reads them now. */
   def ofView(spark: SparkSession, meta: MvMetadata): Map[String, Set[String]] =
-    recordedOr(meta, spark.sql(meta.querySql).queryExecution.analyzed)
+    recordedOr(meta, StatementSnapshots.analysis(spark, meta.querySql))
 
   /** The columns `meta` recorded its query reads per source, else those `analyzed` reads. */
   def recordedOr(meta: MvMetadata, analyzed: => LogicalPlan): Map[String, Set[String]] =

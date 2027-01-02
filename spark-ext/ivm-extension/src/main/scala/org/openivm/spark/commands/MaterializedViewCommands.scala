@@ -133,6 +133,7 @@ import org.openivm.spark.telemetry.{
   OpenIvmTelemetryExportException
 }
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
+import org.openivm.spark.common.DeltaCommits._
 
 import java.net.URI
 import java.sql.Timestamp
@@ -764,7 +765,7 @@ private[spark] object CommandConcurrencyInjection {
 
   private[commands] def maybePauseBeforeRefreshApply(): Unit = {
     val hook = beforeRefreshApply
-    if (hook != null) hook()
+    if (hook != null) StatementSnapshots.outside(hook())
   }
 
   /** Fires after the REFRESH apply loop completed but BEFORE the terminal POST
@@ -895,7 +896,7 @@ private[spark] object CommandConcurrencyInjection {
 
   private[commands] def maybePauseAfterRefreshCollect(): Unit = {
     val hook = afterRefreshCollect
-    if (hook != null) hook()
+    if (hook != null) StatementSnapshots.outside(hook())
   }
 
   @volatile private var beforeRefreshCapture: () => Unit = null
@@ -1483,7 +1484,7 @@ private[commands] object MvStateLag {
     val feed = enabled(recorded.metadata)
     try
       log
-        .getChanges(meta.lastVersion + 1L, failOnDataLoss = true)
+        .commits(meta.lastVersion + 1L, failOnDataLoss = true)
         .takeWhile(_._1 <= target.version)
         .exists { case (_, actions) =>
           actions.exists {
@@ -1552,7 +1553,7 @@ private[commands] object MvStateLag {
     // Each run of other commits must preserve the rows of the version before it.
     var foreignFrom = Option.empty[Long]
     def proveForeign(end: Long): Unit = foreignFrom.foreach { start =>
-      if (!DeltaInputRefresh.provesMaintenance(log, start, log.getSnapshotAt(end)))
+      if (!DeltaInputRefresh.provesMaintenance(log, start, StatementSnapshots.version(log, end)))
         throw new IllegalStateException(
           s"[openivm-mv] refresh view='$name' cannot publish: target versions ${start + 1L} to $end were " +
             "committed by another writer and are not proven to preserve rows"
@@ -3017,7 +3018,9 @@ private[commands] object MvCommandHelper {
       logs
         .get(source)
         .filter(log => StreamingTargetContinuity.owned(log.unsafeVolatileSnapshot))
-        .foreach(log => StreamingTargetContinuity.requireReadable(spark, log, log.update(), source, reader))
+        .foreach(log =>
+          StreamingTargetContinuity.requireReadable(spark, log, StatementSnapshots.head(log), source, reader)
+        )
     }
   }
 
@@ -3680,7 +3683,7 @@ private[commands] object MvCommandHelper {
   ): Option[(Option[String], Map[String, String])] =
     try
       DeltaTableVersion.deltaLogOption(spark, path).map { log =>
-        val metadata = log.update().metadata
+        val metadata = StatementSnapshots.head(log).metadata
         (Option(metadata.id), metadata.configuration)
       }
     catch { case NonFatal(_) => None }
@@ -3769,7 +3772,7 @@ private[commands] object MvCommandHelper {
 
     def viaAnalyzer: Option[RegisteredRelation] =
       DeltaTableVersion.registeredDeltaLogOption(spark, ident).map { log =>
-        val metadata = log.update().metadata
+        val metadata = StatementSnapshots.head(log).metadata
         RegisteredRelation(
           Some("delta"),
           log.dataPath,
@@ -4093,7 +4096,7 @@ private[commands] object MvCommandHelper {
       spark: SparkSession,
       querySql: String
   ): (Seq[String], Map[String, StructType], Map[String, StructType], Map[String, String]) =
-    collectSourceSchemas(spark.sql(querySql).queryExecution.analyzed)
+    collectSourceSchemas(StatementSnapshots.analysis(spark, querySql))
 
   def collectSourceSchemas(
       analyzed: LogicalPlan
@@ -4568,7 +4571,7 @@ private[commands] object MvCommandHelper {
         .flatMap(substitute(_, sources))
         .map(reference.exprId -> _.canonicalized)
     }
-    val analyzed = StatementSnapshots.frame(spark, sparkInitialLoadSql).queryExecution.analyzed
+    val analyzed = StatementSnapshots.plan(spark, sparkInitialLoadSql)
     val physical = Try(InlineCTE(alwaysInline = true)(analyzed)).getOrElse(analyzed)
     val columns  = lineage(physical, scala.collection.mutable.Set.empty[String])
     if (ambiguous) Map.empty
@@ -5728,7 +5731,7 @@ case class CreateMaterializedViewCommand(
             sourceOptions.nonEmpty && meta.properties.contains(DeltaSourcePolicy.Property),
             "Existing Delta input policy differs from CREATE IF NOT EXISTS"
           )
-          val live                     = StatementSnapshots.frame(spark, originalQueryText).queryExecution.analyzed
+          val live                     = StatementSnapshots.plan(spark, originalQueryText)
           val (sources, schemas, _, _) = collectSourceSchemas(live)
           val rules =
             DeltaInputs.resolve(
@@ -5785,7 +5788,7 @@ case class CreateMaterializedViewCommand(
               spark,
               name,
               originalQueryText,
-              StatementSnapshots.frame(spark, originalQueryText).queryExecution.analyzed,
+              StatementSnapshots.plan(spark, originalQueryText),
               refreshPolicy,
               Some(meta.properties)
             )
@@ -6548,7 +6551,7 @@ case class CreateMaterializedViewCommand(
       else sparkInitialLoadSql
     )(_.sql)
     val physicalInitialPlan = profile.timeStep("create_analyze_physical_schema") {
-      clocked.fold(StatementSnapshots.frame(spark, viewBodySql).queryExecution.analyzed)(_.plan.frozen)
+      clocked.fold(StatementSnapshots.plan(spark, viewBodySql))(_.plan.frozen)
     }
     val initialCountPlan = DistinctCountPredicates.initial(spark, physicalInitialPlan, effectiveRefreshType)
     val calendarCreateWitness =
@@ -8124,7 +8127,7 @@ case class CreateMaterializedViewCommand(
                       // Sizing needs the input scans, not a second optimization of the entire CREATE query.
                       def loaded =
                         if (initialQuery == viewBodySql) physicalInitialPlan
-                        else spark.sql(initialQuery).queryExecution.analyzed
+                        else StatementSnapshots.analysis(spark, initialQuery)
                       val sizing =
                         if (backingKeys.nonEmpty) BackingWrite.settings
                         else WriteSizing.loadConf(spark, dataTableProps, loaded)
@@ -9288,12 +9291,20 @@ case class RefreshMaterializedViewCommand(
       if (resumeInputs || explicitResume || full || reconciled.nonEmpty || policyChange.nonEmpty) None
       else if (sourceVersionAdvance.nonEmpty) None
       else DeltaInputRefresh.resumable(spark, name)
-    try StatementSnapshots(LogInputs.scoped(statement(spark)))
+    try
+      StatementSnapshots.refreshing(ordinary(spark))(LogInputs.scoped(statement(spark)))
     catch {
       case NonFatal(refused) if ResumeMaterializedViewInputsCommand.rebaselines(refused) && resumable.exists(_()) =>
         copy(reconciled = Some(DeltaInputRefresh.Resumed), resumeInputs = true).run(spark)
     }
   }
+
+  // Only a refresh that applies its inputs' change feeds, and changes nothing else about its view, uses the lookup
+  // cache. OpenIVM's state in Delta tables is created when it is first read, a write while the refresh plans.
+  private def ordinary(spark: SparkSession): Boolean =
+    sourceVersionAdvance.isEmpty && policyChange.isEmpty && !full && reconciled.isEmpty && !resumeInputs &&
+      !explicitResume && declaration.isEmpty && !FeatureGate.deltaCatalogEnabled(spark) &&
+      ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
@@ -9461,11 +9472,13 @@ case class RefreshMaterializedViewCommand(
           metaName(MvCatalog.qualifiedName(spark, name))
         )(MvCatalog.verifyingLegacyRegistrationsOnce(body))
       val rows = underLocks {
+        StatementSnapshots.planning()
         groupCommitArrival.ready()
         val currentMeta = MvCatalog.lookupForRelation(spark, name)
         currentMeta.foreach(MaterializedViewLifecycle.requireFeatureLevel)
         if (currentMeta.exists(meta => !viewLockKeys.contains(metaName(meta.name))))
           throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} changed while acquiring locks")
+        currentMeta.foreach(RefreshLookups.held(spark, name, _))
         declaration.foreach { cmd =>
           val live =
             currentMeta.getOrElse(throw new IllegalStateException(s"CREATE OR REFRESH lost registration $name"))
@@ -10440,6 +10453,9 @@ case class RefreshMaterializedViewCommand(
           s"refresh_type=$refreshTypeName;outcome=$outcome;pending_deltas=$pendingDeltas",
           totalMs
         )
+        val lookups = StatementSnapshots.counts
+        if (lookups.nonEmpty)
+          profile.appendStep("lookup_cache", lookups.toSeq.sorted.map { case (k, n) => s"$k=$n" }.mkString(";"), 0L)
         profile.completeSpan(outcome, threadName)
         // Publish the evidence before state sync. The remaining rows are local diagnostics.
         // flushActive writes those together with the command's final timings, even on failure.
@@ -10506,6 +10522,7 @@ case class RefreshMaterializedViewCommand(
       val acknowledgedCursors =
         if (recoverableCdf) RefreshCommitEvidence.cursors(spark, metaName(name), loadedMeta)
         else Map.empty[String, Long]
+      RefreshLookups.planning(spark, name, loadedMeta, acknowledgedCursors)
       // A STRICT intercept refresh is bound to the staging records its view had consumed when it started, also when the
       // intercept witness ties them to the Delta catalog.
       var interceptCut =
@@ -10602,7 +10619,7 @@ case class RefreshMaterializedViewCommand(
               spark,
               loadedMeta.name,
               loadedMeta.querySql,
-              spark.sql(loadedMeta.querySql).queryExecution.analyzed,
+              StatementSnapshots.analysis(spark, loadedMeta.querySql),
               policyChange.getOrElse(loadedMeta.refreshPolicy),
               Some(loadedMeta.properties),
               Some(name)
@@ -11294,6 +11311,7 @@ case class RefreshMaterializedViewCommand(
             "SNAPSHOT has no input to re-cut. No source cursor or target rows were advanced."
         )
       if (meta.properties.contains(DeltaSourcePolicy.Property)) {
+        StatementSnapshots.planned(spark)
         if (explicitResume || resumeInputs)
           DeltaInputs.requireHistory(sqlIdent(name), meta.properties(DeltaSourcePolicy.Property))
         require(
@@ -11444,7 +11462,7 @@ case class RefreshMaterializedViewCommand(
         meta.sourceTables.distinct.size &&
         JoinedCdfCut.rereadsInputs(
           meta.refreshType,
-          Try(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed).toOption
+          Try(StatementSnapshots.plan(spark, meta.querySql)).toOption
         )
       // Retain the snapshots that determined the change ranges, including quiet
       // inputs. A later lookup can observe a commit outside this refresh, or a
@@ -11503,7 +11521,8 @@ case class RefreshMaterializedViewCommand(
             upstreamCuts.filter(_._1.deltaLogDataPath == normalizeDeltaPath(log.dataPath)).foreach {
               case (dep, published) =>
                 val end = batch.endVersionInclusive
-                val id  = if (loaded.version == end) loaded.metadata.id else log.getSnapshotAt(end).metadata.id
+                val id =
+                  if (loaded.version == end) loaded.metadata.id else StatementSnapshots.version(log, end).metadata.id
                 // The legacy test injection waives only the acknowledgement, never the identity.
                 require(
                   id == dep.deltaTableMetadataId &&
@@ -11554,7 +11573,7 @@ case class RefreshMaterializedViewCommand(
         lockedDefinition
           .orElse(evidenceQuery.filter(_ => profile.isActive))
           .getOrElse {
-            try StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
+            try StatementSnapshots.plan(spark, meta.querySql)
             catch {
               case e: AnalysisException =>
                 meta.sourceTables.find(source => MvProjectionSource.isProjection(spark, source)).foreach { source =>
@@ -11693,7 +11712,7 @@ case class RefreshMaterializedViewCommand(
               StagingCatalog
                 .ledger(spark, source)
                 .filter(_.tableId == head.metadata.id)
-                .map(entry => source -> log.getSnapshotAt(entry.version))
+                .map(entry => source -> StatementSnapshots.version(log, entry.version))
           }
         }
       }
@@ -11717,7 +11736,8 @@ case class RefreshMaterializedViewCommand(
                       s"no staged change describes version ${head.version} of $source"
                     )
                   )
-                source -> (if (staged.version == head.version) head else log.getSnapshotAt(staged.version))
+                source -> (if (staged.version == head.version) head
+                           else StatementSnapshots.version(log, staged.version))
               }
             }
           }.toMap
@@ -11854,6 +11874,7 @@ case class RefreshMaterializedViewCommand(
           "Ambiguous joined CDF input names"
         )
       }
+      StatementSnapshots.planned(spark)
       CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
       clockedCut.values.foreach(CollectedChangeFeed.verifyIdentity(spark, _))
       if (collectedChangeBatches.nonEmpty) {
@@ -12157,7 +12178,7 @@ case class RefreshMaterializedViewCommand(
               spark,
               ignoreBinaryOutputStyle =
                 meta.properties.get(FullSourceSnapshot.StaticIgnoresBinaryStyleKey).contains("true"),
-              plans = Try(Seq(meta.querySql, staticLoad).distinct.map(spark.sql(_).queryExecution.analyzed))
+              plans = Try(Seq(meta.querySql, staticLoad).distinct.map(StatementSnapshots.analysis(spark, _)))
                 .getOrElse(Nil)
             )
           )
@@ -13017,20 +13038,22 @@ case class RefreshMaterializedViewCommand(
             meta.refreshType == RefreshTypeCode.AggregateGroup)) ||
           (meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin)
       lazy val lockedInputs =
-        if (layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty && wrapperResets.isEmpty && !forcedFull)
-          resolvedCdf.iterator.map { case (source, input) =>
-            val rows = if (bindSnapshotFiles) LockedDeltaScan.bind(input) else input.rows
-            if (rows ne input.rows) profile.appendStep("locked_snapshot_files", "", 0L)
-            source -> (if (rows eq input.rows) joinedCut.rows(source, rows) else rows)
-          }.toMap
-        else Map.empty[String, DataFrame]
+        if (layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty && wrapperResets.isEmpty && !forcedFull) {
+          val (names, inputs) = resolvedCdf.toSeq.unzip
+          val files           = if (bindSnapshotFiles) LockedDeltaScan.bind(inputs) else inputs.map(_.rows)
+          val bound           = inputs.zip(files).map { case (input, rows) => rows ne input.rows }
+          bound.filter(identity).foreach(_ => profile.appendStep("locked_snapshot_files", "", 0L))
+          val open   = names.zip(files).zip(bound).collect { case (rows, false) => rows }
+          val pinned = open.map(_._1).zip(joinedCut.rows(open)).toMap
+          names.zip(files).map { case (name, rows) => name -> pinned.getOrElse(name, rows) }.toMap
+        } else Map.empty[String, DataFrame]
       lazy val originalAnalyzed = joinedCut.bind(
         if (lockedInputs.isEmpty || pinnedQuery)
-          StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
+          StatementSnapshots.plan(spark, meta.querySql)
         else
           (if (bindSnapshotFiles) None else lockedDefinition)
             .orElse(AppendOnlyProjection.analyzeWithResolvedSources(spark, meta.querySql, lockedInputs))
-            .getOrElse(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed)
+            .getOrElse(StatementSnapshots.plan(spark, meta.querySql))
       )
       // Proven before the rebaseline decision, above.
       val textCut          = if (provesTextCut && cdfRebaselineReasons.isEmpty) Some(directTextCut) else None
@@ -13069,7 +13092,7 @@ case class RefreshMaterializedViewCommand(
       // A clocked program without a clock in its query changes only through its sources.
       lazy val canConsumeNetZeroCdf =
         sourcesOnlyConsume && (!clocked || !ClockedCdf.timed(
-          StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
+          StatementSnapshots.plan(spark, meta.querySql)
         ))
       // Inputs that only deleted rows and appended them again, as an in-place seed reload does, usually net to no
       // change, so probing their change rows pays for itself (#459). Other mutations are probed only on request.
@@ -13111,10 +13134,10 @@ case class RefreshMaterializedViewCommand(
       // name a key to repair (#544). Only a range that can take a row out holds such images.
       lazy val imageColumns: Map[String, Seq[String]] =
         Try {
-          val query = lockedDefinition.getOrElse(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed)
+          val query = lockedDefinition.getOrElse(StatementSnapshots.plan(spark, meta.querySql))
           val load = meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty).map { sql =>
             lockedLoad.foreach(_ => profile.appendStep("change_images_locked_load", "", 0L))
-            lockedLoad.getOrElse(StatementSnapshots.frame(spark, sql).queryExecution.analyzed)
+            lockedLoad.getOrElse(StatementSnapshots.plan(spark, sql))
           }
           CdfNetChangeGrouping.imageColumns(spark, query +: load.toSeq, meta.sourceTables)
         }.getOrElse(Map.empty)
@@ -13199,7 +13222,7 @@ case class RefreshMaterializedViewCommand(
                     Try(
                       CdfNetChangeGrouping.windowColumns(
                         spark,
-                        StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed,
+                        StatementSnapshots.plan(spark, meta.querySql),
                         meta.sourceTables.head
                       )
                     ).getOrElse(Map.empty[String, Set[String]])
@@ -13996,7 +14019,7 @@ case class RefreshMaterializedViewCommand(
         else None
 
       def readCdfAppends(batch: CdfChangeBatch, log: DeltaLog, tableId: String): Option[DataFrame] = {
-        val snapshot = log.getSnapshotAt(batch.endVersionInclusive)
+        val snapshot = StatementSnapshots.version(log, batch.endVersionInclusive)
         val source   = batch.baseTable
         lazy val nestedText = {
           val read = readColumns(source)
@@ -14390,7 +14413,7 @@ case class RefreshMaterializedViewCommand(
                 RankingCasts.storedAsDefined(
                   Try(
                     RankingCasts.definitionColumns(
-                      StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
+                      StatementSnapshots.plan(spark, meta.querySql)
                     )
                   )
                     .getOrElse(Map.empty[String, DataType]),
@@ -14451,7 +14474,7 @@ case class RefreshMaterializedViewCommand(
             clockedProgram
               .getOrElse(
                 throw InputViews
-                  .otherInputs(spark, meta, spark.sql(meta.querySql).queryExecution.analyzed)
+                  .otherInputs(spark, meta, StatementSnapshots.analysis(spark, meta.querySql))
                   .getOrElse(new IllegalStateException("Clocked CDF plan no longer valid"))
               )
               .plan
@@ -15553,7 +15576,7 @@ case class RefreshMaterializedViewCommand(
         cdfChangeBatches.forall(b => cdfBatchVerdicts.get(b.baseTable).contains(BatchVerdict.InsertOnly))
       ) {
         val result = Try {
-          val query  = StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
+          val query  = StatementSnapshots.plan(spark, meta.querySql)
           val pinned = CdfCreateSnapshots.capture(spark, meta.sourceTables, freshSchemas, Nil, query)
           val locks  = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
           for {
@@ -15584,7 +15607,7 @@ case class RefreshMaterializedViewCommand(
         !staticSettingsChanged && wrapperResets.isEmpty &&
         cdfChangeBatches.size == changeBatches.size && !replaceBatch
       ) {
-        val query  = StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
+        val query  = StatementSnapshots.plan(spark, meta.querySql)
         val pinned = CdfCreateSnapshots.capture(spark, meta.sourceTables, freshSchemas, Nil, query)
         val pending = profile.timeStep("range_input_groups_delta") {
           RangeAggregateState.attempt(
@@ -15699,7 +15722,7 @@ case class RefreshMaterializedViewCommand(
               // key. CREATE already checked this restored projection.
               val physicalSql =
                 meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
-              val query   = joinedCut.bind(StatementSnapshots.frame(spark, physicalSql).queryExecution.analyzed)
+              val query   = joinedCut.bind(StatementSnapshots.plan(spark, physicalSql))
               val lookups = meta.sourceTables.filterNot(_ == batch.baseTable)
               for {
                 log <- DeltaTableVersion.deltaLogOption(spark, batch.baseTable)
@@ -15746,7 +15769,7 @@ case class RefreshMaterializedViewCommand(
           if (canBindCdf && projectionInputs.nonEmpty && !SparkTimeTravelSql.hasSnapshotPin(sql))
             AppendOnlyProjection.analyzeWithResolvedSources(spark, sql, projectionInputs)
           else None
-        joinedCut.bind(known.getOrElse(StatementSnapshots.frame(spark, sql).queryExecution.analyzed))
+        joinedCut.bind(known.getOrElse(StatementSnapshots.plan(spark, sql)))
       }
       lazy val signedPlan =
         if (canBindCdf && projectionInputs.size > lockedInputs.size) analyzeForRepair(meta.querySql)
@@ -15837,7 +15860,7 @@ case class RefreshMaterializedViewCommand(
                     AppendOnlyProjection.analyzeWithResolvedSources(spark, physical, currentSourceRelations)
                   else None
                 bound.foreach(_ => profile.appendStep("cdf_union_reuse_analysis", "", 0L))
-                joinedCut.bind(bound.getOrElse(spark.sql(physical).queryExecution.analyzed))
+                joinedCut.bind(bound.getOrElse(StatementSnapshots.analysis(spark, physical)))
               }
               val changed = cdfChangeBatches.map(_.baseTable).toSet
               val lookups = meta.sourceTables
@@ -16635,7 +16658,7 @@ case class RefreshMaterializedViewCommand(
                   .orElse(AppendOnlyProjection.analyzeWithResolvedSources(spark, physical, inputs))
                 bound.foreach(_ => profile.appendStep("left_join_typed_reuse_analysis", "", 0L))
                 InlineCTE(alwaysInline = true)(
-                  joinedCut.bind(bound.getOrElse(spark.sql(physical).queryExecution.analyzed))
+                  joinedCut.bind(bound.getOrElse(StatementSnapshots.analysis(spark, physical)))
                 )
               }
               if (
@@ -18564,7 +18587,7 @@ case class RefreshMaterializedViewCommand(
                               repair(
                                 profile.timeStep("left_join_physical_analysis") {
                                   InlineCTE(alwaysInline = true)(
-                                    joinedCut.bind(spark.sql(physical).queryExecution.analyzed)
+                                    joinedCut.bind(StatementSnapshots.analysis(spark, physical))
                                   )
                                 },
                                 physicalProjection = true
@@ -19919,7 +19942,7 @@ case class RefreshMaterializedViewCommand(
                   .filter(_.affected == idx)
                   .filter { plan =>
                     Try {
-                      stableWindowSnapshot(spark.sql(plan.query).queryExecution.analyzed)
+                      stableWindowSnapshot(StatementSnapshots.analysis(spark, plan.query))
                     }.getOrElse(false)
                   }
                   .map { plan =>
@@ -22384,7 +22407,7 @@ case class RefreshMaterializedViewCommand(
     val start   = batch.startVersionExclusive
     val end     = batch.endVersionInclusive
     val prefix  = CdfCreateSnapshots.verifyChanges(log, tableId, start, end, allowMaintenance = true)
-    val bounded = if (head.version == end) head else log.getSnapshotAt(end)
+    val bounded = if (head.version == end) head else StatementSnapshots.version(log, end)
     val schema  = rows.schema
     // The byte-exact reader uses the end snapshot, not the latest schema. A later append is fine,
     // but projecting a new column or casting an old type could fail or hide a real change.
@@ -23114,7 +23137,7 @@ case class RefreshMaterializedViewCommand(
       if (meta.usesBackingDataTable)
         meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, return None)
       else meta.querySql
-    windowPartitionColumns(spark.sql(sql).queryExecution.analyzed)
+    windowPartitionColumns(StatementSnapshots.analysis(spark, sql))
   }.toOption.flatten
 
   private def windowPartitionColumns(plan: LogicalPlan): Option[Map[String, Expression]] = {
@@ -23784,7 +23807,7 @@ case class RefreshMaterializedViewCommand(
         // the backing table has columns absent from the public result.
         val publicCols = spark.table(MvCommandHelper.sqlIdent(name)).columns.toSeq
         if (
-          windowSuffixProvable(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed, shape) &&
+          windowSuffixProvable(StatementSnapshots.plan(spark, meta.querySql), shape) &&
           mvCols.nonEmpty &&
           mvCols.forall(c => publicCols.exists(_.equalsIgnoreCase(c))) &&
           sourceCols.nonEmpty &&
@@ -24732,7 +24755,12 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       if (reuseResolution && dataOwned && !meta.usesBackingDataTable) {
         val parts = spark.sessionState.sqlParser.parseMultipartIdentifier(ident)
         try {
-          spark.sessionState.executePlan(UnresolvedTableOrView(parts, "Catalog.tableExists", true)).analyzed match {
+          val relation = UnresolvedTableOrView(parts, "Catalog.tableExists", true)
+          val analyzed =
+            if (StatementSnapshots.admitted)
+              org.apache.spark.sql.openivm.SparkSessionAccess.analyze(spark, relation)
+            else spark.sessionState.executePlan(relation).analyzed
+          analyzed match {
             case ResolvedTable(_, _, table: DeltaTableV2, _) => Some(table)
             case _                                           => None
           }

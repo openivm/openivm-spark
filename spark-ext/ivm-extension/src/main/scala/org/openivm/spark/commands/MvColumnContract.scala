@@ -40,6 +40,7 @@ import org.openivm.spark.common.{
   PublicOutputNames,
   SessionCatalogLookup
 }
+import org.openivm.spark.common.DeltaCommits._
 
 private[commands] object MvColumnContract {
   val Property     = "openivm.contract.notNullColumns"
@@ -384,7 +385,7 @@ private[commands] object MvColumnContract {
   private def filesWritten(head: Snapshot, version: Long): Seq[AddFile] = {
     val active   = mutable.LinkedHashMap.empty[String, AddFile]
     var expected = version + 1L
-    head.deltaLog.getChanges(version + 1L, failOnDataLoss = true).takeWhile(_._1 <= head.version).foreach {
+    head.deltaLog.commits(version + 1L, failOnDataLoss = true).takeWhile(_._1 <= head.version).foreach {
       case (at, actions) =>
         require(at == expected, s"Commit $expected of ${head.deltaLog.dataPath} is missing")
         expected += 1L

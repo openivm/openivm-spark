@@ -30,6 +30,7 @@ import org.apache.spark.sql.types.{
   TimestampType
 }
 import org.openivm.spark.common.{CdfChangeAvailability, DeltaSourceChanges, MvProjectionSource}
+import org.openivm.spark.common.DeltaCommits._
 
 import java.util.UUID
 import scala.collection.mutable
@@ -227,7 +228,7 @@ private[commands] object SlicedReads extends Logging {
     Try {
       val written = DeltaLog
         .forTable(spark, path)
-        .getChanges(0L, failOnDataLoss = true)
+        .commits(0L, failOnDataLoss = true)
         .take(1)
         .toList
         .flatMap(_._2)

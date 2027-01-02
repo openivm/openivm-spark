@@ -33,6 +33,7 @@ import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.IntegerType
 import org.openivm.spark.common.{CdfChangeBatch, CdfChangePropagation, DeltaCommitClassifier}
+import org.openivm.spark.common.DeltaCommits._
 
 import scala.util.control.NonFatal
 
@@ -106,7 +107,7 @@ private[commands] object SharedProjectionUnion {
     // only to choose columns. The key relation still contains the entire
     // version range, even if a later commit actually changed other groups.
     val first = batch.startVersionExclusive + 1
-    val commit = source.log.getChanges(first, failOnDataLoss = true).take(1).collectFirst {
+    val commit = source.log.commits(first, failOnDataLoss = true).take(1).collectFirst {
       case (version, actions) if version == first => actions
     }
     for {

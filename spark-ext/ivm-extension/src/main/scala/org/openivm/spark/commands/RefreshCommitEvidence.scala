@@ -26,6 +26,7 @@ import org.openivm.spark.common.{
   StatementSnapshots
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
+import org.openivm.spark.common.DeltaCommits._
 
 import java.net.{URI, URLDecoder, URLEncoder}
 import java.nio.charset.StandardCharsets
@@ -328,7 +329,7 @@ private[commands] object RefreshCommitEvidence extends Logging {
   ): Option[Snapshot] =
     Try {
       chain(spark, meta, binding, cursors, head, head.version).filter(_.runs.nonEmpty).flatMap { _ =>
-        val base = head.deltaLog.getSnapshotAt(meta.lastVersion)
+        val base = StatementSnapshots.version(head.deltaLog, meta.lastVersion)
         if (base.version == meta.lastVersion && base.metadata.id == head.metadata.id && restorable(spark, base, head))
           Some(base)
         else None
@@ -396,7 +397,7 @@ private[commands] object RefreshCommitEvidence extends Logging {
   // or protocol, or `head` when there is none.
   private def lastWritten(log: DeltaLog, version: Long, head: Long): Long =
     log
-      .getChanges(version + 1L, failOnDataLoss = false)
+      .commits(version + 1L, failOnDataLoss = false)
       .takeWhile(_._1 <= head)
       .map { case (commit, actions) => commit -> DeltaCommitClassifier.evidenceActions(log, commit, actions.toVector) }
       .toVector
@@ -431,7 +432,7 @@ private[commands] object RefreshCommitEvidence extends Logging {
     val log   = head.deltaLog
     val first = meta.lastVersion + 1L
     val commits = log
-      .getChanges(first, failOnDataLoss = false)
+      .commits(first, failOnDataLoss = false)
       .takeWhile(_._1 <= through)
       .map { case (version, actions) => version -> actions.toVector }
       .toVector
@@ -552,7 +553,7 @@ private[commands] object RefreshCommitEvidence extends Logging {
     def maintainedPast(source: String, cursor: Long, end: Long): Seq[Long] =
       Try(DeltaTableVersion.deltaLogOption(spark, source).toSeq.flatMap { log =>
         log
-          .getChanges(cursor + 1L, failOnDataLoss = true)
+          .commits(cursor + 1L, failOnDataLoss = true)
           .takeWhile(_._1 <= end)
           .zipWithIndex
           .takeWhile { case ((version, actions), i) =>
