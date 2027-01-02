@@ -937,8 +937,8 @@ values a change row shows in the view select the input rows that show them,
 below the `UNION`'s `DISTINCT`, so different input rows that the view shows
 alike keep their number of copies. Only tuples whose rows differ are replaced,
 by position where the view has deletion vectors, partitioned or not. A view
-that is the `UNION` itself still replaces every row that shares a changed row's
-first column.
+that is the `UNION` itself, or that shows a `FLOAT` or `DOUBLE` column, still
+replaces every row that shares a changed row's first column.
 
 For a `SIMPLE_PROJECTION` over a `LEFT JOIN`, the first right-hand match
 withdraws a NULL-extended row even if the compiler's key probe contains only
