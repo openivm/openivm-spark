@@ -19,6 +19,7 @@ import java.io.FileNotFoundException
 import java.net.URI
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.{Callable, ExecutionException, ExecutorService, Executors, Future, ThreadFactory}
+import scala.util.Try
 import scala.util.control.NonFatal
 
 /** Whether Delta can still serve a source's change rows for a version range.
@@ -166,7 +167,13 @@ object CdfChangeAvailability {
     )().left.toOption.map(_.detail)
 
   private[spark] final case class ProvenAppend(dataPath: String, tableId: String)
-  private[spark] final case class Checked(reasons: Map[String, String], appends: Map[String, ProvenAppend])
+  private[spark] final case class ProvenPresence(dataPath: String, tableId: String, hasRows: Boolean)
+  private[spark] final case class Checked(
+      reasons: Map[String, String],
+      appends: Map[String, ProvenAppend],
+      presence: Map[CdfChangeBatch, ProvenPresence] = Map.empty
+  )
+  private final case class Proofs(append: Option[ProvenAppend], presence: Option[ProvenPresence])
 
   /** Why a range's change rows cannot be applied to rows read at its start. */
   private final case class Gap(code: String, detail: String) {
@@ -200,8 +207,9 @@ object CdfChangeAvailability {
       diffed: String => Boolean = _ => false,
       candidate: Option[Candidate] = None
   ): Checked = {
-    val reasons = Map.newBuilder[String, String]
-    val appends = Map.newBuilder[String, ProvenAppend]
+    val reasons  = Map.newBuilder[String, String]
+    val appends  = Map.newBuilder[String, ProvenAppend]
+    val presence = Map.newBuilder[CdfChangeBatch, ProvenPresence]
     batches.groupBy(_.baseTable).toSeq.grouped(ProbeParallelism).foreach { group =>
       val checks = group.map { case (source, sourceBatches) =>
         val result =
@@ -222,13 +230,19 @@ object CdfChangeAvailability {
             )
             () => check().left.map(_.reason)
           }
-        source -> result
+        (source, sourceBatches, result)
       }
-      checks.foreach { case (source, result) =>
-        result().fold(reason => reasons += source -> reason, _.foreach(proof => appends += source -> proof))
+      checks.foreach { case (source, sourceBatches, result) =>
+        result() match {
+          case Left(reason) => reasons += source -> reason
+          case Right(proofs) =>
+            proofs.append.foreach(proof => appends += source -> proof)
+            if (sourceBatches.size == 1)
+              proofs.presence.foreach(proof => presence += sourceBatches.head -> proof)
+        }
       }
     }
-    Checked(reasons.result(), appends.result())
+    Checked(reasons.result(), appends.result(), presence.result())
   }
 
   private def prepareCheck(
@@ -243,14 +257,14 @@ object CdfChangeAvailability {
       prior: Boolean = false,
       diffed: Boolean = false,
       candidate: Option[Candidate] = None
-  ): () => Either[Gap, Option[ProvenAppend]] = {
+  ): () => Either[Gap, Proofs] = {
     def unreadable[A](body: => A): Either[Gap, A] =
       try Right(body)
       catch {
         case NonFatal(failure) if isChangeDataUnavailable(failure) =>
           Left(Gap(UnavailableCode, s"change feed unreadable: ${describe(failure)}"))
       }
-    if (endVersionInclusive <= startVersionExclusive) () => Right(None)
+    if (endVersionInclusive <= startVersionExclusive) () => Right(Proofs(None, None))
     else {
       val check = unreadable(
         inspect(
@@ -311,7 +325,7 @@ object CdfChangeAvailability {
       prior: Boolean,
       diffed: Boolean,
       candidate: Option[Candidate]
-  ): () => Either[Gap, Option[ProvenAppend]] = {
+  ): () => Either[Gap, Proofs] = {
     val first    = startVersionExclusive + 1L
     val snapshot = StatementSnapshots.latest(deltaLog)
     val logRead  = LogInputs.isLogInput(deltaLog)
@@ -414,7 +428,10 @@ object CdfChangeAvailability {
               )
                 Some(ProvenAppend(deltaLog.dataPath.toString, tableId))
               else None
-            Right(proof)
+            val presence =
+              if (logRead || diffed || snapshot.version != endVersionInclusive || metadataChanges.nonEmpty) None
+              else signedRowPresence(range).map(ProvenPresence(deltaLog.dataPath.toString, tableId, _))
+            Right(Proofs(proof, presence))
           } else
             Left(
               Gap(
@@ -424,6 +441,38 @@ object CdfChangeAvailability {
             )
         }
     }
+  }
+
+  private def signedRowPresence(commits: Vector[(Long, Vector[Action])]): Option[Boolean] = {
+    var balance = 0L
+    var changed = false
+    for ((_, actions) <- commits) {
+      val operation = actions.collect { case info: CommitInfo => info.operation }
+      for (action <- actions) {
+        val rows = action match {
+          case _: CommitInfo => Some(0L)
+          case file: AddFile if file.deletionVector == null =>
+            if (!file.dataChange) Some(0L)
+            else if (operation == Seq("WRITE")) {
+              changed = true
+              Try(file.numLogicalRecords).toOption.flatten.filter(_ >= 0L)
+            } else None
+          case file: RemoveFile if file.deletionVector == null =>
+            if (!file.dataChange) Some(0L)
+            else if (operation == Seq("WRITE")) {
+              changed = true
+              Try(file.numLogicalRecords).toOption.flatten.filter(_ >= 0L).map(-_)
+            } else None
+          case _ => None
+        }
+        rows.flatMap(n => Try(Math.addExact(balance, n)).toOption) match {
+          case Some(sum) => balance = sum
+          case None      => return None
+        }
+      }
+    }
+    // Equal counts can still change values; a nonzero signed total survives image cancellation.
+    if (balance != 0L) Some(true) else if (!changed) Some(false) else None
   }
 
   /** Files Delta's change-feed reader opens for one commit, or the log reader of a log input when `logRead`. */
