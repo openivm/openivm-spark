@@ -198,13 +198,34 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
         val exact = kind == "millis"
         meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe exact
         ExactTextCdf.forgetProofsForTesting()
+        if (kind == "partition")
+          sql(s"INSERT INTO ${prefix}events VALUES ('b',2,TIMESTAMP '2024-02-02',false,'one')")
         val refresh = scala.util.Try(EvaluationClock.withFixedClock(start.plusSeconds(3600)) { refreshMv(mv) })
         RefreshProfileCatalog
           .scanAll(spark)
           .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof") shouldBe (if (exact) 0 else 1)
         if (kind == "partition") {
-          refresh.isFailure shouldBe true
-          MvCatalog.lookup(spark, meta.name).get.changeWatermarks shouldBe meta.changeWatermarks
+          refresh.get
+          val expected = body
+            .replace("o.tag", "nullif(o.tag,'') AS tag")
+            .replace("current_timestamp()", s"timestamp_seconds(${start.plusSeconds(3600).getEpochSecond})")
+          assertMvCorrect(mv, expected)
+          val accepted = MvCatalog.lookup(spark, meta.name).get
+          accepted.changeWatermarks(s"default.${prefix}events") shouldBe
+            ChangeWatermark.DeltaVersion(DeltaTableVersion.requireLatest(spark, s"${prefix}events"))
+          accepted.changeWatermarks should not be meta.changeWatermarks
+          CommandLocalState.withDmlBypass {
+            sql(s"UPDATE delta.`${meta.location}` SET n=99")
+          }
+          val corrupted = DeltaTableVersion.requireLatest(spark, meta.location)
+          MvCatalog.upsert(spark, accepted.copy(lastVersion = corrupted))
+          ExactTextCdf.forgetProofsForTesting()
+          val error = intercept[Exception] {
+            EvaluationClock.withFixedClock(start.plusSeconds(7200)) { refreshMv(mv) }
+          }
+          error.getMessage should include("stored rows")
+          mvDataVersion(mv) shouldBe corrupted
+          MvCatalog.lookup(spark, meta.name).get.changeWatermarks shouldBe accepted.changeWatermarks
         } else {
           refresh.get
           if (exact)
