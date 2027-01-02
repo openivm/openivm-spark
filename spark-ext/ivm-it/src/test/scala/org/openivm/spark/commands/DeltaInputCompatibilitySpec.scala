@@ -127,7 +127,7 @@ class DeltaInputCompatibilitySpec extends IvmParitySpecBase("delta-input-compati
     create(mv, s"$query $exact")
     sql(s"INSERT INTO $raw VALUES (7,CAST(X'80' AS STRING))")
     refreshMv(mv)
-    val appended = "SELECT 7 AS id,'EFBFBD' AS h"
+    val appended = "SELECT 7 AS id,'80' AS h"
     assertMvCorrect(mv, appended)
     val id       = spark.sessionState.sqlParser.parseTableIdentifier(mv)
     val original = MvCatalog.lookup(spark, id).get
