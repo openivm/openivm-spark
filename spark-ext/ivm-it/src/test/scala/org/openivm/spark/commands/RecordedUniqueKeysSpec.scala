@@ -176,6 +176,21 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
       assertMvCorrect(name, query)
     }
 
+    it("does not blame an unrelated lookup for a genuinely ambiguous sibling window") {
+      val complete  = latest.replace("ruk_src", "default.ruk_latest")
+      val ambiguous = byValue("default.ruk_src")
+      val plan      = sql(s"SELECT * FROM ($complete) l UNION ALL SELECT * FROM ($ambiguous) r").queryExecution.analyzed
+      var failures  = 0
+      val findings = UniqueKeys.beforeLookupForTesting.withValue(Some { id =>
+        if (id.table == "ruk_latest") {
+          failures += 1
+          throw new IllegalStateException("unrelated lookup unavailable")
+        }
+      }) { TieOrder.findings(spark, plan) }
+      failures should be > 0
+      findings.map(_.code) shouldBe Seq(TieOrder.WindowCode)
+    }
+
     it("retries a failed lookup for a required window key before refusing CREATE") {
       val query    = byValue("default.ruk_latest")
       val name     = "ruk_required_lookup"
