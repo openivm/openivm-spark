@@ -38,12 +38,14 @@ final class BalanceRangeJoinInputs(session: SparkSession) extends Rule[SparkPlan
         case index: TahoeFileIndex =>
           val files  = index.matchingFiles(scan.partitionFilters, scan.dataFilters)
           val counts = files.map(_.numLogicalRecords)
-          if (counts.isEmpty || counts.exists(_.isEmpty)) false
-          else {
-            val total = counts.flatten.map(BigInt(_)).sum
-            total >= BalancedJoinInputExec.MinRows &&
-            BigInt(counts.flatten.max) > (total / cores) * 2
-          }
+          // Delta normally strips row statistics from prepared scans. File bytes can nominate
+          // a counts pass without another metadata query or an unpinned snapshot read.
+          val (sizes, minimum) =
+            if (counts.forall(_.isDefined))
+              (counts.flatten.map(BigInt(_)), BigInt(BalancedJoinInputExec.MinRows))
+            else (files.map(f => BigInt(f.size)), BigInt(16L << 20))
+          val total = sizes.sum
+          sizes.nonEmpty && sizes.forall(_ >= 0) && total >= minimum && sizes.max > (total / cores) * 2
         case _ => false
       }
     }

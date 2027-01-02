@@ -4528,10 +4528,13 @@ plans hundreds of file splits. For its own batch statements, OpenIVM can distrib
 such input rows before a native Cartesian or supported broadcast nested-loop join.
 It leaves user queries and streaming plans unchanged.
 
-Complete Delta file row counts nominate only large, concentrated scans through
-deterministic projections and filters. A counts-only scan then measures the actual
-rows per partition. Inputs below 1,048,576 rows, or whose largest partition is at
-most twice the target average, keep their rows without an added shuffle. Otherwise,
+Complete Delta file row counts nominate large, concentrated scans through
+deterministic projections and filters. Where Delta has stripped those statistics,
+at least 16 MiB of selected file bytes and a concentrated file nominate the scan
+instead; no new metadata query or snapshot read is required. A counts-only scan
+then measures the actual rows per partition. Inputs below 1,048,576 rows, or whose
+largest partition is at most twice the target average, keep their rows without
+an added shuffle. Otherwise,
 Spark's round-robin shuffle spreads them over at most the available cores, with at
 least about 65,536 rows per target task. This adds one narrow scan pass for a
 nominated input, not a second evaluation of an arbitrary join or aggregate. A

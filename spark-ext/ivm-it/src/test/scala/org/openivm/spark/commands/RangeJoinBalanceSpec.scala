@@ -47,7 +47,8 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
       .selectExpr(
         "CAST(CASE WHEN id % 16 < 2 THEN NULL ELSE id DIV 2 END AS INT) AS k",
         "CAST(CASE WHEN id % 32 < 4 THEN NULL ELSE (id DIV 2) % 7 END AS INT) AS payload",
-        "xxhash64(id) AS ballast"
+        "xxhash64(id) AS ballast",
+        "xxhash64(id + 1) AS ballast_more"
       )
     // A single large row group makes nominal file splits a poor measure of runnable work.
     val hadoop = spark.sparkContext.hadoopConfiguration
@@ -82,8 +83,8 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
       val files = index.matchingFiles(scan.partitionFilters, scan.dataFilters)
       files.size shouldBe 1
       withClue(s"$table selected Delta statistics: ") {
-        files.head.numLogicalRecords shouldBe Some(rowCount)
-        files.head.size should be > 4L * 131072L
+        files.head.numLogicalRecords.foreach(_ shouldBe rowCount)
+        files.head.size should be >= (16L << 20)
       }
       val path = new Path(spark.table(table).inputFiles.head)
       val reader = ParquetFileReader.open(HadoopInputFile.fromPath(path, hadoop))
