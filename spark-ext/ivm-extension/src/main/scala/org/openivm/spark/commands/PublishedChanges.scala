@@ -132,7 +132,8 @@ private[commands] object PublishedChanges {
       signed,
       explicitCdf = false,
       exactFeed = exactFeed,
-      retry = if (fromFeed) Some(() => actions(spark, meta, source, -1L, txn, schema, rows, exactFeed)) else None
+      retry = if (fromFeed) Some(() => actions(spark, meta, source, -1L, txn, schema, rows, exactFeed)) else None,
+      currentRows = if (fromFeed) Some(() => rows) else None
     )
   }
 
@@ -144,7 +145,8 @@ private[commands] object PublishedChanges {
       signed: DataFrame,
       explicitCdf: Boolean,
       exactFeed: Boolean = false,
-      retry: Option[() => Seq[Action]] = None
+      retry: Option[() => Seq[Action]] = None,
+      currentRows: Option[() => DataFrame] = None
   ): Seq[Action] = {
     val head = txn.snapshot
     def observed[A](step: String)(body: => A): A =
@@ -175,7 +177,18 @@ private[commands] object PublishedChanges {
             tracked
           } else txn.filterFiles()
         }
-        val vectors  = canVectorize && (explicitCdf || files.forall(_.numPhysicalRecords.nonEmpty))
+        val vectors = canVectorize && (explicitCdf || files.forall(_.numPhysicalRecords.nonEmpty))
+        if (
+          vectors && !explicitCdf && !exactFeed && currentRows.nonEmpty &&
+          CDCReader.isCDCEnabledOnTable(txn.metadata, spark) &&
+          files.forall(_.numLogicalRecords.exists(_ >= 0L))
+        ) {
+          val total   = files.foldLeft(BigInt(0))((count, file) => count + file.numLogicalRecords.get)
+          val deleted = BigInt(stats.getLong(1))
+          // With more than half the rows removed, copying the result writes fewer rows than data plus explicit CDF.
+          if (deleted <= total && deleted * 2 > total)
+            return observed("publish_replace")(PublishedTable.replace(txn, currentRows.get()))
+        }
         val key      = struct(schema.fields.toSeq.map(CdfNetChangeGrouping.key): _*)
         val negative = net.filter(col(SignColumn) < 0)
         val removed  = negative.select(key.as("removedKey"), (-col(SignColumn)).as("copies"))
