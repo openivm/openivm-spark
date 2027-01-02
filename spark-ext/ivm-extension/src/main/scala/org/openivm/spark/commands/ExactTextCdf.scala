@@ -19,7 +19,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.functions.{col, count, lit}
-import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.delta.{DeltaColumnMapping, Snapshot}
+import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.types.{
   ArrayType,
   DataType,
@@ -126,6 +127,10 @@ private[commands] object ExactTextCdf {
   )
   private val verified = ConcurrentHashMap.newKeySet[Key]()
 
+  // The tables, by location and ID, to which this driver or CREATE wrote rows that Delta may store otherwise, until the
+  // rows are compared. Refreshes of this driver still build on them, but record no proof of them for another driver.
+  private val altered = ConcurrentHashMap.newKeySet[(String, String)]()
+
   /** The rows a view stores at `version` are not the rows its definition gives at the input versions its last
     * refresh recorded, such as rows an earlier build derived differently (#363). Raised before any write.
     */
@@ -220,7 +225,10 @@ private[commands] object ExactTextCdf {
   }
 
   /** Forgets every proof this JVM made, as a new driver starts with none. */
-  private[spark] def forgetProofsForTesting(): Unit = verified.clear()
+  private[spark] def forgetProofsForTesting(): Unit = {
+    verified.clear()
+    altered.clear()
+  }
 
   /** The property in which a refresh records, for the first refresh of a later driver, that the rows of a version of
     * the view's table are the rows its definition gives at the input versions it consumed, as
@@ -252,9 +260,32 @@ private[commands] object ExactTextCdf {
   }
 
   def preservesCreateRows(spark: SparkSession, target: Snapshot): Boolean =
-    !target.metadata.partitionSchema.fields.exists(_.dataType.isInstanceOf[StringType]) &&
-      (spark.sessionState.conf.parquetOutputTimestampType.toString != "TIMESTAMP_MILLIS" ||
-        !containsTimestamp(target.schema))
+    textPartitions(target).isEmpty && preservesTimestamps(spark, target)
+
+  private def preservesTimestamps(spark: SparkSession, target: Snapshot): Boolean =
+    spark.sessionState.conf.parquetOutputTimestampType.toString != "TIMESTAMP_MILLIS" ||
+      !containsTimestamp(target.schema)
+
+  private def textPartitions(target: Snapshot): Seq[String] =
+    target.metadata.partitionSchema.fields.toSeq
+      .filter(_.dataType.isInstanceOf[StringType])
+      .map(field => DeltaColumnMapping.getPhysicalName(field))
+
+  /** Whether `target` holds the rows written after version `start` as they were computed. Delta stores an empty text
+    * partition key as NULL, so a file with a NULL one may hold other rows than the refresh that wrote it computed.
+    */
+  private def preservesWrites(spark: SparkSession, target: => Snapshot, start: Long): Boolean =
+    Try {
+      val head = target
+      val keys = textPartitions(head)
+      preservesTimestamps(spark, head) && (keys.isEmpty || head.deltaLog
+        .getChanges(start + 1L, failOnDataLoss = true)
+        .takeWhile(_._1 <= head.version)
+        .forall(_._2.forall {
+          case add: AddFile => keys.forall(key => add.partitionValues.get(key).exists(_ != null))
+          case _            => true
+        }))
+    }.getOrElse(false)
 
   /** The property in which CREATE and each refresh of a clock-window view record that a version of its table holds the
     * rows its definition gives at the instant its clocked state records, as `<table id>@<version>:<digest>` (#597). The
@@ -405,6 +436,7 @@ private[commands] object ExactTextCdf {
     def groupedEvidence(head: Snapshot, fromCreate: Boolean = false): Option[(String, String)] = {
       val origin = if (fromCreate) CreateGroupOrigin else ""
       groupedDigest(head, head.version, origin)
+        .filter(_ => fromCreate || preservesWrites(spark, head, meta.lastVersion))
         .map(d => ClockedGroupRowsProperty -> s"$origin${key.id}@${head.version}:$d")
     }
 
@@ -481,7 +513,15 @@ private[commands] object ExactTextCdf {
       * identified, which leaves the next driver to prove the rows.
       */
     def evidence(spark: SparkSession, targetVersion: Long): Option[(String, String)] =
-      digest(spark, captured).map(d => ProvenProperty -> s"$targetId@$targetVersion:$d")
+      digest(spark, captured)
+        .filter(_ => unaltered(spark, meta.lastVersion))
+        .map(d => ProvenProperty -> s"$targetId@$targetVersion:$d")
+
+    private def unaltered(spark: SparkSession, start: Long): Boolean = {
+      val table = meta.location -> targetId
+      if (!preservesWrites(spark, DeltaTableVersion.requireSnapshot(spark, meta.location), start)) altered.add(table)
+      !altered.contains(table)
+    }
 
     def source(batch: CdfChangeBatch): CdfCreateSnapshots.Source = {
       require(
@@ -540,8 +580,10 @@ private[commands] object ExactTextCdf {
       )
       val history = versions.collect { case (name, v) if v < inputs(name).version => name }.toSet
       val prior   = captured.atVersions(versions).withCollectedHistory(spark, history)
-      if (meta.properties.get(CdfCreateSnapshots.Property) == prior.properties.get(CdfCreateSnapshots.Property))
+      if (meta.properties.get(CdfCreateSnapshots.Property) == prior.properties.get(CdfCreateSnapshots.Property)) {
+        unaltered(spark, start = -1L)
         return "outcome=skipped;reason=create_cut"
+      }
       require(
         prior.sources.forall(s =>
           CdfCreateSnapshots.trackedAtCreate(meta.properties, s.name, s.dataPath, s.tableId, s.version)
@@ -626,6 +668,7 @@ private[commands] object ExactTextCdf {
       }
       val changed = floating.fold(ClockedCdf.differs(stored, expected))(FloatingSums.differs(stored, expected, _))
       if (changed) throw new StoredRowsChanged(targetVersion)
+      altered.remove(meta.location -> targetId)
       record(proof)
       s"outcome=proved;version=$targetVersion"
     }

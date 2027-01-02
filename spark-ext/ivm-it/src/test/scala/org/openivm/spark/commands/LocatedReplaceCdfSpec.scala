@@ -698,6 +698,36 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
     }
   }
 
+  it("compares a calendar view on the next driver after a refresh truncated its timestamps to milliseconds") {
+    val stored = "spark.sql.parquet.outputTimestampType"
+    sql("CREATE TABLE lrt_offers (area TIMESTAMP, sku STRING, seen DATE) USING DELTA")
+    sql("INSERT INTO lrt_offers VALUES (TIMESTAMP'2026-02-01 01:00:00.123', 'a', DATE'2026-02-01')")
+    val body =
+      """WITH grouped AS (SELECT area, sku, MAX(seen) AS seen FROM lrt_offers GROUP BY area, sku),
+        |flagged AS (SELECT *, COALESCE(DATEDIFF(CURRENT_DATE(), seen) > 2, TRUE) AS stale FROM grouped)
+        |SELECT *, ROW_NUMBER() OVER (PARTITION BY area ORDER BY stale, sku) AS pos FROM flagged""".stripMargin
+    val noon = java.time.Instant.parse("2026-02-01T12:00:00Z")
+    def truncated(body: => Any): Unit = {
+      val before = spark.conf.getOption(stored)
+      spark.conf.set(stored, "TIMESTAMP_MILLIS")
+      try EvaluationClock.withFixedClock(noon)(body)
+      finally before.fold(spark.conf.unset(stored))(spark.conf.set(stored, _))
+    }
+    def night(time: String): Unit = {
+      sql(s"INSERT INTO lrt_offers VALUES (TIMESTAMP'2026-02-01 $time', 'b', DATE'2026-02-01')")
+      truncated(refreshMv("lrt_ranks"))
+    }
+    truncated(sql(s"CREATE MATERIALIZED VIEW lrt_ranks $strict AS $body"))
+    night("02:00:00.456")
+    night("03:00:00.123789")
+    val version = mvDataVersion("lrt_ranks")
+    ExactTextCdf.forgetProofsForTesting()
+    val refused = intercept[Exception](night("04:00:00.789"))
+    Iterator.iterate[Throwable](refused)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString(" ") should
+      include("INCREMENTAL STRICT")
+    mvDataVersion("lrt_ranks") shouldBe version
+  }
+
   it("leaves a view that writes no deletion vectors to the MERGE") {
     val (view, body) = ("lrp_status", joined("lrp"))
     tables("lrp")

@@ -309,4 +309,52 @@ class StoredRowsProofReuseCdfSpec extends IvmParitySpecBase("stored-rows-proof-r
     refresh(view)._3 should startWith("outcome=reused;from=recorded")
     assertMvCorrect(view, changed)
   }
+
+  it("records no proof of rows whose empty text partition key Delta stores as NULL") {
+    def query(src: String) = s"SELECT id, UPPER(name) AS name, k FROM $src"
+    def view(src: String, first: String): String = {
+      sql(s"CREATE TABLE $src USING DELTA AS SELECT 1 AS id, 'a' AS name, '$first' AS k")
+      sql(
+        s"CREATE MATERIALIZED VIEW ${src}_mv TBLPROPERTIES " +
+          s"('${MaterializedViewLifecycle.QueryHashKey}'='$hash') PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS ${query(src)}"
+      )
+      s"${src}_mv"
+    }
+    def saved(src: String, row: String): Boolean = {
+      sql(s"INSERT INTO $src VALUES $row")
+      refresh(s"${src}_mv")._1 shouldBe "incremental_executed"
+      recorded(s"${src}_mv").exists(_.contains(s"@${backingVersion(s"${src}_mv")}:"))
+    }
+    view("prn_later", "k")
+    saved("prn_later", "(2, 'b', 'k')") shouldBe true
+    saved("prn_later", "(3, 'c', '')") shouldBe false
+    // This driver still builds on those rows, which its next refresh does not make exact.
+    saved("prn_later", "(4, 'd', 'k')") shouldBe false
+    view("prn_create", "")
+    saved("prn_create", "(2, 'b', 'k')") shouldBe false
+    newDriver()
+    Seq("prn_later", "prn_create").foreach { src =>
+      sql(s"INSERT INTO $src VALUES (9, 'z', 'k')")
+      intercept[AnalysisException](refresh(s"${src}_mv")).getMessage should include("historical CDF text cut")
+    }
+  }
+
+  it("records a proof of NULL text partition keys again once the rows were compared") {
+    val src = "prk_src"
+    sql(s"CREATE TABLE $src USING DELTA AS SELECT 1 AS id, 'a' AS name, CAST(NULL AS STRING) AS k")
+    val query = s"SELECT id, UPPER(name) AS name, k FROM $src"
+    sql(
+      s"CREATE MATERIALIZED VIEW prk_mv TBLPROPERTIES " +
+        s"('${MaterializedViewLifecycle.QueryHashKey}'='$hash') PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS $query"
+    )
+    def night(row: String): String = {
+      newDriver()
+      sql(s"INSERT INTO $src VALUES $row")
+      refresh("prk_mv")._3
+    }
+    night("(2, 'b', 'k')") shouldBe "outcome=skipped;reason=create_cut"
+    night("(3, 'c', 'k')") should startWith("outcome=proved")
+    night("(4, 'd', 'k')") should startWith("outcome=reused;from=recorded")
+    assertMvCorrect("prk_mv", query)
+  }
 }
