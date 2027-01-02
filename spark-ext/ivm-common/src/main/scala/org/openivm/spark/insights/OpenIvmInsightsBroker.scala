@@ -80,6 +80,7 @@ object OpenIvmInsightsBroker {
       val requestMetrics: OpenIvmRequestMetricsCollector
   ) {
     val captures: mutable.Map[String, Capture] = mutable.HashMap.empty
+    val draining: mutable.Set[String]          = mutable.HashSet.empty
     var retainedEvents: Long                   = 0L
     var retainedBytes: Long                    = 0L
   }
@@ -98,11 +99,12 @@ object OpenIvmInsightsBroker {
     var executing: Boolean                               = false
     var requestStatus: Option[String]                    = None
     var endingStatus: Option[String]                     = None
-    var released: Boolean                                = false
     var degradation: Option[Degradation]                 = None
     var mvQueryHashDecision: Option[MvQueryHashDecision] = None
     var managedOperationOwned: Boolean                   = false
     var regularSparkChangeCapture: Boolean               = false
+
+    def accepting: Boolean = requestStatus.isEmpty && endingStatus.isEmpty
   }
 
   def apiVersion(): Int = OpenIvmInsightsContract.SchemaVersion
@@ -143,7 +145,7 @@ object OpenIvmInsightsBroker {
     val previous = if (detached) None else Some(savedProperties(context))
     val capture = app.synchronized {
       requireCondition(
-        !app.captures.contains(requestId),
+        !app.captures.contains(requestId) && !app.draining.contains(requestId),
         FailureCode.CaptureExists,
         s"request '$requestId' is already reserved"
       )
@@ -277,7 +279,8 @@ object OpenIvmInsightsBroker {
       endedAt: Long
   ): Unit =
     app.synchronized {
-      if (app.captures.get(capture.requestId).contains(capture)) {
+      if (app.draining.remove(capture.requestId)) app.requestMetrics.discard(capture.requestId)
+      else if (app.captures.get(capture.requestId).contains(capture)) {
         val requestId           = capture.requestId
         val requestedStatus     = if (succeeded) RequestStatus.Succeeded else RequestStatus.Failed
         val collectRegularSpark = !capture.managedOperationOwned
@@ -332,7 +335,6 @@ object OpenIvmInsightsBroker {
             terminal = Some(true)
           )
         )
-        if (capture.released) drop(app, capture)
       }
     }
 
@@ -390,8 +392,8 @@ object OpenIvmInsightsBroker {
             s"request '$requestId' must be ended before release"
           )
           // Events of a request that is still ending carry only its ID, so the ID stays taken until they arrived.
-          if (capture.requestStatus.isEmpty) capture.released = true
-          else drop(app, capture)
+          if (capture.requestStatus.isEmpty) app.draining += requestId
+          drop(app, capture)
         }
       }
     }
@@ -401,6 +403,8 @@ object OpenIvmInsightsBroker {
     app.captures.remove(capture.requestId)
     app.retainedEvents -= capture.events.size.toLong
     app.retainedBytes -= capture.retainedBytes
+    capture.events.clear()
+    capture.operationParents.clear()
   }
 
   def page(
@@ -424,7 +428,7 @@ object OpenIvmInsightsBroker {
     Option(Applications.get(spark.sparkContext.applicationId))
       .flatMap { app =>
         app.synchronized {
-          app.captures.get(requestId).filterNot(_.released).map { capture =>
+          app.captures.get(requestId).map { capture =>
             val remaining = capture.events.iterator.filter(_.sequence > afterSequence).toVector
             val events    = remaining.take(maxEvents)
             val next      = events.lastOption.map(_.sequence).getOrElse(afterSequence)
@@ -476,7 +480,7 @@ object OpenIvmInsightsBroker {
     val app = Applications.get(context.applicationId)
     if (app == null) return None
     val capture = app.synchronized {
-      app.captures.get(requestId).filter(value => value.requestStatus.isEmpty && value.degradation.isEmpty)
+      app.captures.get(requestId).filter(value => value.accepting && value.degradation.isEmpty)
     }
     capture.flatMap(value => emitForCapture(app, value)(event))
   }
@@ -490,7 +494,7 @@ object OpenIvmInsightsBroker {
       else {
         val app = Applications.get(context.applicationId)
         app != null && app.synchronized {
-          app.captures.get(requestId).exists(value => value.requestStatus.isEmpty && value.degradation.isEmpty)
+          app.captures.get(requestId).exists(value => value.accepting && value.degradation.isEmpty)
         }
       }
     }
@@ -499,7 +503,7 @@ object OpenIvmInsightsBroker {
   private[spark] def hasActiveRegularSparkCapture(spark: SparkSession): Boolean =
     currentCapture(spark).exists { case (app, capture) =>
       app.synchronized {
-        !capture.managedOperationOwned && capture.degradation.isEmpty
+        capture.accepting && !capture.managedOperationOwned && capture.degradation.isEmpty
       }
     }
 
@@ -578,6 +582,7 @@ object OpenIvmInsightsBroker {
     }
     val branchCode = mvQueryHashBranchCode(normalized)
     app.synchronized {
+      requireCondition(capture.accepting, FailureCode.ActiveCaptureRequired, "the annotation request has already ended")
       capture.mvQueryHashDecision = Some(normalized)
     }
 
@@ -636,7 +641,7 @@ object OpenIvmInsightsBroker {
           app.synchronized {
             app.captures
               .get(requestId)
-              .filter(_.requestStatus.isEmpty)
+              .filter(_.accepting)
               .map(capture => app -> capture)
           }
         }
@@ -669,15 +674,8 @@ object OpenIvmInsightsBroker {
     try {
       val draft = event
       app.synchronized {
-        if (!app.captures.get(capture.requestId).contains(capture)) None
-        else if (capture.requestStatus.nonEmpty) {
-          degrade(
-            capture,
-            FailureCode.EventAfterEnd,
-            "An insight event was emitted after the request ended."
-          )
-          None
-        } else {
+        if (!app.captures.get(capture.requestId).contains(capture) || !capture.accepting) None
+        else {
           observeOperation(capture, draft)
           append(app, capture, draft)
         }
@@ -685,13 +683,13 @@ object OpenIvmInsightsBroker {
     } catch {
       case error: BrokerException =>
         app.synchronized {
-          if (app.captures.get(capture.requestId).contains(capture))
+          if (capture.accepting && app.captures.get(capture.requestId).contains(capture))
             degrade(capture, error.code, error.safeMessage)
         }
         None
       case NonFatal(error) =>
         app.synchronized {
-          if (app.captures.get(capture.requestId).contains(capture))
+          if (capture.accepting && app.captures.get(capture.requestId).contains(capture))
             degrade(
               capture,
               FailureCode.EmitFailed,
