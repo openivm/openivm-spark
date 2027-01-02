@@ -6972,11 +6972,10 @@ case class CreateMaterializedViewCommand(
                 "Cannot replay the original declared CREATE load"
               )
               require(cut.versions == originalCut.versions, "Declared CREATE input cursor changed")
-              val rows = cut.initialRows(spark, plan)
+              val rows                        = cut.initialRows(spark, plan)
+              def columns(schema: StructType) = schema.fields.toSeq.map(f => f.name -> f.dataType)
               require(
-                rows.schema.fields
-                  .map(f => f.name -> f.dataType)
-                  .toSeq == t.schema.fields.map(f => f.name -> f.dataType).toSeq &&
+                ClockedCdf.sameColumns(columns(t.schema), columns(rows.schema)) &&
                   rows.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
                 "Cannot replay declared CREATE from changed or cached inputs"
               )
@@ -24875,7 +24874,9 @@ case class DropMaterializedViewCommand(
           spark,
           meta,
           restrict = !allowCascade,
-          listed = views => listings :+= generations(views)
+          listed = views =>
+            listings :+= generations(views) ++
+              StreamingDependencyCatalog.targets(spark).map(t => (t.identity, "", Option(t.deltaTableId)))
         )
 
       def changedDependencies(): Nothing = {
@@ -24906,7 +24907,11 @@ case class DropMaterializedViewCommand(
             // A first plan that failed names no readers. Only those it listed may be dropped.
             val known = if (listings.size > 1) listings.head else Set.empty[(String, String, Option[String])]
             val later = (listings.last -- known).map(_._1)
-            if (next.descendants.exists(t => later(t.identity))) changedDependencies()
+            if (
+              next.descendants.exists { t =>
+                if (t.kind == "streaming") !known((t.identity, "", Option(t.deltaTableId))) else later(t.identity)
+              }
+            ) changedDependencies()
             next
           }
         }

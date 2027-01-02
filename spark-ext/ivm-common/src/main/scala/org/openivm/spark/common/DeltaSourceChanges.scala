@@ -725,14 +725,24 @@ object DeltaSourceChanges {
             }
           case _ => false
         }
+        // A skipping reader restarts at a publication that replaced every row. An earlier build's doesn't say so: only
+        // files it kept or masked rows of, or change files, prove that it wrote no more than its changes.
+        def replacedAll = tombstones.nonEmpty && (commit.userMetadata.map(DeltaCommitClassifier.marker) match {
+          case Some(NetPublication)   => false
+          case Some(WholePublication) => true
+          case _ =>
+            tombstones.size >= before && cdc.isEmpty && tombstones.map(_.path).intersect(files.map(_.path)).isEmpty
+        })
         // A reader that cannot compare the rows of two files, or that lacks an expired file to replay, restarts at a
         // publication that replaced them all.
-        val exact = publication && (skip || tombstones.isEmpty || tombstones.size < before ||
-          ((cdf || SourceVersionDelta.supportsBagDiff(readSnapshot.schema)) && checks.present(added, removed, cdc)))
-        val overwrite = !managed && version > 0L && isOverwrite(commit) &&
-          !exact &&
+        val exact = publication && (if (skip) !replacedAll
+                                    else
+                                      tombstones.isEmpty || tombstones.size < before ||
+                                      ((cdf || SourceVersionDelta.supportsBagDiff(readSnapshot.schema)) &&
+                                        checks.present(added, removed, cdc)))
+        val overwrite = !managed && version > 0L && isOverwrite(commit) && !exact && ((skip && publication) ||
           files.size == added.size && tombstones.size == removed.size &&
-          wholeSource(current, commit, skip, before, removed, added, reviewAmbiguous(version))
+          wholeSource(current, commit, skip, before, removed, added, reviewAmbiguous(version)))
         if (overwrite) reset(operation, before)
         else if (noRows) maintenance += version
         else
@@ -838,6 +848,10 @@ object DeltaSourceChanges {
 
   private[spark] val AdaptiveFileSize = "delta.targetFileSize.adaptive"
   private[spark] val CheckpointPolicy = "delta.checkpointpolicy"
+
+  /** What a publication's commit says it wrote: its rows' net changes, or every row again. More can follow a `;`. */
+  private[spark] val NetPublication   = "openivm.publication.net"
+  private[spark] val WholePublication = "openivm.publication.whole"
 
   private val PublicationReceiptProperties =
     Set("generation", "version", "commit", "refreshId", "originalVersion", "reason")

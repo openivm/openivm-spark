@@ -178,6 +178,9 @@ package org.openivm.spark.commands {
       val settings            = FullSourceSnapshot.settings(spark)
       FullSourceSnapshot.settings(spark, plans = Seq(plan("upper('a')"))) shouldBe settings
       FullSourceSnapshot.settings(spark, plans = Seq(plan("upper(version())"))) should not be settings
+      def values(value: String) = Seq(spark.sql(s"SELECT v FROM VALUES ($value) AS t(v)").queryExecution.analyzed)
+      FullSourceSnapshot.settings(spark, plans = values("'a'")) shouldBe settings
+      FullSourceSnapshot.settings(spark, plans = values("array(version())")) should not be settings
       def window(value: String) =
         WindowPartitionKeys
           .baselineSettings(spark, org.openivm.spark.common.RefreshTypeCode.WindowPartition, false, plan(value), false)

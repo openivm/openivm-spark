@@ -62,6 +62,21 @@ class DerivedTextCdfSpec extends IvmParitySpecBase("derived-text-cdf") with CdfM
     }
   }
 
+  it("proves the distinct text of a binary column when Spark drops the grouping columns") {
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.retainGroupColumns" -> "false")) {
+      sql("CREATE TABLE dtr_src (a BINARY, b BINARY) USING DELTA")
+      sql("INSERT INTO dtr_src VALUES (X'61',X'62'),(X'61',X'62')")
+      val query = "SELECT DISTINCT CAST(a AS STRING) AS j, CAST(b AS STRING) AS k FROM dtr_src"
+      sql(s"CREATE MATERIALIZED VIEW dtr_mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      for (row <- Seq("(X'63',NULL)", "(X'64',X'65')")) {
+        sql(s"INSERT INTO dtr_src VALUES $row")
+        ExactTextCdf.forgetProofsForTesting()
+        refreshMv("dtr_mv")
+        assertMvCorrect("dtr_mv", query)
+      }
+    }
+  }
+
   it("refreshes derived text of a view that an earlier build registered without its records") {
     sql("CREATE TABLE dtl_src (id INT, v STRING, m MAP<STRING,STRING>) USING DELTA")
     sql("CREATE TABLE dtl_peer (id INT, v STRING) USING DELTA")

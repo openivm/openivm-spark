@@ -463,10 +463,12 @@ private[commands] object ExactTextCdf {
         case Distinct(input: Project)
             if inputs.size == 1 && meta.refreshType == RefreshTypeCode.AggregateGroup &&
               !meta.properties.get(DistinctPresence.Property).contains("true") =>
-          val keys = prior.initialRows(spark, input)
+          val keys    = prior.initialRows(spark, input)
+          val columns = keys.columns.toSeq.map(k => col(DistinctPresence.quote(k)))
           val counts = keys
-            .groupBy(keys.columns.toSeq.map(k => col(DistinctPresence.quote(k))): _*)
-            .agg(count(lit(1)).as(DistinctPresence.CountColumn))
+            .groupBy(columns.map(_.as(NetProjection.unusedName(keys, "openivm_group"))): _*)
+            .agg(count(lit(1)).as(DistinctPresence.CountColumn), columns: _*)
+            .select(columns :+ col(DistinctPresence.CountColumn): _*)
           val held = MvProjectionSource.project(
             rows,
             query.schema,

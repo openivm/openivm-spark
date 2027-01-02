@@ -123,7 +123,7 @@ abstract class MaterializedDropCascadeScenarios extends IvmParitySpecBase("mv-dr
     }
   }
 
-  Seq("late", "leaf").foreach { reader =>
+  Seq("late", "leaf", "stream").foreach { reader =>
     it(s"refuses a CASCADE whose first plan failed when '$reader' was created after it listed the readers") {
       spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")
       val db = s"mdc_failed_${reader}_$modeLabel"
@@ -133,19 +133,30 @@ abstract class MaterializedDropCascadeScenarios extends IvmParitySpecBase("mv-dr
       sql(s"CREATE MATERIALIZED VIEW $db.leaf AS SELECT id FROM $db.p")
       val changed = new AtomicBoolean()
       val session = spark.newSession()
-      intercept[AnalysisException] {
-        CommandConcurrencyInjection.sampleStage.withValue(Some { stage =>
-          if (stage == "cascade_readers" && changed.compareAndSet(false, true)) {
-            val other = new FutureTask[Unit](() => {
-              session.sql(s"DROP MATERIALIZED VIEW $db.leaf").collect()
-              session.sql(s"CREATE MATERIALIZED VIEW $db.$reader AS SELECT id FROM $db.p").collect()
-              ()
-            })
-            new Thread(other).start()
-            other.get(90, TimeUnit.SECONDS)
-          }
-        })(sql(s"DROP MATERIALIZED VIEW $db.p CASCADE").collect())
-      }.getMessage should include("dependencies changed during DROP admission")
+      val archive = FeatureGate.StreamingCheckpointArchiveUriKey
+      for (s <- Seq(spark, session)) s.conf.set(archive, new File(warehouseDir, "archive").toURI.toString)
+      val create  = if (reader == "stream") "STREAMING TABLE" else "MATERIALIZED VIEW"
+      val source  = if (reader == "stream") s"STREAM $db.p" else s"$db.p"
+      def writers = session.streams.active.toSeq
+      try
+        intercept[AnalysisException] {
+          CommandConcurrencyInjection.sampleStage.withValue(Some { stage =>
+            if (stage == "cascade_readers" && changed.compareAndSet(false, true)) {
+              val other = new FutureTask[Unit](() => {
+                session.sql(s"DROP MATERIALIZED VIEW $db.leaf").collect()
+                session.sql(s"CREATE $create $db.$reader AS SELECT id FROM $source").collect()
+                writers.foreach(_.processAllAvailable())
+                ()
+              })
+              new Thread(other).start()
+              other.get(90, TimeUnit.SECONDS)
+            }
+          })(sql(s"DROP MATERIALIZED VIEW $db.p CASCADE").collect())
+        }.getMessage should include("dependencies changed during DROP admission")
+      finally {
+        spark.conf.unset(archive)
+        writers.foreach(_.stop())
+      }
       for (view <- Seq("p", reader)) assertMvCorrect(s"$db.$view", "SELECT 1 AS id")
     }
   }
