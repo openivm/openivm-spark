@@ -759,10 +759,19 @@ change of the engine.
 For a view without a recorded computation on this cluster, its load on another one or
 the size of its inputs gives the estimate, so views of older engines need no new
 `CREATE`. The rows and the net change feed are those of the full repair. These choices
-apply only to definitions without ties, returned floating-point sums or averages, or other values a
-second evaluation could change, and all only on the cluster size CREATE measured. With
+apply only to definitions without ties or other values a second evaluation could change,
+and all only on the cluster size CREATE measured. A definition that returns floating-point
+sums or averages computes first until a computation differs from the stored rows by
+rounding alone; from then on it repairs. With
 `spark.openivm.profile.refresh=true` the `window_repair_limit`,
 `group_repair_limit` or `left_join_repair_limit` step reports the decision.
+
+A sum of floating-point values can end in other digits whenever Spark adds the values
+again, for example after it loses an executor with its shuffle files. A refresh that
+compares computed with stored rows therefore keeps the rows that differ once, apart from
+how it computed them: its counts, the rows it removes and appends and the change feed
+all read that copy. If an executor is lost with part of it, the refresh fails before it
+commits and can run again.
 
 Lookup changes are traced to candidate partitions before ranking. When
 reconstructing composite keys from both source cuts, Spark includes every

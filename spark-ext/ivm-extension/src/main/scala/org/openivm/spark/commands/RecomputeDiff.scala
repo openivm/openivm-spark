@@ -287,6 +287,23 @@ private[commands] object RecomputeDiff {
       output: Option[MvStateLag.ProjectionTarget] = None,
       timed: Timed = Untimed,
       targetScope: Option[String] = None
+  ): (Long, Long) =
+    // The counts, the branch they choose, the rows removed and the rows appended must be the same rows (#842).
+    if (DetachedRows.detached(changed)) written(spark, location, changed, schema, output, timed, targetScope)
+    else {
+      val (rows, data) = DetachedRows(changed)
+      try written(spark, location, rows, schema, output, timed, targetScope)
+      finally data.unpersist()
+    }
+
+  private def written(
+      spark: SparkSession,
+      location: String,
+      changed: DataFrame,
+      schema: StructType,
+      output: Option[MvStateLag.ProjectionTarget],
+      timed: Timed,
+      targetScope: Option[String]
   ): (Long, Long) = {
     // Delta plans a MERGE's source again. Read from the rows a caller cached, it plans none of their inputs again,
     // each of which would list that input's files once more (#437).
@@ -304,7 +321,7 @@ private[commands] object RecomputeDiff {
           }
           .reduceOption(_ + _)
           .map(max)
-    // The first read of the cached rows runs the recomputation and the comparison.
+    // Every later read returns the rows these counts read.
     val stats = timed(ChangedRowsStep) {
       cached
         .agg(
