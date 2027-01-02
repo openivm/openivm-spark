@@ -87,6 +87,10 @@ private[commands] object WriteSizing {
       (sized(rows, bytes, computed = true), bytes)
     }
 
+  /** `rows`, a computed result of `count` rows, on the [[writers]] of the bytes that many rows of its columns hold. */
+  def measured(rows: DataFrame, count: BigInt): DataFrame =
+    sized(rows, count * EstimationUtils.getSizePerRow(rows.queryExecution.analyzed.output), computed = true)
+
   /** `query`, a SELECT of rows to write, sized by its plan's estimate as [[sized]] sizes a result still to compute. */
   def sizedSql(spark: SparkSession, query: String): String =
     try {

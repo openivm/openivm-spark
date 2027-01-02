@@ -10,7 +10,7 @@ import org.apache.spark.sql.delta.actions.{Action, AddCDCFile}
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{col, lit, min, row_number, struct, sum, when}
+import org.apache.spark.sql.functions.{col, count, lit, min, row_number, struct, sum, when}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.openivm.spark.analyzer.WindowChangeFiles
@@ -179,12 +179,24 @@ private[commands] object PublishedChanges {
         val sign = col(SignColumn)
         val stats = observed("publish_read") {
           ShuffleSizing.withSized(spark, inputBytes) {
-            net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
+            net
+              .agg(
+                min(sign),
+                sum(when(sign < 0, -sign).otherwise(0L)),
+                sum(when(sign > 0, sign).otherwise(0L)),
+                count(lit(1))
+              )
+              .head()
           }
         }
         readComplete = true
+        // Only the rows that differ remain, in the partitions of every row the comparison read. Read and write them
+        // by the counts the aggregation above measured, so a few changed rows make one file (#830).
+        lazy val changed       = WriteSizing.measured(net, BigInt(stats.getLong(3)))
+        lazy val removedCopies = BigInt(stats.getLong(1))
+        lazy val addedCopies   = BigInt(stats.getLong(2))
         if (stats.isNullAt(0)) Nil
-        else if (stats.getLong(0) > 0) write(NetProjection.expand(net))
+        else if (stats.getLong(0) > 0) write(WriteSizing.measured(NetProjection.expand(changed), addedCopies))
         else {
           DeltaLog.assertRemovable(head)
           val canVectorize =
@@ -212,7 +224,7 @@ private[commands] object PublishedChanges {
               return observed("publish_replace")(PublishedTable.replace(txn, currentRows.get()))
           }
           val key      = struct(schema.fields.toSeq.map(CdfNetChangeGrouping.key): _*)
-          val negative = net.filter(col(SignColumn) < 0)
+          val negative = changed.filter(col(SignColumn) < 0)
           val removed  = negative.select(key.as("removedKey"), (-col(SignColumn)).as("copies"))
           val filter = observed("publish_read") {
             if (explicitCdf) None else RemovalScanBounds.predicate(negative, head)
@@ -235,7 +247,7 @@ private[commands] object PublishedChanges {
                 }
               }
               if (deleted != stats.getLong(1)) throw new MissingPublishedCopies
-              actions -> NetProjection.expand(net.filter(col(SignColumn) > 0))
+              actions -> WriteSizing.measured(NetProjection.expand(changed.filter(col(SignColumn) > 0)), addedCopies)
             } else {
               // Without deletion vectors, rewrite only files holding the requested copies, not the whole table.
               val counts = observed("publish_read") {
@@ -249,19 +261,21 @@ private[commands] object PublishedChanges {
                 paths(new Path(head.deltaLog.dataPath, new Path(java.net.URI.create(f.path))).toUri.getPath)
               )
               require(paths.nonEmpty && paths.size == touched.size, "Cannot locate published rows")
-              val existing = head.deltaLog.createDataFrame(head, touched, isStreaming = false)
-              touched.map(_.remove) -> NetProjection.replacement(padStored(txn, existing), net)
+              val existing  = head.deltaLog.createDataFrame(head, touched, isStreaming = false)
+              val rewritten = NetProjection.replacement(padStored(txn, existing), changed)
+              val kept      = touched.map(_.numLogicalRecords)
+              touched.map(_.remove) -> (
+                if (kept.forall(_.nonEmpty))
+                  WriteSizing.measured(rewritten, BigInt(kept.flatten.sum) - removedCopies + addedCopies)
+                else WriteSizing.sized(rewritten, BigInt(touched.map(_.size).sum), computed = true)
+              )
             }
             val written =
               if (!explicitCdf && (vectors || exactFeed) && CDCReader.isCDCEnabledOnTable(txn.metadata, spark)) {
                 // The change feed describes the signed copies, not the files re-added with a new deletion vector.
-                val data   = replacement.withColumn(CDCReader.CDC_TYPE_COLUMN_NAME, lit(null).cast("string"))
-                val output = data.unionByName(NetProjection.images(net))
-                val sized =
-                  if (vectors)
-                    WriteSizing.sized(output, output.queryExecution.optimizedPlan.stats.sizeInBytes, computed = true)
-                  else output
-                val actions = write(sized)
+                val data    = replacement.withColumn(CDCReader.CDC_TYPE_COLUMN_NAME, lit(null).cast("string"))
+                val images  = WriteSizing.measured(NetProjection.images(changed), addedCopies + removedCopies)
+                val actions = write(data.unionByName(images))
                 require(actions.exists(_.isInstanceOf[AddCDCFile]), "Missing publication change files")
                 actions
               } else write(replacement)
@@ -269,11 +283,12 @@ private[commands] object PublishedChanges {
           }
           if (!explicitCdf) dataActions
           else {
-            val inserts = NetProjection.expand(net.filter(sign > 0)).withColumn("_change_type", lit("insert"))
+            val inserts = NetProjection.expand(changed.filter(sign > 0)).withColumn("_change_type", lit("insert"))
             val deletes = NetProjection
-              .expand(net.filter(sign < 0).withColumn(SignColumn, -sign))
+              .expand(changed.filter(sign < 0).withColumn(SignColumn, -sign))
               .withColumn("_change_type", lit("delete"))
-            WindowChangeFiles.withImages(head.metadata.id, head.version, inserts.unionByName(deletes)) {
+            val images = WriteSizing.measured(inserts.unionByName(deletes), addedCopies + removedCopies)
+            WindowChangeFiles.withImages(head.metadata.id, head.version, images) {
               WindowChangeFiles.forCommit(txn, dataActions)
             }
           }
