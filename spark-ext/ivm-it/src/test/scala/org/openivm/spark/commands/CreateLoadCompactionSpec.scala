@@ -26,6 +26,43 @@ class CreateLoadCompactionSpec extends IvmParitySpecBase("create-load-compaction
   private def files(table: String): Long =
     sql(s"DESCRIBE DETAIL $table").select("numFiles").head().getLong(0)
 
+  it("keeps explicit compaction disabled when creating and replacing a view") {
+    sql("CREATE TABLE load_compact_off_src(k INT) USING DELTA")
+    sql("INSERT INTO load_compact_off_src VALUES (1), (2)")
+    val view    = "load_compact_off_mv"
+    val query   = "SELECT k FROM load_compact_off_src"
+    val options = s"TBLPROPERTIES ('$Property' = 'false')"
+    for (verb <- Seq("CREATE", "CREATE OR REPLACE")) {
+      sql(s"$verb MATERIALIZED VIEW $view $options AS $query")
+      DeltaTableVersion.requireSnapshot(spark, mvDataLocation(view)).metadata.configuration(Property) shouldBe "false"
+    }
+    sql("INSERT INTO load_compact_off_src VALUES (3)")
+    refreshMv(view)
+    operations(s"delta.`${mvDataLocation(view)}`") should not contain "OPTIMIZE"
+    assertMvCorrect(view, query)
+  }
+
+  it("applies the declared compaction setting once when adopting a publication destination") {
+    val view  = "load_compact_pub_mv"
+    val out   = "load_compact_pub_out"
+    val query = "SELECT k FROM load_compact_pub_src"
+    sql("CREATE TABLE load_compact_pub_src(k INT) USING DELTA")
+    sql("INSERT INTO load_compact_pub_src VALUES (1), (2)")
+    sql(s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('$Property' = 'true') AS $query")
+    def head = DeltaTableVersion.registeredDeltaLogOption(spark, out).get.update()
+    val stamp = s"${head.metadata.id}@${head.version}"
+    val ddl = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES (" +
+      s"'openivm.publish.table'='$out', 'openivm.publish.takeover'='$stamp', '$Property'='false') AS $query"
+    sql(ddl)
+    head.metadata.configuration(Property) shouldBe "false"
+    sql(s"ALTER TABLE $out SET TBLPROPERTIES ('$Property'='true')")
+    sql(ddl)
+    sql("INSERT INTO load_compact_pub_src VALUES (3)")
+    refreshMv(view)
+    head.metadata.configuration(Property) shouldBe "true"
+    assertMvCorrect(out, query)
+  }
+
   it("writes the initial load once and compacts later under the table's own threshold") {
     sql("CREATE TABLE load_inputs(tag STRING, n INT) USING DELTA")
     sql("INSERT INTO load_inputs VALUES ('a',1),('b',2),('c',3)")

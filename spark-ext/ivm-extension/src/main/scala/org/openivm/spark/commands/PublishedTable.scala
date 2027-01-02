@@ -620,10 +620,15 @@ private[commands] object PublishedTable {
         val txn = new OptimisticTransaction(log, None, head)
         txn.readWholeTable()
         // Use the declaration, not the backing table's engine-managed properties.
-        val declared = declaration
-          .filter(_ => fresh || reclaim)
-          .map(cmd => deltaProperties(cmd.properties))
-          .getOrElse(Map.empty[String, String])
+        val declared = declaration.fold(Map.empty[String, String]) { cmd =>
+          if (fresh || reclaim) deltaProperties(cmd.properties)
+          else if (!attached)
+            deltaProperties(cmd.properties.filter { case (key, _) =>
+              key.equalsIgnoreCase("delta.autoOptimize.autoCompact") ||
+              key.equalsIgnoreCase("delta.autoOptimize.optimizeWrite")
+            })
+          else Map.empty
+        }
         val configuration = state ++ declared ++ stamp
         val layout =
           if (fresh) initialize(txn, declaration.get, rows.schema, props(Destination), configuration)
