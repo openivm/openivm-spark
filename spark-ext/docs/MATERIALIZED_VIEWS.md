@@ -232,7 +232,15 @@ can skip files using known partition values or supported Delta statistics.
 A limit or expired backing change history can require comparing the current
 backing and public snapshots, preserving row multiplicity and reconciling their
 net difference. Missing history never becomes an empty change set and does
-not bypass the destination's external-write guard. Use
+not bypass the destination's external-write guard. For a DV-enabled publication,
+an incremental feed removing more than half its logical rows can replace its
+files in one transaction instead of locating every removed copy and writing
+explicit change files. This requires complete row counts accounting for existing
+deletion vectors; sparse changes and takeovers retain their existing paths.
+The table identity and properties stay unchanged. Delta derives the replacement's
+complete delete/insert feed from the retired and added files, including unchanged
+rows, rather than storing a separate net-only feed. This does not change the MV's
+refresh strategy. Use
 `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1 FULL` for an explicit
 rebuild of the MV itself. If the identity, schema or external
 write guard fails, stop and reconcile; never advance the guard blindly.
