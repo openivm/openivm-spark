@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.catalyst.parser.ParseException
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.compiler.SparkExpressionPrepass
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -56,6 +57,46 @@ class OuterSetFilterGuardCdfSpec extends IvmParitySpecBase("outer-set-filter-gua
     val query = s"SELECT code,n,qty FROM (SELECT * FROM $left UNION SELECT * FROM $right) u WHERE n <> 'x' " +
       "ORDER BY qty DESC,code,n LIMIT 3"
     refuseCreate("ostfg_top_v", query)
+  }
+
+  it("refuses outer DISTINCT filters behind hints, column aliases, CTE definitions and repartitions") {
+    val (left, _)  = sources("wrapped")
+    val underlying = s"(SELECT DISTINCT code,n FROM $left)"
+    Seq(
+      s"SELECT /*+ REPARTITION(1) */ code,n FROM $underlying d WHERE n <> 'x'",
+      s"SELECT code,n FROM (SELECT /*+ REPARTITION(1) */ DISTINCT code,n FROM $left) d WHERE n <> 'x'",
+      s"SELECT code,n FROM (WITH x AS (SELECT code,n FROM $left) SELECT DISTINCT code,n FROM x) d WHERE n <> 'x'",
+      s"SELECT c,m FROM $underlying d(c,m) WHERE m <> 'x'"
+    ).zipWithIndex.foreach { case (query, index) =>
+      withClue(s"$query: ")(refuseCreate(s"ostfg_wrapped_$index", query))
+    }
+    Seq("DISTRIBUTE", "CLUSTER").foreach { clause =>
+      val query = s"SELECT code,n FROM $underlying d WHERE n <> 'x' $clause BY code"
+      val view  = "ostfg_wrapped_repartition_v"
+      // Neither clause reaches the guard at CREATE with the pinned native parser.
+      intercept[ParseException](sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query"))
+      intercept[IllegalStateException] {
+        LostOuterSetFilter.requireSupported(spark, id(view), query, RefreshTypeCode.GroupRecompute)
+      }.getMessage should include("outer filter")
+    }
+  }
+
+  it("preserves a real outer COUNT and an inner grouping without DISTINCT") {
+    val (left, right) = sources("group")
+    val countView     = "ostfg_group_count_v"
+    val keysView      = "ostfg_group_keys_v"
+    val count         = s"SELECT COUNT(*) AS c FROM (SELECT * FROM $left UNION SELECT * FROM $right) u WHERE n <> 'x'"
+    val keys          = s"SELECT code,n FROM (SELECT code,n FROM $left GROUP BY code,n) d WHERE n <> 'x'"
+    val controls      = Seq(countView -> count, keysView -> keys)
+    controls.foreach { case (view, query) =>
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertMvCorrect(view, query)
+    }
+    sql(s"INSERT INTO $left VALUES ('E', 'x', 5), ('F', 'y', 6)")
+    controls.foreach { case (view, query) =>
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
   }
 
   it("preserves a UNION CTE whose predicate survives the initial load and refresh") {
