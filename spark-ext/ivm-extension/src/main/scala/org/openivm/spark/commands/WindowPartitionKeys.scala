@@ -5286,8 +5286,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // Empty CTAS can still have a Parquet file. Limit this extra check to
       // targets small enough to read for the cost of opening a file.
       lazy val emptyOrdinal = ordinal.exists(o => !o.hasConstant && o.clock.isEmpty) &&
-        (head.numOfFiles == 0L || (EmptyWindowInputs.mayBeEmpty(head) &&
-          head.sizeInBytes <= spark.sessionState.conf.filesOpenCostInBytes && stored.isEmpty))
+        (SnapshotFacts.files(head) == 0L && head.numOfFiles == 0L || (EmptyWindowInputs.mayBeEmpty(head) &&
+          SnapshotFacts.bytes(head) <= spark.sessionState.conf.filesOpenCostInBytes && stored.isEmpty))
       if (window && ordinal.isEmpty && planner.sameWindowInputs()) {
         verifyTarget()
         profile.appendStep("window_execution_scope", "scope=unchanged_projection;changed_keys=0;selected_rows=0", 0L)
@@ -5569,7 +5569,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val checked =
         if (
           lookupInserts && added.isEmpty && current.singleWriter && current.size > 0 && fields.size > 1 &&
-          head.sizeInBytes <= spark.sessionState.conf.filesOpenCostInBytes
+          SnapshotFacts.bytes(head) <= spark.sessionState.conf.filesOpenCostInBytes
         )
           Some(planner.stage(prior, s"${kind}_prior", measure = true))
         else None
