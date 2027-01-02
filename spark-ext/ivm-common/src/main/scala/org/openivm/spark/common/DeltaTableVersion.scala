@@ -111,15 +111,16 @@ object DeltaTableVersion {
           .orElse(analyzerDeltaLog(spark, tableNameOrPath))
           .getOrElse {
             val id = CatalystSqlParser.parseTableIdentifier(tableNameOrPath)
-            if (isView(spark, id)) throw new IllegalArgumentException(s"$tableNameOrPath is a view of no Delta table")
-            DeltaLog.forTable(spark, id)
+            if (DeltaTableIdentifier.isDeltaPath(spark, id)) DeltaLog.forTable(spark, id)
+            else {
+              // A view has the table it reads, if any. What its own folder holds is not that table.
+              val table = SessionCatalogLookup.getTableMetadata(spark, id)
+              if (table.tableType == CatalogTableType.VIEW)
+                throw new IllegalArgumentException(s"$tableNameOrPath is a view of no Delta table")
+              DeltaLog.forTable(spark, table)
+            }
           }
     }
-
-  // A view has the table it reads, if any. What its own folder holds is not that table.
-  private def isView(spark: SparkSession, id: TableIdentifier): Boolean =
-    try SessionCatalogLookup.getTableMetadata(spark, id).tableType == CatalogTableType.VIEW
-    catch { case NonFatal(_) => false }
 
   /** The committed `DeltaLog` `tableNameOrPath` names, or `None` when it is not
     * a readable committed Delta table. Same resolution as [[deltaLogFor]] with
