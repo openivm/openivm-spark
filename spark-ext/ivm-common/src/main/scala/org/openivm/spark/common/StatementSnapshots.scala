@@ -59,7 +59,13 @@ object StatementSnapshots extends Logging {
     // While the statement plans (see [[planning]]), and why it must start over (see [[refreshing]]).
     var looks: Option[Looks]       = None
     var startsOver: Option[String] = None
+    var rehearsal                  = Option.empty[Rehearsal]
   }
+
+  /** A statement that only plans (see [[rehearsing]]), the folders of the tables that this driver's own refreshes
+    * write, and whether it should end.
+    */
+  private final class Rehearsal(val own: Set[String], val stopped: () => Boolean)
 
   /** What a statement found since `since`, while it plans: catalog entries and, by log, the ID of its table, None when
     * it has none, and the commits listed from a version on. An entry or a table can be read again meanwhile, so the
@@ -123,6 +129,34 @@ object StatementSnapshots extends Logging {
       }
   }
 
+  /** Runs `body`, a refresh, as far as it reads no rows and writes nothing, and discards what it found: the
+    * [[LookupCache]] and Delta keep the commits and the versions it read. It ends at its first write, at its first read
+    * of a table's rows (see [[reads]]) and at the first look after it is `stopped`. `own` are the folders of the tables
+    * that this driver's own refreshes write.
+    *
+    * @return why it ended, or None when `body` returned
+    */
+  private[spark] def rehearsing(own: Set[String], stopped: () => Boolean)(body: => Unit): Option[String] = {
+    require(scope.get == null, "A statement is running on this thread")
+    statement(scansLatest = false) {
+      val current = scope.get
+      current.remembers = true
+      current.rehearsal = Some(new Rehearsal(own, stopped))
+      try body
+      catch { case failure: Throwable if current.startsOver.isDefined && !fatal(failure) => () }
+      current.startsOver
+    }
+  }
+
+  private def fatal(failure: Throwable): Boolean = (failure ne StartsOver) && !NonFatal(failure)
+
+  /** Whether the statement running on this thread is a rehearsal (see [[rehearsing]]). */
+  private[spark] def rehearses: Boolean = Option(scope.get).exists(_.rehearsal.isDefined)
+
+  /** The statement is about to read a table's rows, or to ask what other refreshes wait for. */
+  private[spark] def reads(): Unit =
+    Option(scope.get).filter(_.rehearsal.isDefined).foreach(startOver(_, "it is about to read rows"))
+
   private object StartsOver extends ControlThrowable
 
   private def startOver(current: Scope, reason: String): Nothing = {
@@ -185,7 +219,7 @@ object StatementSnapshots extends Logging {
     * same time, at each table and catalog entry it planned with, and starts over if one is not the same by now.
     */
   private[spark] def planned(spark: SparkSession): Unit =
-    for (current <- Option(scope.get); looks <- current.looks) {
+    for (current <- Option(scope.get) if current.rehearsal.isEmpty; looks <- current.looks) {
       current.since = System.currentTimeMillis() + 1L
       current.looks = None
       while (System.currentTimeMillis() < current.since) Thread.onSpinWait()
@@ -264,11 +298,30 @@ object StatementSnapshots extends Logging {
   private[common] def hasEntry(spark: SparkSession, id: TableIdentifier): Boolean =
     looks.isDefined && Try(SessionCatalogLookup.getTableMetadata(spark, id)).isSuccess
 
-  private[common] def rememberEntry(spark: SparkSession, id: TableIdentifier, table: CatalogTable): Unit =
+  private[common] def rememberEntry(spark: SparkSession, id: TableIdentifier, table: CatalogTable): Unit = {
+    checkStopped()
     looks.foreach { current =>
       val key = entryKey(spark, id)
       current.entries.update(key, table)
       current.first.getOrElseUpdate(key, table)
+    }
+  }
+
+  private def checkStopped(): Unit =
+    for (current <- Option(scope.get); rehearsal <- current.rehearsal if rehearsal.stopped())
+      startOver(current, "it was stopped")
+
+  // Storage can know the time of a commit by the second only, and Delta takes a log whose newest commit has the same
+  // number and time for the one it loaded. So a log that another table could still replace in that second is not kept.
+  private def checkSettled(log: DeltaLog, snapshot: Snapshot): Unit =
+    for (current <- Option(scope.get); rehearsal <- current.rehearsal) {
+      val settled = snapshot.version < 0L || rehearsal.own(log.dataPath.toString) ||
+        snapshot.logSegment.lastCommitFileModificationTimestamp < current.since - 2000L
+      if (!settled) {
+        DeltaLog.invalidateCache(SparkSession.active, log.dataPath)
+        startOver(current, s"${log.dataPath} has just changed")
+      }
+      checkStopped()
     }
 
   private def entryKey(spark: SparkSession, id: TableIdentifier): (AnyRef, TableIdentifier) = {
@@ -286,6 +339,7 @@ object StatementSnapshots extends Logging {
     saw(log, log.update(checkIfUpdatedSinceTs = looks.map(_.since).orElse(asked)))
 
   private def saw(log: DeltaLog, snapshot: Snapshot): Snapshot = {
+    checkSettled(log, snapshot)
     looks.foreach(_.tables.getOrElseUpdate(log.dataPath.toString, log -> tableId(snapshot)))
     snapshot
   }

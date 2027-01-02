@@ -3,7 +3,7 @@ package org.openivm.spark.common.rocksdb
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, LocalFileSystem, Path, RawLocalFileSystem}
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.{FeatureGate, MvMetadata, OpenIvmStatePaths}
+import org.openivm.spark.common.{FeatureGate, MvMetadata, OpenIvmStatePaths, StatementSnapshots}
 import org.openivm.spark.telemetry.{BoundedTelemetryQueue, BoundedTelemetryRuntime}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 
@@ -487,7 +487,8 @@ private[openivm] object OpenIvmStateBarrier {
     * application fails before it changes anything; `writer = false` is only for reads that need the barrier, and
     * such a scope changes no durable generation.
     */
-  def withMutation[A](spark: SparkSession, writer: Boolean = true)(body: => A): A =
+  def withMutation[A](spark: SparkSession, writer: Boolean = true)(body: => A): A = {
+    if (writer && StatementSnapshots.rehearses) StatementSnapshots.writes()
     if (OpenIvmStateSync.guardedSqlEnabled(spark) || stateSyncConfigured(spark)) {
       OpenIvmStateSync.maybeRestore(spark)
       val state = forRoot(root(spark))
@@ -498,6 +499,7 @@ private[openivm] object OpenIvmStateBarrier {
       if (writer) withRootMutation(state, diagnostic = false, durable = true)(body)
       else withRead(state)(body)
     } else body
+  }
 
   /** [[withMutation]] for a body whose every state change is a write to a RocksDB store under the root. Those writes
     * report themselves, so a body that writes nothing changes no durable generation.

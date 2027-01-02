@@ -107,6 +107,17 @@ object SparkSessionAccess {
     }
   }
 
+  /** Runs `body` with the job group `group` and none of the Spark properties this thread has or inherited. */
+  def withOwnProperties[A](spark: SparkSession, group: String)(body: => A): A = {
+    val context  = spark.sparkContext
+    val previous = context.getLocalProperties
+    context.setLocalProperties(new java.util.Properties)
+    try {
+      context.setJobGroup(group, group)
+      body
+    } finally context.setLocalProperties(previous)
+  }
+
   /** Clone `spark`, install the clone as the active session for this thread,
     * and run `body` with that isolated session. The clone's temporary views are
     * forgotten when `body` ends (see [[releaseTempViews]]).

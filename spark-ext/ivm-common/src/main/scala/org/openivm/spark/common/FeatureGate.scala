@@ -1149,6 +1149,15 @@ object FeatureGate {
   def lookupCacheEnabled(spark: SparkSession): Boolean =
     sessionConf(spark, LookupCacheEnabledKey).exists(_.trim.equalsIgnoreCase("true"))
 
+  /** Plan the next refresh of a view while the views it reads still refresh, and discard the plan, so that the
+    * [[LookupCache]] and Delta already hold what the refresh will read (default `false`). Needs
+    * [[LookupCacheEnabledKey]].
+    */
+  val LookAheadEnabledKey: String = "spark.openivm.lookAhead.enabled"
+
+  def lookAheadEnabled(spark: SparkSession): Boolean =
+    lookupCacheEnabled(spark) && sessionConf(spark, LookAheadEnabledKey).exists(_.trim.equalsIgnoreCase("true"))
+
   /** The entries of [[DeltaInputsSkipChangeCommitsDatabasesKey]], in order and without blanks or repeats. */
   def deltaInputsSkipChangeCommitsDatabases(spark: SparkSession): Seq[String] =
     spark.conf

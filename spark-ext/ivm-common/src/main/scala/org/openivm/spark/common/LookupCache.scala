@@ -62,10 +62,14 @@ private[spark] object LookupCache {
       catch { case failed: ExecutionException => throw Option(failed.getCause).getOrElse(failed) }
     }
 
-    /** The answer, or None when the look failed, also because the engine's Delta or Spark has another interface. */
+    /** The answer, or None when the look failed, also because the engine's Delta or Spark has another interface, or
+      * because another thread that made it was stopped.
+      */
     def answer(): Option[T] =
-      try Some(await())
-      catch { case NonFatal(_) | _: LinkageError => None }
+      try {
+        run()
+        Some(result.get())
+      } catch { case _: ExecutionException | _: LinkageError => None }
   }
 
   private val threadIds = new AtomicInteger

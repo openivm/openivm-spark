@@ -1245,6 +1245,7 @@ private[commands] object CdfNetChangeMemo {
   def getOrCompute(source: Source, startExclusive: Long, endInclusive: Long, byteExact: Boolean = false)(
       compute: => Boolean
   ): Boolean = {
+    StatementSnapshots.reads()
     val key    = (source, startExclusive, endInclusive, byteExact)
     val cached = verdicts.get(key)
     if (cached != null) return cached.booleanValue()
@@ -9280,7 +9281,58 @@ case class RefreshMaterializedViewCommand(
   // their dependencies; see RefreshShuffleScope.
   override def run(spark: SparkSession): Seq[Row] = EvaluationClock.scoped(spark)(refreshStatement(spark))
 
-  private def refreshStatement(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
+  /** Plans this refresh, without its locks and without a write, and discards the plan (see
+    * [[StatementSnapshots.rehearsing]]).
+    *
+    * @return why it ended, or None for a view that is not there or whose refresh does not use the lookup cache
+    */
+  private[commands] def rehearse(spark: SparkSession, stopped: () => Boolean): Option[String] = {
+    import MvCommandHelper._
+    def planned(own: SparkSession, view: MvMetadata, upstreams: Seq[DirectMvDependency]): Unit = {
+      StatementSnapshots.planning()
+      RefreshLookups.held(own, name, view)
+      val cuts = validateUpstreamMvDependenciesUnderLock(own, name, upstreams, view.sourceTables)
+      withIsolatedCommandSession(own) { cloned =>
+        DeltaWriteTransactions.recording { writes =>
+          runUnderLock(
+            cloned,
+            Some(view),
+            0L,
+            _ => (),
+            (_, _, _) => (),
+            (_, _, _, _) => (),
+            own,
+            upstreams,
+            cuts,
+            None,
+            writes
+          )
+        }
+      }
+    }
+    if (!ordinary(spark)) None
+    else org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+      MvCatalog.lookupForRelation(isolated, name).flatMap { view =>
+        MvCreationNamespace.resolve(isolated, view).foreach(_.applyTo(isolated, sqlIdent(name)))
+        val upstreams = upstreamMvDependencies(metaName(name), Some(view))
+        val written = upstreams.map(_.deltaLogDataPath) ++ upstreams
+          .flatMap(up => MvCatalog.lookup(isolated, isolated.sessionState.sqlParser.parseTableIdentifier(up.key)))
+          .flatMap(_.properties.get(PublishedTable.Location))
+        StatementSnapshots.rehearsing((view.location +: written).map(new Path(_).toString).toSet, stopped) {
+          EvaluationClock.scoped(isolated) {
+            LakehouseRoots.command(isolated, dryRun = true) {
+              LogInputs.scoped(withPreciseTimestampWrites(isolated)(planned(_, view, upstreams)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private def refreshStatement(spark: SparkSession): Seq[Row] =
+    LookAhead.refreshing(spark, name)(refreshedStatement(spark))
+
+  private def refreshedStatement(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
     // After a CREATE IF NOT EXISTS that restated the view while refreshes of it were stopped, this refresh publishes,
     // or restores and replays, them where it can, and resumes the view's inputs only where it refuses (#518).
     val resumable =
@@ -10378,6 +10430,7 @@ case class RefreshMaterializedViewCommand(
     val viewLabel  = sqlIdent(name)
     val viewMeta   = metaName(name)
     val threadName = Thread.currentThread().getName
+    val rehearsed  = StatementSnapshots.rehearses
     val profile    = RefreshProfile.start(spark, viewMeta, RefreshProfile.Mode.Refresh)
     val refreshId  = profile.refreshId
     val sqlLog     = RefreshSqlLog.start(spark, refreshId, viewMeta, RefreshSqlLog.ModeRefresh)
@@ -10410,7 +10463,7 @@ case class RefreshMaterializedViewCommand(
     var computeInstead = Option.empty[String => Boolean]
     var repairRefusal  = Option.empty[String]
 
-    def emitEnd(outcome: String, refreshTypeName: String, pendingDeltas: Int): Unit = {
+    def emitEnd(outcome: String, refreshTypeName: String, pendingDeltas: Int): Unit = if (!rehearsed) {
       if (!endEmitted && outcome == "incremental_strict_rejected") {
         val reason = repairRefusal.orElse(decisionReason).getOrElse("no_repair")
         if (computeInstead.exists(_(reason))) {

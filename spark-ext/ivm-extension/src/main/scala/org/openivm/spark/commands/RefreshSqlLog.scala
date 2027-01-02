@@ -1,7 +1,13 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.{FeatureGate, QueryLogExport, RefreshSqlLogAsyncFlusher, RefreshSqlLogRow}
+import org.openivm.spark.common.{
+  FeatureGate,
+  QueryLogExport,
+  RefreshSqlLogAsyncFlusher,
+  RefreshSqlLogRow,
+  StatementSnapshots
+}
 import org.openivm.spark.insights.{OpenIvmInsightJson, OpenIvmInsightsBroker, OpenIvmInsightsContract}
 import org.openivm.spark.telemetry.OpenIvmTelemetryContract
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
@@ -253,6 +259,7 @@ object RefreshSqlLog {
       viewName: String,
       mode: String
   ): RefreshSqlLog = {
+    if (StatementSnapshots.rehearses) return NoOp
     val active = FeatureGate.queryLogEnabled(spark)
     val exportInvocation =
       if (!active) None

@@ -1,7 +1,13 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.{FeatureGate, MonotonicClockDomain, RefreshProfileCatalog, RefreshProfileRow}
+import org.openivm.spark.common.{
+  FeatureGate,
+  MonotonicClockDomain,
+  RefreshProfileCatalog,
+  RefreshProfileRow,
+  StatementSnapshots
+}
 import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBTelemetry, OpenIvmStateSync}
 import org.openivm.spark.compiler.CompileTraceContext
 import org.openivm.spark.insights.{OpenIvmInsightJson, OpenIvmInsightsBroker, OpenIvmInsightsContract}
@@ -489,6 +495,7 @@ object RefreshProfile {
     * With the query log enabled, it still records the refresh evidence.
     */
   def start(spark: SparkSession, viewName: String, mode: Mode): RefreshProfile = {
+    if (StatementSnapshots.rehearses) return NoOp
     val active   = FeatureGate.profileRefreshEnabled(spark)
     val evidence = active || FeatureGate.queryLogEnabled(spark)
     val suffix = mode match {
