@@ -209,6 +209,20 @@ class InputLogCleanupSpec extends IvmParitySpecBase("input-log-cleanup") with Cd
     assertMvCorrect(mv, "SELECT * FROM VALUES (1,20),(1,20),(3,30),(4,30),(5,30),(6,30),(7,40) AS t(k,v)")
   }
 
+  it("keeps a named STRICT CTE incremental when only the consumed snapshot expired") {
+    val src = "ilc_named_src"
+    val mv  = "ilc_named_mv"
+    sql(s"CREATE TABLE $src (k INT) USING DELTA TBLPROPERTIES ('delta.checkpointInterval'='1')")
+    sql(s"INSERT INTO $src VALUES (1)")
+    val query = s"WITH q AS (SELECT k FROM $src) SELECT k FROM q"
+    create(mv, query, strict = true)
+    val consumed = DeltaTableVersion.latest(spark, src)
+    age(src)
+    sql(s"INSERT INTO $src VALUES (2)")
+    commits(src).head shouldBe consumed + 1
+    incremental(Seq(mv), query, Seq(src))
+  }
+
   // Delta 3.2 deletes expired files up to the first newer one, so the oldest remaining commits can precede every
   // remaining checkpoint and no longer rebuild a snapshot. Delta 4.2 only deletes below a checkpoint.
   it("keeps ordinary CDF views incremental once log cleanup removed the source version they consumed") {

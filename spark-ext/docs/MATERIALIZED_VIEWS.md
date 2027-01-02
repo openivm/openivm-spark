@@ -192,10 +192,12 @@ statistics columns and deletion-vector settings apply to the takeover itself.
 Existing STRICT readers
 may need to rebuild after an incompatible schema change. A CDF reader that
 binds by name can accept a proven publication reorder even when no rows change.
-Rebuild readers that use `WITH`, `SELECT *`, `STRUCT(*)`, set operations or
-positional column aliases: a reorder can change which row a window ranks first
-even when the input rows have not changed. A positional reader can also change
-which column it reads even if it projects only one column.
+For example, `WITH q AS (SELECT * FROM t) SELECT k, v FROM q` can keep
+refreshing after a publication inserts a column between `k` and `v`. Spark
+must still bind the same inputs to the same expressions. Recreate a reader
+if the binding changes or cannot be proven: positional aliases can select a
+different column, and `STRUCT(*)` can change which row a window ranks first
+even when the input rows have not changed.
 Do not reclaim after restoring OpenIVM state to an older point than the live
 catalog and Delta tables: an out-of-date catalog can omit a live publisher.
 Existing STRICT consumers, including clocked views, consume a takeover's proven
@@ -3724,8 +3726,12 @@ With CDF change propagation, clocked queries without source tables also support
 A refresh at the same instant writes nothing; a later instant compares the
 new rows with the stored rows and publishes only their difference, including
 change-feed rows for dependent views. To preserve exact duplicate counts, a
-source-free `INCREMENTAL STRICT` clock requires an unpartitioned view with
-comparable scalar columns. Other nondeterministic expressions,
+source-free `INCREMENTAL STRICT` clock requires an unpartitioned, unclustered
+view with comparable scalar columns (no `CHAR` or `VARCHAR`), CDF enabled
+and a Delta protocol supported by the exact writer. These checks include
+session defaults and declared table properties. Leave both Delta idempotent
+DML settings (`spark.databricks.delta.write.txnAppId` and
+`spark.databricks.delta.write.txnVersion`) unset. Other nondeterministic expressions,
 such as `rand()` and `uuid()`, remain refused.
 
 ## Clock windows (`CLOCK_WINDOW_RECOMPUTE`)

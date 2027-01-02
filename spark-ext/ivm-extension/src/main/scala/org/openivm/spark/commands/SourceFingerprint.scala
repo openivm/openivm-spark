@@ -1,13 +1,25 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.analysis.{Star, UnresolvedSubqueryColumnAliases}
+import org.apache.spark.sql.catalyst.AliasIdentifier
+import org.apache.spark.sql.catalyst.analysis.{
+  CTESubstitution,
+  EliminateSubqueryAliases,
+  RelationTimeTravel,
+  Star,
+  UnresolvedRelation,
+  UnresolvedSubqueryColumnAliases
+}
+import org.apache.spark.sql.catalyst.expressions.AttributeReference
+import org.apache.spark.sql.catalyst.optimizer.{CollapseProject, InlineCTE, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Except,
   Intersect,
+  LocalRelation,
   LogicalPlan,
   Project,
+  SubqueryAlias,
   Union,
   UnresolvedWith
 }
@@ -205,18 +217,56 @@ private[commands] object SourceFingerprint {
       .contains(true)
   }.getOrElse(false)
 
-  // UNSET can remove a publication receipt without restoring the old column order. Only inspect history
-  // for a changed layout, so an unrelated ADD COLUMN FIRST is not mistaken for a takeover.
-  def publicationInCut(end: Snapshot, start: Long): Boolean = {
+  // Both layouts project by name from identical slots. Collapse forwarding projections after analysis,
+  // never run the full optimizer: it would reduce both empty stand-ins to an empty result.
+  private def sameBinding(
+      spark: SparkSession,
+      meta: MvMetadata,
+      schemas: Map[String, StructType],
+      previous: Map[String, StructType]
+  ): Boolean = Try {
+    val parser   = spark.sessionState.sqlParser
+    val resolver = spark.sessionState.conf.resolver
+    val sources  = schemas.keys.map(source => source -> parser.parseMultipartIdentifier(source)).toMap
+    def bind(layout: Map[String, StructType]): LogicalPlan = {
+      val parsed = CTESubstitution(parser.parsePlan(meta.querySql))
+      val bound  = scala.collection.mutable.Set.empty[String]
+      val plan = parsed.transformUpWithSubqueries {
+        case _: RelationTimeTravel => throw new IllegalArgumentException("Time travel input")
+        case r: UnresolvedRelation =>
+          require(r.options.isEmpty && !r.isStreaming)
+          val parts = r.multipartIdentifier
+          val matches = sources.filter { case (_, name) =>
+            val full = if (parts.size == name.size + 1) "spark_catalog" +: name else name
+            full.size >= parts.size && full.takeRight(parts.size).zip(parts).forall { case (a, b) => resolver(a, b) }
+          }
+          require(matches.size == 1)
+          val (source, name) = matches.head
+          bound += source
+          val schema = layout.getOrElse(source, schemas(source))
+          val fields = (schemas(source).toSeq ++ previous.get(source).toSeq.flatMap(_.toSeq)).groupBy(_.name)
+          val slots = fields.toSeq.sortBy(_._1).map { case (column, variants) =>
+            require(variants.forall(_.dataType == variants.head.dataType))
+            AttributeReference(column, variants.head.dataType)()
+          }
+          val byName   = slots.map(a => a.name -> a).toMap
+          val relation = Project(schema.toSeq.map(f => byName(f.name)), LocalRelation(slots))
+          SubqueryAlias(AliasIdentifier(name.last, name.dropRight(1)), relation)
+      }
+      require(previous.keySet.subsetOf(bound.toSet))
+      val analyzed = spark.sessionState.executePlan(plan).analyzed
+      val inlined  = EliminateSubqueryAliases(InlineCTE(alwaysInline = true)(analyzed))
+      CollapseProject(PushDownPredicates(inlined))
+    }
+    val before = bind(previous)
+    val after  = bind(Map.empty)
+    before.schema == after.schema && before.sameResult(after)
+  }.getOrElse(false)
+
+  // A later UNSET can hide a takeover. Inspect only the pending interval, not its possibly expired baseline.
+  def publicationInCut(end: Snapshot, start: Long, order: Option[Seq[String]]): Boolean = {
     if (end.metadata.configuration.contains(PublishedTable.Receipt)) return true
-    if (
-      start >= end.version || StatementSnapshots
-        .at(end.deltaLog, start)
-        .schema
-        .fieldNames
-        .sameElements(end.schema.fieldNames)
-    )
-      return false
+    if (start >= end.version || order.exists(_.sameElements(end.schema.fieldNames))) return false
     val commits = end.deltaLog.getChanges(start + 1L, failOnDataLoss = true)
     var version = start
     while (version < end.version) {
@@ -237,31 +287,42 @@ private[commands] object SourceFingerprint {
   def requirePublicationOrder(
       spark: SparkSession,
       meta: MvMetadata,
+      schemas: Map[String, StructType],
       cursors: Map[String, Long],
-      ends: Map[String, Snapshot]
+      ends: Map[String, Snapshot],
+      orders: Map[String, Seq[String]]
   ): Unit = {
-    lazy val named = bindsByName(spark, meta)
-    ends.foreach { case (source, end) =>
+    if (bindsByName(spark, meta)) return
+    val changed = ends.flatMap { case (source, end) =>
+      val cursor = cursors.get(source)
+      val order  = orders.get(source)
       if (
-        !named && cursors
-          .get(source)
-          .fold(end.metadata.configuration.contains(PublishedTable.Receipt))(start =>
-            start < end.version && publicationInCut(end, start)
-          )
+        !order.exists(_.sameElements(end.schema.fieldNames)) &&
+        cursor.fold(end.metadata.configuration.contains(PublishedTable.Receipt))(start =>
+          start < end.version && publicationInCut(end, start, order)
+        )
       ) {
-        val previous = cursors.get(source).map(start => StatementSnapshots.at(end.deltaLog, start).schema.fieldNames)
-        if (!previous.exists(names => end.schema.fieldNames.startsWith(names)))
-          throw new org.apache.spark.sql.AnalysisException(
-            "INCOMPATIBLE_VIEW_SCHEMA_CHANGE",
-            Map(
-              "viewName"    -> MvCommandHelper.sqlIdent(meta.name),
-              "colName"     -> source,
-              "expectedNum" -> previous.fold("unknown")(_.mkString("[", ", ", "]")),
-              "actualCols"  -> end.schema.fieldNames.mkString("[", ", ", "]"),
-              "suggestion"  -> "Recreate the materialized view to bind the new source column order"
-            )
-          )
-      }
+        val was = cursor.map(start => StatementSnapshots.at(end.deltaLog, start).schema)
+        if (!was.exists(_.fieldNames.sameElements(end.schema.fieldNames))) Some(source -> was) else None
+      } else None
+    }
+    if (
+      changed.nonEmpty && (changed.values.exists(_.isEmpty) ||
+        !sameBinding(spark, meta, schemas, changed.collect { case (name, Some(was)) => name -> was }))
+    ) {
+      val (source, schema) = changed.head
+      val previous         = schema.map(_.fieldNames)
+      val end              = ends(source)
+      throw new org.apache.spark.sql.AnalysisException(
+        "INCOMPATIBLE_VIEW_SCHEMA_CHANGE",
+        Map(
+          "viewName"    -> MvCommandHelper.sqlIdent(meta.name),
+          "colName"     -> source,
+          "expectedNum" -> previous.fold("unknown")(_.mkString("[", ", ", "]")),
+          "actualCols"  -> end.schema.fieldNames.mkString("[", ", ", "]"),
+          "suggestion"  -> "Recreate the materialized view to bind the new source column order"
+        )
+      )
     }
   }
 
@@ -274,7 +335,15 @@ private[commands] object SourceFingerprint {
       cursors: Map[String, Long],
       ends: Map[String, Snapshot]
   ): Boolean = Try {
-    require(bindsByName(spark, meta), "Query may depend on source column order")
+    if (!bindsByName(spark, meta)) {
+      val layouts = ends.flatMap { case (source, end) =>
+        cursors
+          .get(source)
+          .filter(_ < end.version)
+          .map(start => source -> StatementSnapshots.at(end.deltaLog, start).schema)
+      }
+      require(layouts.nonEmpty && sameBinding(spark, meta, schemas, layouts), "Query may depend on source column order")
+    }
     val previous = schemas.map { case (source, schema) =>
       val compatible = for {
         columns <- read.get(source)

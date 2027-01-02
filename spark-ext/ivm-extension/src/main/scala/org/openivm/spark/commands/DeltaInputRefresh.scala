@@ -1218,7 +1218,8 @@ private[commands] object DeltaInputRefresh extends Logging {
       val advanced = pinned.sources.filter(s => positions.get(s.name).exists(_ < s.version)).map { source =>
         source.name -> StatementSnapshots.at(DeltaLog.forTable(spark, new Path(source.dataPath)), source.version)
       }
-      SourceFingerprint.requirePublicationOrder(spark, meta, positions, advanced.toMap)
+      val orders = SourceReadColumns.recorded(meta).map(_.order).getOrElse(Map.empty[String, Seq[String]])
+      SourceFingerprint.requirePublicationOrder(spark, meta, schemas, positions, advanced.toMap, orders)
     }
     // A whole-table replacement since the last refresh resets its input, so no proof of the rows it replaced applies.
     val replaced = {

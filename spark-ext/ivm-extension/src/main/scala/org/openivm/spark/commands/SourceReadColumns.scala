@@ -22,7 +22,11 @@ private[spark] object SourceReadColumns {
   /** MV property: per source, the columns the query read and the columns the source had when it was recorded. */
   val Property = "_ivm_source_read_columns_v1"
 
-  final case class Recorded(read: Map[String, Set[String]], columns: Map[String, Set[String]])
+  final case class Recorded(
+      read: Map[String, Set[String]],
+      columns: Map[String, Set[String]],
+      order: Map[String, Seq[String]]
+  )
 
   private val json = new ObjectMapper()
 
@@ -103,7 +107,9 @@ private[spark] object SourceReadColumns {
     read.toSeq.sortBy(_._1).foreach { case (source, names) =>
       val node    = root.putObject(source)
       val columns = node.putArray("columns")
-      schemas.get(source).toSeq.flatMap(_.fieldNames).sorted.foreach(name => columns.add(name))
+      // Older writers sorted this array. Only a marked array witnesses the actual binding order.
+      node.put("ordered", true)
+      schemas.get(source).toSeq.flatMap(_.fieldNames).foreach(name => columns.add(name))
       val reads = node.putArray("read")
       names.toSeq.sorted.foreach(name => reads.add(name))
     }
@@ -127,14 +133,21 @@ private[spark] object SourceReadColumns {
       Try {
         val root = json.readTree(encoded)
         val entries = root.fieldNames().asScala.toVector.map { source =>
-          def names(key: String): Set[String] = {
+          def names(key: String): Vector[String] = {
             val array = root.get(source).get(key)
             require(array != null && array.isArray, s"invalid $Property")
-            array.elements().asScala.map(_.asText()).toSet
+            array.elements().asScala.map(_.asText()).toVector
           }
-          (source, names("read"), names("columns"))
+          (source, names("read").toSet, names("columns"))
         }
-        Recorded(entries.map(e => e._1 -> e._2).toMap, entries.map(e => e._1 -> e._3).toMap)
+        Recorded(
+          entries.map(e => e._1 -> e._2).toMap,
+          entries.map(e => e._1 -> e._3.toSet).toMap,
+          entries.collect {
+            case (source, _, order) if root.get(source).path("ordered").asBoolean(false) =>
+              source -> order
+          }.toMap
+        )
       }.toOption.filter(_.read.keySet == sources.toSet)
     }
 }
