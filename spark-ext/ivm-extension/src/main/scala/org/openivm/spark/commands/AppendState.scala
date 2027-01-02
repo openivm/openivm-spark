@@ -241,16 +241,68 @@ private[commands] object AppendState extends Logging {
             val spark = input.spark
             val keys =
               StreamingDatasetAccess.ofRows(spark, Distinct(if (reached.size == 1) reached.head else Union(reached)))
+            val partitions = target.metadata.partitionColumns
+            val projection =
+              if (
+                input.rowsProven && partitions.nonEmpty &&
+                target.checksumOpt.fold(target.numOfFiles)(_.numFiles) >= MinBoundedFiles
+              )
+                summaryPartitions(s, partitions)
+              else None
+            def bound(cut: CdfCreateSnapshots.Captured): Option[String] =
+              for {
+                (aggregate, columns) <- projection
+                stored <- MaintainedReads.withRankedAggregates(
+                  MaintainedReads.storedAggregate(input, s.summaries, aggregate, cut)
+                )
+                predicate <- WindowActiveKeys.literalPredicate(
+                  UnionRepairKeys
+                    .restrict(StreamingDatasetAccess.ofRows(spark, Project(columns, stored)), keys)
+                    .select(partitions.map(name => col(DistinctPresence.quote(name))): _*)
+                    .distinct(),
+                  partitions,
+                  maxRows = 1024,
+                  maxBytes = 128 * 1024,
+                  qualifier = "v."
+                )
+              } yield predicate
+            // Materialize the old locations before advancing summaries can reclaim their generations.
+            val old = bound(input.before)
             val rows = MaintainedReads.withRankedAggregates(
               MaintainedReads.rows(input, s.root, s.summaries, 0L)
             )
+            val among     = old.flatMap(previous => bound(input.pinned).map(current => s"(($previous) OR ($current))"))
             val overrides = MvCommandHelper.smallTargetWriteConf(spark, input.meta.location, "merge", Some(target))
             MvCommandHelper.withSessionConf(spark, overrides) {
-              WindowActiveKeys.replaceKeys(input.target, keys, UnionRepairKeys.restrict(rows, keys))
+              WindowActiveKeys.replaceKeys(input.target, keys, UnionRepairKeys.restrict(rows, keys), among = among)
             }
           }
         }
       }
+  }
+
+  private def summaryPartitions(
+      shape: Summarized,
+      partitions: Seq[String]
+  ): Option[(Aggregate, Seq[NamedExpression])] = {
+    val names   = (shape.keys ++ partitions).distinct
+    val outputs = names.flatMap(name => shape.root.output.find(_.name == name))
+    def descend(node: LogicalPlan, columns: Seq[Expression]): Option[(Aggregate, Seq[NamedExpression])] =
+      node match {
+        case p: Project =>
+          val projected = columns.map(UnionRepairKeys.through(_, p.output, p.projectList))
+          if (projected.forall(local)) descend(p.child, projected) else None
+        case s: SubqueryAlias                => descend(s.child, columns)
+        case f: Filter if local(f.condition) => descend(f.child, columns)
+        case j: Join
+            if (j.joinType == Inner || j.joinType == LeftOuter) &&
+              columns.forall(_.references.subsetOf(j.left.outputSet)) =>
+          descend(j.left, columns)
+        case a: Aggregate if shape.summaries.exists(_.matches(a)) =>
+          Some(a -> columns.zip(names).map { case (column, name) => Alias(column, name)() })
+        case _ => None
+      }
+    if (outputs.size == names.size) descend(shape.root, outputs) else None
   }
 
   private def check(holds: Boolean, reason: String): Either[String, Unit] = if (holds) Right(()) else Left(reason)
