@@ -92,26 +92,42 @@ private[commands] object StrictWindowOrder {
         .toMap
   }
 
-  private[commands] def storedColumn(p: LogicalPlan, a: Attribute): Boolean =
-    p.outputSet.contains(a) && (p match {
-      case _: LogicalRelation | _: DataSourceV2Relation => MvCommandHelper.relationDeltaLogs(p).exists(_.nonEmpty)
-      case Project(list, child) =>
-        list.find(_.exprId == a.exprId).exists {
-          case x: Attribute           => storedColumn(child, x)
-          case Alias(x: Attribute, _) => storedColumn(child, x)
-          case _                      => false
-        }
-      case s: SubqueryAlias => storedColumn(s.child, a)
-      case f: Filter        => storedColumn(f.child, a)
-      case w: Window        => storedColumn(w.child, a)
-      case j: Join          => j.children.count(c => storedColumn(c, a)) == 1
-      case _                => false
-    })
+  private[commands] def storedColumn(p: LogicalPlan, a: Attribute): Boolean = storedSource(p, a).isDefined
+
+  private def storedSource(p: LogicalPlan, a: Attribute): Option[Attribute] =
+    if (!p.outputSet.contains(a)) None
+    else
+      p match {
+        case _: LogicalRelation | _: DataSourceV2Relation =>
+          if (MvCommandHelper.relationDeltaLogs(p).exists(_.nonEmpty)) Some(a) else None
+        case Project(list, child) =>
+          list.find(_.exprId == a.exprId).flatMap {
+            case x: Attribute           => storedSource(child, x)
+            case Alias(x: Attribute, _) => storedSource(child, x)
+            case _                      => None
+          }
+        case s: SubqueryAlias => storedSource(s.child, a)
+        case f: Filter        => storedSource(f.child, a)
+        case w: Window        => storedSource(w.child, a)
+        case j: Join =>
+          j.children.flatMap(c => storedSource(c, a)) match {
+            case Seq(one) => Some(one)
+            case _        => None
+          }
+        case _ => None
+      }
 
   private def from(p: LogicalPlan): LogicalPlan = p match {
     case w: Window  => from(w.child)
     case p: Project => p.child
     case other      => other
+  }
+
+  private def columnName(input: LogicalPlan): Attribute => String = {
+    val names = input.output.groupBy(_.name.toLowerCase(java.util.Locale.ROOT))
+    a =>
+      if (names(a.name.toLowerCase(java.util.Locale.ROOT)).size == 1) quote(a.name)
+      else (a.qualifier :+ a.name).map(quote).mkString(".")
   }
 
   private def terms(
@@ -122,10 +138,7 @@ private[commands] object StrictWindowOrder {
   ): Option[(String, Seq[String])] = {
     val input = from(w.child)
     if (!UniqueKeys.starInScope(w.child) || input.output.isEmpty) return None
-    val names = input.output.groupBy(_.name.toLowerCase(java.util.Locale.ROOT))
-    def name(a: Attribute): String =
-      if (names(a.name.toLowerCase(java.util.Locale.ROOT)).size == 1) quote(a.name)
-      else (a.qualifier :+ a.name).map(quote).mkString(".")
+    val name = columnName(input)
     val columns = saved match {
       case None => input.output.filter(a => legacy || live(a.exprId))
       case Some(written) =>
@@ -182,6 +195,10 @@ private[commands] object StrictWindowOrder {
     val wanted = schema.fields.indices.filter(i => inputs.exists(p => live(p.output(i).exprId)))
     val safe =
       wanted.filter(i => legacy || inputs.forall(p => live(p.output(i).exprId) || storedColumn(p, p.output(i))))
+    lazy val prior = saved.map { columns =>
+      val name = columnName(inputs.head)
+      inputs.head.output.map(a => columns.contains(name(a)))
+    }
     val key =
       if (safe.size == wanted.size) Nil
       else
@@ -189,7 +206,11 @@ private[commands] object StrictWindowOrder {
           .map(keys.outputKeyPositions)
           .reduce(_ intersect _)
           .toSeq
-          .filter(_.forall(i => inputs.forall(p => storedColumn(p, p.output(i)))))
+          .filter(_.forall { i =>
+            val sources = inputs.map(p => storedSource(p, p.output(i)))
+            // Follow aliases to catch reads by a lower window. Never add an unread table key to a fresh order.
+            sources.forall(_.isDefined) && prior.fold(legacy || sources.flatten.exists(a => live(a.exprId)))(_(i))
+          })
           .sortBy(k => (k.size, k.mkString(",")))
           .headOption
           .getOrElse(Nil)

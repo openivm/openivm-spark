@@ -70,6 +70,26 @@ class SiblingWindowCdfSpec extends IvmParitySpecBase("sibling-window") with CdfM
     }
   }
 
+  it("does not order a shared winner by an upstream identity the query never reads") {
+    sql("CREATE TABLE ssk_identity(k INT, stamp INT, t INT, v STRING) USING DELTA")
+    sql("INSERT INTO ssk_identity VALUES (1,2,5,'4'),(1,1,5,'9')")
+    sql("""CREATE MATERIALIZED VIEW ssk_keyed TBLPROPERTIES ('openivm.contract.uniqueKey'='["stamp"]')
+      |REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM ssk_identity""".stripMargin)
+    val query = """WITH r AS (
+      |  SELECT k,t,amount FROM (
+      |    SELECT *,row_number() OVER (PARTITION BY k ORDER BY t) n
+      |    FROM (SELECT *,CAST(v AS INT) amount FROM ssk_keyed) s
+      |  ) ranked WHERE n=1
+      |)
+      |SELECT x.k,x.amount,z.m FROM (SELECT k,max(t) m FROM r GROUP BY k) z JOIN r x ON z.k=x.k""".stripMargin
+    create("ssk_identity_mv", "INCREMENTAL STRICT", query)
+    assertMvCorrect("ssk_identity_mv", "SELECT * FROM VALUES (1,4,5) t(k,amount,m)")
+    sql("UPDATE ssk_identity SET stamp=3 WHERE stamp=1")
+    refreshMv("ssk_keyed")
+    refresh("ssk_identity_mv")
+    assertMvCorrect("ssk_identity_mv", "SELECT * FROM VALUES (1,4,5) t(k,amount,m)")
+  }
+
   it("refuses a shared winner when omitting a pruned cast leaves an observable tie") {
     sql("CREATE TABLE ssk_partial(k INT, t INT, v STRING) USING DELTA")
     val query = """WITH r AS (

@@ -1031,7 +1031,9 @@ and the CREATE profile lists them under `complete_window_order`.
 
 When two readers use different columns of the same ranked CTE, they still
 share one winner. The order may include a proven upstream key made of stored
-columns rather than force a cast that one reader would not evaluate. If the
+columns that the query reads (including a lower window's partition keys), rather
+than force a cast that one reader would not evaluate. A declared but otherwise
+unread identity does not enter a new order. If the
 remaining terms do not determine the result for **every** reader, STRICT refuses.
 
 Completing the order selects one result the authored query already permits.
