@@ -689,13 +689,19 @@ they bound the refresh in three ways:
   Stored rows that did not match the definition are corrected and published as
   changes, where the proof would have refused the refresh. Views that return
   floating-point sums keep their repair.
-- Any other window, joined-group or lookup repair stops once it has searched for
-  its keys for as long as the load took. It then computes the view once, compares
-  it with the stored rows and replaces the keys that differ.
+- Any repair of these views stops once it has searched for its keys for as long as
+  computing the view takes. It then computes the view once and writes the rows that
+  differ.
+
+A view that was computed without a recorded repair tries the repair in its next
+refresh, which `decision=trial` reports with both times. From then on the cheaper of
+the two runs. Each computation takes 5% off the recorded repair, so the repair is
+tried again after a while: its cost depends on what changed. The times survive a
+change of the engine.
 
 For a view without a recorded computation on this cluster, its load on another one or
 the size of its inputs gives the estimate, so views of older engines need no new
-`CREATE`. The rows and the net change feed are those of the full repair. The first and the last
+`CREATE`. The rows and the net change feed are those of the full repair. These choices
 apply only to definitions without ties, returned floating-point sums or averages, or other values a
 second evaluation could change, and all only on the cluster size CREATE measured. With
 `spark.openivm.profile.refresh=true` the `window_repair_limit`,

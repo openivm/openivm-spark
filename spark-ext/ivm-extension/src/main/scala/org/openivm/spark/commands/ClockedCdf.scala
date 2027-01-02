@@ -217,7 +217,9 @@ private[commands] object ClockedCdf {
       keepDistinct: Boolean,
       calendarTarget: Option[Snapshot] = None,
       exactCalendar: Boolean = false,
-      whole: Boolean = false
+      whole: Boolean = false,
+      // How long the search for the keys may take; then the writer throws [[RepairLimit.Exceeded]] and writes nothing.
+      limitMs: Option[Long] = None
   ) {
     def predicate(select: (DataFrame, Boolean) => Option[String]): Option[String] = if (whole) Some("true")
     else {
@@ -621,42 +623,51 @@ private[commands] object ClockedCdf {
           )
       // Computes the view once at this cut and writes the rows that differ. That compares every stored row, so it needs
       // neither the proof, which computes the whole view at the previous cut, nor a repair.
-      def wholeUpdate(proofDue: Boolean): Option[Update] = {
-        val conf      = spark.sessionState.conf
-        lazy val rows = pinned.initialRows(spark, plan.frozen)
+      val costs = new RepairLimit.Costs(spark, meta)
+      lazy val wholeRows: Option[DataFrame] = {
+        val conf = spark.sessionState.conf
         // Files that hold milliseconds store other values than the query returns, so the write proves nothing.
-        def lossless = conf.parquetOutputTimestampType != SQLConf.ParquetOutputTimestampType.TIMESTAMP_MILLIS
-        for {
-          costs <- Some(new RepairLimit.Costs(spark, meta))
-          if costs.enabled && lossless && plan.publishesWhole && agedNames.isEmpty && !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
-            !meta.properties.get(TieOrder.DependentKey).contains("true") && !RepairLimit.returnsFloatSums(plan.frozen)
-          first = (if (proofDue) costs.replacesProof
-                   else
-                     head.sizeInBytes <= RepairLimit.MaxComparedBytes && costs.computeFirst(
-                       plan.unknownMs
-                     )) && PublishedChanges
-            .acceptsSlice(
-              current,
-              rows
-            )
-          _ = profile.appendStep(
+        val lossless = conf.parquetOutputTimestampType != SQLConf.ParquetOutputTimestampType.TIMESTAMP_MILLIS
+        if (
+          lossless && plan.publishesWhole && agedNames.isEmpty && !conf.ignoreMissingFiles &&
+          !conf.ignoreCorruptFiles && !meta.properties.get(TieOrder.DependentKey).contains("true") &&
+          !RepairLimit.returnsFloatSums(plan.frozen)
+        ) Some(pinned.initialRows(spark, plan.frozen)).filter(PublishedChanges.acceptsSlice(current, _))
+        else None
+      }
+      val comparable = head.sizeInBytes <= RepairLimit.MaxComparedBytes
+      def writeWhole(rows: DataFrame): Unit =
+        require(
+          writeSlice(current, KeySlice(Nil, _ => rows, None, keepDistinct = false, exactCalendar = true, whole = true)),
+          "The view's rows were not published"
+        )
+      def wholeUpdate(proofDue: Boolean): Option[Update] =
+        if (!costs.enabled || !plan.publishesWhole) None
+        else {
+          val wanted = if (proofDue) costs.replacesProof else comparable && costs.computeFirst(plan.unknownMs)
+          val rows   = if (wanted) wholeRows else None
+          profile.appendStep(
             "window_repair_limit",
-            s"decision=${if (first) "compute_first" else "repair"};${costs.detail};proof_due=$proofDue",
+            s"decision=${if (rows.nonEmpty) "compute_first" else "repair"};${costs.detail};proof_due=$proofDue",
             0L
           )
-          if first
-        } yield Update(
-          WholeStep,
-          () =>
-            require(
-              writeSlice(
-                current,
-                KeySlice(Nil, _ => rows, None, keepDistinct = false, exactCalendar = true, whole = true)
-              ),
-              "The view's rows were not published"
-            )
-        )
-      }
+          rows.map(whole => Update(WholeStep, () => writeWhole(whole)))
+        }
+      // A repair that looks for its keys longer than computing the view takes gives way to that computation.
+      var searchMs = if (plan.publishesWhole && comparable) costs.limitMs else None
+      def limited(update: Update): Update =
+        if (searchMs.isEmpty) update
+        else
+          update.copy(write =
+            () =>
+              try update.write()
+              catch {
+                case RepairLimit.Exceeded =>
+                  profile.appendStep("window_repair_limit", s"decision=recompute;limit_ms=${searchMs.get}", 0L)
+                  searchMs = None
+                  wholeRows.fold(update.write())(writeWhole)
+              }
+          )
       if (textWindow && proofQuery.isEmpty) {
         val prior = pinned.before(batches).withCollectedHistory(spark, agedNames)
         val cut = new ExactTextCdf.ClockedWindow(
@@ -757,7 +768,7 @@ private[commands] object ClockedCdf {
             } else feed
           },
           appends.nonEmpty || insertOnly,
-          slice => writeSlice(current, slice),
+          slice => writeSlice(current, slice.copy(limitMs = searchMs)),
           keyPredicate,
           keyPruning,
           profile = profile,
@@ -790,7 +801,7 @@ private[commands] object ClockedCdf {
         ),
         head
       ).map {
-        case u: Update => certified(u)
+        case u: Update => certified(limited(u))
         case other     => other
       }
     }

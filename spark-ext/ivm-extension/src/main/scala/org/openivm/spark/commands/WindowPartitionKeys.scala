@@ -4353,8 +4353,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     /** `trace`, or None once it took longer than `within` allows. */
     def limited[A](within: Option[RepairLimit])(trace: => A): Option[A] = {
       limit = within
-      try Some(trace)
-      catch { case RepairLimit.Exceeded => None }
+      try RepairLimit.bounded(spark, within.map(_.limitMs))(trace)
       finally limit = None
     }
 

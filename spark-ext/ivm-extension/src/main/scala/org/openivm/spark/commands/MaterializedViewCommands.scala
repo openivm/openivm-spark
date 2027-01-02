@@ -13343,7 +13343,9 @@ case class RefreshMaterializedViewCommand(
             historyProperties(CdfChangePropagation.consumedVersions(consumedBatches)) ++
             (if (adoptedCursors.isEmpty) Map.empty
              else adoptedIdentity ++ MvMetadata.changeWatermarkProperties(adoptedCursors)) ++
-            repairStarted.fold(Map.empty[String, String])(RepairLimit.measured(spark, whole = false, _)) ++
+            repairStarted.fold(Map.empty[String, String])(
+              RepairLimit.measured(spark, meta, whole = false, _, profile)
+            ) ++
             clockedTextWindow.flatMap(_.groupedEvidence(dataSnapshot))
         )
         // An incremental refresh publishes the registration it read with new cursors, so a proof is recorded after it.
@@ -15185,7 +15187,11 @@ case class RefreshMaterializedViewCommand(
       if (clocked && !initializingPolicy) {
         def writeSlice(current: MvMetadata, slice: ClockedCdf.KeySlice): Boolean =
           profile.timeStep("clocked_slice_keys") {
-            slice.predicate(hashedKeyPredicate(_, _)).filter(_.length <= WindowReplaceMaxPredicateBytes)
+            RepairLimit
+              .bounded(spark, slice.limitMs) {
+                slice.predicate(hashedKeyPredicate(_, _)).filter(_.length <= WindowReplaceMaxPredicateBytes)
+              }
+              .getOrElse(throw RepairLimit.Exceeded)
           } match {
             case Some(filter) if slice.clock.nonEmpty =>
               profile.timeStep("clocked_slice_carry") {
@@ -15314,7 +15320,7 @@ case class RefreshMaterializedViewCommand(
               update.step,
               program.state ++ (
                 if (program.plan.publishesWhole)
-                  RepairLimit.measured(spark, update.step == ClockedCdf.WholeStep, started)
+                  RepairLimit.measured(spark, meta, update.step == ClockedCdf.WholeStep, started, profile)
                 else Map.empty
               ),
               repaired = update.repaired()
@@ -15901,7 +15907,7 @@ case class RefreshMaterializedViewCommand(
           return applyBoundedCdf(
             cdfChangeBatches,
             s"${WindowPartitionKeys.kind(meta.refreshType)}_recompute_diff",
-            RepairLimit.measured(spark, whole = true, started)
+            RepairLimit.measured(spark, meta, whole = true, started, profile)
           ) {
             withSessionConf(
               spark,

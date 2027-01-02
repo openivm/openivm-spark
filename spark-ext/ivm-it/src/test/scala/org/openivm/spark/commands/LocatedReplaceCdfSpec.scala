@@ -38,7 +38,8 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
       val before: Long,
       val after: Long
   ) {
-    def ran(suffix: String): Boolean = steps.exists(_._1.endsWith(suffix))
+    def ran(suffix: String): Boolean     = steps.exists(_._1.endsWith(suffix))
+    def all(suffix: String): Seq[String] = steps.collect { case (name, detail) if name.endsWith(suffix) => detail }
     def step(suffix: String): String =
       steps
         .collectFirst { case (name, detail) if name.endsWith(suffix) => detail }
@@ -345,16 +346,16 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
         changes.foreach(sql(_))
         shapes.foreach { case (view, body) =>
           withClue(s"$view, batch $batch: ") {
-            // A repair that was as fast as computing the view, so each refresh starts one.
-            Seq(view, s"${view}_free", s"${view}_moved").foreach { name =>
-              record(name, RepairLimit.RepairMsProperty  -> took(1))
-              record(name, RepairLimit.ComputeMsProperty -> took(1))
-            }
+            // A repair as fast as computing the view, so each refresh starts one. Nothing is known on the other cluster.
+            record(view, RepairLimit.RepairMsProperty             -> took(1))
+            record(view, RepairLimit.ComputeMsProperty            -> took(1))
+            record(s"${view}_free", RepairLimit.RepairMsProperty  -> took(1))
+            record(s"${view}_moved", RepairLimit.RepairMsProperty -> "1;another cluster")
             val limited = refresh(view, body)
             val free    = refresh(s"${view}_free", body)
             val moved   = refresh(s"${view}_moved", body)
             if (batch < 2) {
-              limited.step("_repair_limit") should startWith("decision=recompute;limit_ms=0;")
+              limited.step("_repair_limit") should startWith("decision=recompute;limit_ms=1;")
               limited.ran("_located_replace") shouldBe false
               free.step("_repair_limit") should startWith("decision=repair;limit_ms=3600000;")
               moved.step("_repair_limit") shouldBe "decision=repair;limit=none"
@@ -426,7 +427,13 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
                 val costs = Map(RepairLimit.ComputeMsProperty -> took(20000), RepairLimit.RepairMsProperty -> took(100))
                 MvCatalog.upsert(spark, meta.copy(properties = meta.properties ++ costs))
               }
-            } else first.ran("recompute_diff") shouldBe (view != "lrf_zones" && first.ran("window_recompute_diff"))
+            } else if (first.after > first.before) {
+              first.ran("recompute_diff") shouldBe false
+              MvCatalog
+                .lookup(spark, TableIdentifier(view))
+                .get
+                .properties should contain key RepairLimit.RepairMsProperty
+            }
             if (first.after > first.before)
               spark.read
                 .format("delta")
@@ -492,6 +499,7 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
         withClue(s"day $day: ") {
           changes.foreach(sql(_))
           val today = body.replace("CURRENT_DATE()", s"DATE'2026-02-0$day'")
+          record("lrd_repair", RepairLimit.RepairMsProperty -> took(1))
           val Seq((first, a), (repair, b)) = Seq("lrd_first", "lrd_repair").map { view =>
             val done = EvaluationClock.withFixedClock(at(day))(refresh(view, today))
             done -> spark.read
@@ -519,9 +527,12 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
               measured(RepairLimit.RepairMsProperty) shouldBe None
               record("lrd_first", RepairLimit.ComputeMsProperty -> took(39000))
             case 7 =>
-              // Without a recorded repair, a view that loads quickly is computed.
+              // The view was computed once, so this refresh tries the repair.
               first.step("window_repair_limit") shouldBe
-                "decision=compute_first;load_ms=20000;compute_ms=39000;repair_ms=none;proof_due=false"
+                "decision=repair;load_ms=20000;compute_ms=39000;repair_ms=none;proof_due=false"
+              first.ran("calendar_flag_repair") shouldBe true
+              first.all("window_repair_limit").last should startWith("decision=trial;repair_ms=")
+              measured(RepairLimit.RepairMsProperty).get should be > 0L
               record(
                 "lrd_first",
                 RepairLimit.RepairMsProperty  -> took(50000),
@@ -530,7 +541,13 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
             case 8 =>
               first.step("window_repair_limit") shouldBe
                 "decision=compute_first;load_ms=20000;compute_ms=39000;repair_ms=50000;proof_due=false"
-              record("lrd_first", RepairLimit.ComputeMsProperty -> took(41000))
+              // Each computation brings the next try of the repair closer.
+              measured(RepairLimit.RepairMsProperty) shouldBe Some(47500L)
+              record(
+                "lrd_first",
+                RepairLimit.RepairMsProperty  -> took(50000),
+                RepairLimit.ComputeMsProperty -> took(41000)
+              )
             case 9 =>
               first.step("window_repair_limit") shouldBe
                 "decision=repair;load_ms=20000;compute_ms=41000;repair_ms=50000;proof_due=false"
@@ -543,6 +560,18 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
           same(a, b)
           a.count() should (be > 0L and be < 2 * spark.table("lrd_first").count())
         }
+      }
+      // A search for keys that runs longer than computing the view is cancelled, and the view computed.
+      withRepairLimit("0") {
+        record("lrd_first", RepairLimit.RepairMsProperty -> took(1), RepairLimit.ComputeMsProperty -> took(1))
+        sql("DELETE FROM lrd_offers WHERE area = 'a6' AND sku IN ('s6', 's15')")
+        val stopped =
+          EvaluationClock.withFixedClock(at(9))(
+            refresh("lrd_first", body.replace("CURRENT_DATE()", "DATE'2026-02-09'"))
+          )
+        stopped.all("window_repair_limit") should contain("decision=recompute;limit_ms=1")
+        stopped.ran("calendar_exact_publication") shouldBe true
+        stopped.after shouldBe stopped.before + 1
       }
       Seq("SUM(CAST(cores AS DOUBLE))" -> true, "SUM(CAST(cores AS DOUBLE)) > 1" -> false, "SUM(cores)" -> false)
         .foreach { case (total, kept) =>

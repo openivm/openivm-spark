@@ -19,8 +19,8 @@ import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvMetadata}
 
 import scala.util.control.ControlThrowable
 
-/** How long a repair may look for the keys it changes: as long as CREATE took to load the view. After that, computing
-  * the view and writing the rows that differ costs less than going on.
+/** How long a repair may look for the keys it changes: as long as computing the view takes. After that, computing the
+  * view and writing the rows that differ costs less than going on.
   */
 private[commands] final class RepairLimit(val limitMs: Long) {
   private val start     = System.nanoTime()
@@ -44,11 +44,53 @@ private[commands] object RepairLimit {
     (spark.sparkContext.master +: Seq(executors, "spark.executor.cores").map(conf.get(_, ""))).mkString("|")
   }
 
-  /** None where CREATE recorded no load time, or one of another cluster, and where the load took less than the minimum:
-    * most of such a refresh is driver work, which a load does not shorten. The repair then runs to its end.
+  /** None where neither CREATE nor a refresh recorded on this cluster what computing the view takes, and where that is
+    * less than the minimum: most of such a refresh is driver work, which a computation does not shorten. The repair
+    * then runs to its end.
     */
   def of(spark: SparkSession, meta: MvMetadata): Option[RepairLimit] =
-    loadMs(spark, meta).filter(_ >= FeatureGate.repairLimitMinMs(spark)).map(new RepairLimit(_))
+    new Costs(spark, meta).limitMs.map(new RepairLimit(_))
+
+  private lazy val timer = {
+    val pool = new java.util.concurrent.ScheduledThreadPoolExecutor(
+      1,
+      (task: Runnable) => {
+        val thread = new Thread(task, "openivm-repair-limit")
+        thread.setDaemon(true)
+        thread
+      }
+    )
+    pool.setRemoveOnCancelPolicy(true)
+    pool
+  }
+
+  /** Runs `search`, which writes nothing, for at most `limitMs`: then its Spark jobs are cancelled and it returns None,
+    * also where it ended in the meantime, since it may have read a cancelled job as a missing proof.
+    */
+  def bounded[A](spark: SparkSession, limitMs: Option[Long])(search: => A): Option[A] = limitMs match {
+    case None => Some(search)
+    case Some(limit) =>
+      val context  = spark.sparkContext
+      val tag      = s"openivm-repair-${java.util.UUID.randomUUID()}"
+      val exceeded = new java.util.concurrent.atomic.AtomicBoolean(false)
+      context.addJobTag(tag)
+      val cancel: Runnable = () => {
+        exceeded.set(true)
+        context.cancelJobsWithTag(tag)
+      }
+      // Repeated, because the search can submit more jobs after the first ones were cancelled.
+      val task = timer.scheduleWithFixedDelay(cancel, limit, 500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+      try {
+        val found = search
+        if (exceeded.get) None else Some(found)
+      } catch {
+        case Exceeded                                       => None
+        case scala.util.control.NonFatal(_) if exceeded.get => None
+      } finally {
+        task.cancel(false)
+        context.removeJobTag(tag)
+      }
+  }
 
   /** How long CREATE's load took, if it ran on a cluster of this size. */
   def loadMs(spark: SparkSession, meta: MvMetadata): Option[Long] =
@@ -65,13 +107,31 @@ private[commands] object RepairLimit {
 
   def recorded(ms: Long, cluster: String): String = s"$ms;$cluster"
 
-  /** What writing the view since `started` cost, for the choice the next refresh makes. */
-  def measured(spark: SparkSession, whole: Boolean, started: Long): Map[String, String] =
-    if (FeatureGate.repairLimitMinMs(spark) == Long.MaxValue) Map.empty
+  /** What writing the view since `started` cost, for the choice the next refresh makes. Each computation takes a
+    * twentieth off the recorded repair, so that a later refresh tries the repair again: what it costs depends on what
+    * changed.
+    */
+  def measured(
+      spark: SparkSession,
+      meta: MvMetadata,
+      whole: Boolean,
+      started: Long,
+      profile: RefreshProfile
+  ): Map[String, String] = {
+    val costs = new Costs(spark, meta)
+    if (!costs.enabled) Map.empty
     else {
-      val ms = (System.nanoTime() - started) / 1000000L
-      Map((if (whole) ComputeMsProperty else RepairMsProperty) -> recorded(ms, cluster(spark)))
+      val ms   = (System.nanoTime() - started) / 1000000L
+      val took = recorded(ms, cluster(spark))
+      if (!whole) costs.trial.foreach { compute =>
+        profile.appendStep("window_repair_limit", s"decision=trial;repair_ms=$ms;compute_ms=$compute", 0L)
+      }
+      if (!whole) Map(RepairMsProperty -> took)
+      else
+        Map(ComputeMsProperty -> took) ++
+          costs.repair.map(ms => RepairMsProperty -> recorded(ms - ms / 20, cluster(spark)))
     }
+  }
 
   // A whole cluster reads its inputs and computes a view from them faster than this, in bytes per millisecond.
   private val SlowestCompute = 32L * 1024
@@ -84,9 +144,16 @@ private[commands] object RepairLimit {
     private def last(key: String): Option[Long] =
       meta.properties.get(key).map(_.split(";", 2)).collect { case Array(ms, `current`) => ms }.flatMap(number)
     private def number(text: String): Option[Long] = scala.util.Try(text.toLong).toOption
-    private val repair                             = last(RepairMsProperty)
-    private val load    = RecomputeDiff.recorded(meta.properties, RecomputeDiff.LoadMsProperty).flatMap(number)
-    private val compute = last(ComputeMsProperty).orElse(loadMs(spark, meta))
+    val repair: Option[Long]                       = last(RepairMsProperty)
+    private val load     = RecomputeDiff.recorded(meta.properties, RecomputeDiff.LoadMsProperty).flatMap(number)
+    private val computed = last(ComputeMsProperty)
+    private val compute  = computed.orElse(loadMs(spark, meta))
+
+    /** What computing the view took where no refresh has repaired it since, so that a repair is the first to be measured. */
+    def trial: Option[Long] = computed.filter(_ >= minMs && repair.isEmpty)
+
+    def limitMs: Option[Long] = compute.filter(_ => enabled).filter(_ >= minMs)
+
     // A view created by an older engine or on another cluster. A wrong estimate costs one refresh time, which then
     // records what computing the view takes.
     private def estimate: Option[Long] = load.orElse {
@@ -95,13 +162,13 @@ private[commands] object RepairLimit {
     }
     private lazy val expected = compute.orElse(estimate)
 
-    /** Whether to compute the view: its last repair took clearly longer than computing it or, without a recorded
-      * repair, computing it takes at most `unknownMs`. A repair reads the inputs at least twice, to find its keys and
-      * to read their rows, so it gains little there even where the change is small.
+    /** Whether to compute the view: its last repair took clearly longer than computing it or, in the first refresh that
+      * could measure either, computing it takes at most `unknownMs`. The next refresh tries the repair, whose search
+      * for keys ends after [[limitMs]], and from then on the cheaper of the two runs.
       */
     def computeFirst(unknownMs: Long): Boolean = enabled && (repair match {
       case Some(ms) => ms >= minMs && expected.exists(c => ms > c + c / 4)
-      case None     => compute.exists(c => c >= minMs && c <= unknownMs)
+      case None     => computed.isEmpty && compute.exists(c => c >= minMs && c <= unknownMs)
     })
 
     /** Whether computing the view costs no more than proving its stored rows, which computes it as well. */
