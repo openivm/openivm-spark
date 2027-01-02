@@ -312,7 +312,10 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     val query = "SELECT k FROM pub_nogroup_src"
     sql("CREATE TABLE pub_nogroup_src (k INT) USING DELTA")
     sql("INSERT INTO pub_nogroup_src VALUES (1),(2)")
-    MvCommandHelper.withSessionConf(spark, Map("spark.sql.retainGroupColumns" -> "false")) {
+    // Delta's own DELETE needs the grouping columns to write a deletion vector.
+    val settings =
+      Map("spark.sql.retainGroupColumns" -> "false", DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key -> "false")
+    MvCommandHelper.withSessionConf(spark, settings) {
       sql(publish(view, out, query))
       sql(s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableDeletionVectors'='false')")
       sql("DELETE FROM pub_nogroup_src WHERE k=1")
