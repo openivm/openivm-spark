@@ -143,14 +143,24 @@ object StatementSnapshots {
       rows(current, spark, UnresolvedRelation(spark.sessionState.sqlParser.parseMultipartIdentifier(name)))
     }
 
-  private def rows(current: Scope, spark: SparkSession, parsed: LogicalPlan): DataFrame = {
+  /** `spark.table(name)`, resolved again, which the statement's later reads of the table share. */
+  private[common] def resolved(spark: SparkSession, name: String): DataFrame =
+    Option(scope.get).fold(spark.table(name)) { current =>
+      val table = UnresolvedRelation(spark.sessionState.sqlParser.parseMultipartIdentifier(name))
+      rows(current, spark, table, again = true)
+    }
+
+  private def rows(current: Scope, spark: SparkSession, parsed: LogicalPlan, again: Boolean = false): DataFrame = {
     val relations = current.relations.collectFirst { case (session, known) if session eq spark => known }.getOrElse {
       val known: Relations = mutable.Map.empty
       current.relations += ((spark, known))
       known
     }
     val substituted = CTESubstitution(parsed)
-    StreamingDatasetAccess.ofRows(spark, if (shared(substituted)) resolve(spark, substituted, relations) else parsed)
+    StreamingDatasetAccess.ofRows(
+      spark,
+      if (shared(substituted)) resolve(spark, substituted, relations, again) else parsed
+    )
   }
 
   // A write, a stream or a read with options, in the query or a CTE's body, resolves its tables itself.
@@ -182,7 +192,12 @@ object StatementSnapshots {
     * with options is kept out of `relations`, and a query that fails with them or whose persistent views read a table
     * with options is resolved again without them, as Spark resolves it.
     */
-  private def resolve(spark: SparkSession, substituted: LogicalPlan, relations: Relations): LogicalPlan =
+  private def resolve(
+      spark: SparkSession,
+      substituted: LogicalPlan,
+      relations: Relations,
+      again: Boolean
+  ): LogicalPlan =
     SparkSessionAccess.withActiveSession(spark) {
       val tables = spark.sessionState.analyzer.ResolveRelations
       def resolved(plan: LogicalPlan): LogicalPlan =
@@ -197,9 +212,12 @@ object StatementSnapshots {
           plan -> cache.toList.filterNot { case (_, relation) => withOptions(relation) }
         }
       // A view's body is checked as it resolves, so a table that stood in for one it reads with options can fail it.
-      val shared = Try(attempt(relations.filter { case ((_, pinned), relation) =>
-        pinned.isDefined || unchanged(relation)
-      })).toOption.filterNot { case (plan, _) => viewReadsWithOptions(spark, plan) }
+      val shared =
+        if (again) None
+        else
+          Try(attempt(relations.filter { case ((_, pinned), relation) =>
+            pinned.isDefined || unchanged(relation)
+          })).toOption.filterNot { case (plan, _) => viewReadsWithOptions(spark, plan) }
       shared match {
         case Some((plan, cached)) =>
           relations.clear()

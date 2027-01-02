@@ -68,7 +68,7 @@ private[commands] object SourceHistory {
   private val TargetKey = "_ivm_target_history"
 
   def recordTarget(spark: SparkSession, meta: MvMetadata, version: Long): Map[String, String] =
-    recordTarget(DeltaTableVersion.requireSnapshot(spark, meta.location), version)
+    recordTarget(DeltaTableVersion.requireSnapshot(spark, meta.location, statement = true), version)
 
   def recordTarget(head: Snapshot, version: Long): Map[String, String] =
     fingerprint(head, version).map(TargetKey -> _).toMap

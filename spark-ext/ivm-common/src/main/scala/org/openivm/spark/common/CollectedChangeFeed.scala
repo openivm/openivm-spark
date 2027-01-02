@@ -60,8 +60,8 @@ private[spark] final case class CollectedChangeFeed(
     // The scan binds its file-read settings here, so check again in case they changed after `read`.
     CollectedChangeFeed.requireStrictFileReads(sqlContext.sparkSession)
     val data = staged
-      .fold(CollectedChangeFeed.changes(sqlContext.sparkSession, end, start, end.version, requiredColumns.toSeq)) {
-        rows => rows.select(requiredColumns.toSeq.map(name => col(s"`${name.replace("`", "``")}`")): _*)
+      .fold(CollectedChangeFeed.shared(sqlContext.sparkSession, end, start, requiredColumns.toSeq)) { rows =>
+        rows.select(requiredColumns.toSeq.map(name => col(s"`${name.replace("`", "``")}`")): _*)
       }
     // Spark's V1 interface declares RDD[Row] even when needConversion=false,
     // where the scan must return Catalyst rows. This preserves invalid UTF-8.
@@ -102,6 +102,14 @@ private[spark] object CollectedChangeFeed {
   private def schemaConflict(error: DeltaUnsupportedOperationException): Boolean =
     error.getErrorClass == "DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_SCHEMA_CHANGE" ||
       error.getErrorClass == "DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_DATA_SCHEMA"
+
+  /** [[changes]] through `end`, planned once per statement: a committed range never changes, and each statement of a
+    * refresh that reads the feed scans it again.
+    */
+  private def shared(spark: SparkSession, end: Snapshot, first: Long, columns: Seq[String]): DataFrame =
+    StatementSnapshots.once((CollectedChangeFeed, spark, end, first, columns)) {
+      changes(spark, end, first, end.version, columns)
+    }
 
   /** Keep the Catalyst rows intact for byte-exact callers. Only the collected relation converts them to JVM rows. A
     * commit whose deletion vectors outgrow what Delta's reader passes inline is replayed from its files (see
@@ -273,7 +281,7 @@ private[spark] object CollectedChangeFeed {
 
   def requireBound(spark: SparkSession, source: String, start: Long, end: Snapshot): Unit = {
     requireStrictFileReads(spark)
-    val head = end.deltaLog.update()
+    val head = StatementSnapshots.latest(end.deltaLog)
     val mismatches = Seq(
       (start < 0L || start > end.version)           -> s"start version $start is outside [0, ${end.version}]",
       (head.metadata.id != end.metadata.id)         -> s"table id is ${head.metadata.id}, collected ${end.metadata.id}",

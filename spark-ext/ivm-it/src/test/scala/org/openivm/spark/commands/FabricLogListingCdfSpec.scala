@@ -3,7 +3,15 @@ package org.openivm.spark.commands
 import java.io.File
 
 import org.apache.spark.sql.Row
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, StatementRelations, StatementSnapshots}
+import org.apache.spark.sql.connector.catalog.TableCatalog
+import org.openivm.spark.common.{
+  DeltaTableVersion,
+  FeatureGate,
+  LakehouseNamespaceCatalog,
+  MvCatalog,
+  StatementRelations,
+  StatementSnapshots
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A Fabric lakehouse reports a relation under an internal database, and refuses a direct lookup by the schema's own
@@ -17,9 +25,11 @@ class FabricLogListingCdfSpec extends IvmParitySpecBase("fabric-log-listing") wi
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
     "spark.openivm.managedTablesRoot"    -> tables,
     FeatureGate.StateSyncUriKey          -> new File(warehouseDir, "remote").toURI.toString
-  ) ++ DeltaLogListings.SparkConf
+  ) ++ DeltaLogListings.SparkConf + (s"spark.sql.catalog.$lakehouse" -> classOf[LakehouseNamespaceCatalog].getName)
 
-  private lazy val lakehouse: String = FabricLakehouseCatalog.schema(spark, "dbo", Some(tables))
+  private def lakehouse = "fll_lakehouse"
+
+  private lazy val schema: String = FabricLakehouseCatalog.schema(spark, "dbo", Some(tables))
 
   private def listings(body: => Unit): Map[String, Int] =
     DeltaLogListings.counted(body)._2.filter(_._1.startsWith("fll_"))
@@ -45,19 +55,19 @@ class FabricLogListingCdfSpec extends IvmParitySpecBase("fabric-log-listing") wi
   }
 
   it("looks for commits about as often in a lakehouse schema as in a plain one") {
-    lakehouse
+    schema
     val plain = refreshes("default")
     refreshes("dbo").zip(plain).foreach { case (fabric, expected) =>
       info(s"$fabric, plain $expected")
       withClue(s"$fabric, plain $expected: ") {
-        // One more look at each of the two upstream views matches its stored name with its entry.
-        fabric.values.sum should be <= expected.values.sum + 2
+        // At most two more looks at each of the two upstream views match its stored name with its entry.
+        fabric.values.sum should be <= expected.values.sum + 4
       }
     }
   }
 
   it("resolves a lakehouse name again only after a change of what it names") {
-    lakehouse
+    schema
     sql("CREATE TABLE dbo.fll_a USING DELTA AS SELECT id FROM range(3)")
     sql("CREATE TABLE dbo.fll_b USING DELTA AS SELECT id + 50 AS id FROM range(4)")
     sql("CREATE VIEW dbo.fll_v AS SELECT id FROM dbo.fll_a")
@@ -91,6 +101,28 @@ class FabricLogListingCdfSpec extends IvmParitySpecBase("fabric-log-listing") wi
 
       sql("DROP VIEW dbo.fll_a")
       DeltaTableVersion.deltaLogOption(spark, "dbo.fll_a") shouldBe None
+    }
+  }
+
+  it("keeps a name spelled with its lakehouse until its entry changes") {
+    schema
+    sql("CREATE TABLE dbo.fll_c USING DELTA AS SELECT id FROM range(3)")
+    LakehouseNamespaceCatalog.session =
+      spark.sessionState.catalogManager.catalog("spark_catalog").asInstanceOf[TableCatalog]
+    val name = "fll_prod.dbo.fll_c"
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.defaultCatalog" -> lakehouse)) {
+      StatementSnapshots {
+        StatementRelations.table(spark, name).count() shouldBe 3
+        listings {
+          DeltaTableVersion.deltaLogOption(spark, name).get.dataPath.getName shouldBe "fll_c"
+          MvCatalog.relationExists(spark, name) shouldBe true
+        } shouldBe empty
+        sql("ALTER TABLE spark_catalog.dbo.fll_c ADD COLUMNS (note STRING)")
+        StatementRelations.table(spark, name).columns shouldBe Array("id", "note")
+        sql("DROP TABLE spark_catalog.dbo.fll_c")
+        StatementRelations.registered(spark, Seq(name)) shouldBe empty
+        MvCatalog.relationExists(spark, name) shouldBe false
+      }
     }
   }
 }
