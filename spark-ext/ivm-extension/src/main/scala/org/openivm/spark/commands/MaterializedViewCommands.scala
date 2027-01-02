@@ -7580,9 +7580,14 @@ case class CreateMaterializedViewCommand(
       }
     }
     var interruptedPublication = Option.empty[CreateCommitReceipt]
+    def attestablePublication(target: Snapshot): Boolean =
+      target.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty) &&
+        (target.version == 0L ||
+          (sealLoad.nonEmpty && !skipCreate && reservationProof.recorded &&
+            target.metadata.configuration.get(CreateRecoveryWatermarksMarker).contains("true")))
+
     def pendingPublication(receipt: CreateCommitReceipt): Boolean =
-      receipt.commits.size == 1 &&
-        CreatePublicationLedger.pending(spark, name, dataLocation, receipt.tableId, receipt.commits.head) &&
+      CreatePublicationLedger.pending(spark, name, dataLocation, receipt.tableId, receipt.publicationIdentity) &&
         MvCatalog.noneRegistered(spark)(other => MvCatalog.generation(other) == receipt.tableId) &&
         unclaimedCreateData(
           spark,
@@ -7602,8 +7607,7 @@ case class CreateMaterializedViewCommand(
         target.metadata.id, {
           if (
             ifNotExists && preexistingCatalogRegistration && propagation.mode == ChangeFeedMode.Cdf &&
-            target.version == 0L && reservationProof.recorded &&
-            target.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty)
+            reservationProof.recorded && attestablePublication(target)
           ) {
             interruptedPublication = reservationProof.verify(target, registered = true).filter(pendingPublication)
           }
@@ -7630,7 +7634,10 @@ case class CreateMaterializedViewCommand(
       val target   = DeltaTableVersion.requireSnapshot(spark, dataLocation)
       val verified = interruptedPublication.orElse(proof.verify(target, preexistingCatalogRegistration))
       interruptedPublication.foreach { receipt =>
-        require(target.metadata.id == receipt.tableId && target.version == 0L, "Pending CREATE changed")
+        require(
+          target.metadata.id == receipt.tableId && target.version == receipt.commits.size - 1L,
+          "Pending CREATE changed"
+        )
       }
       existingWrapper.foreach { case (_, original) =>
         if (original != (target.metadata.id -> target.version)) existingRelation()
@@ -8556,17 +8563,15 @@ case class CreateMaterializedViewCommand(
                   require(pendingPublication(receipt), "Pending CREATE was claimed before registration")
                   verifyWrittenCommit()
                 case None =>
-                  val first = createReceipt.filter(r =>
-                    !replacingTarget && version == 0L && r.commits.size == 1 &&
-                      createProof.nonEmpty && target.metadata.configuration.contains(
-                        CreateRecoveryProof.PrecommitProperty
-                      )
+                  val pending = createReceipt.filter(r =>
+                    !replacingTarget && version == r.commits.size - 1L &&
+                      createProof.nonEmpty && attestablePublication(target)
                   )
                   CreatePublicationLedger.record(
                     spark,
                     dataLocation,
                     writtenDataTableId.get,
-                    first.map(r => name -> r.commits.head)
+                    pending.map(r => name -> r.publicationIdentity)
                   )
                   publicationRecorded = true
               }
@@ -8667,7 +8672,7 @@ case class CreateMaterializedViewCommand(
                 meta.name,
                 dataLocation,
                 writtenDataTableId.get,
-                createReceipt.flatMap(_.commits.headOption)
+                createReceipt.map(_.publicationIdentity)
               )
             }
           catch { case NonFatal(error) => t.addSuppressed(error) }

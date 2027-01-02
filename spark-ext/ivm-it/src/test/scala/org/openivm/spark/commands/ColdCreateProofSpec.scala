@@ -45,9 +45,10 @@ private[commands] object ColdCreateProof {
       )
       .collect()
     spark.sql(s"INSERT INTO ${source(root)} VALUES (7,true),(7,true),(8,false)").collect()
-    if (phase.startsWith("ledger")) spark.sql(s"INSERT INTO ${source(root)} VALUES (NULL,true)").collect()
+    val constrained = phase.contains("constrained")
+    if (phase.startsWith("ledger")) spark.sql(s"INSERT INTO ${source(root)} VALUES (NULL,${!constrained})").collect()
     val required =
-      if (phase.contains("constrained")) s""", '${MvColumnContract.Property}'='["v"]'""" else ""
+      if (constrained) s""", '${MvColumnContract.Property}'='["v"]'""" else ""
     val publication =
       if (!phase.contains("publisher")) ""
       else {
@@ -62,7 +63,7 @@ private[commands] object ColdCreateProof {
     if (phase.startsWith("ledger")) {
       CommandConcurrencyInjection.withAfterCreatePublicationRecord { (name, data, id) =>
         val target = DeltaTableVersion.requireSnapshot(spark, data)
-        require(target.metadata.id == id && target.version == 0L)
+        require(target.metadata.id == id && target.version == (if (constrained) 2L else 0L))
         require(CreatePublicationLedger.published(spark, data, id) && MvCatalog.lookupStored(spark, name).isEmpty)
         Files.write(root.resolve("barrier"), Seq(data, id).asJava, UTF_8)
         Runtime.getRuntime.halt(73)
@@ -175,7 +176,7 @@ class LedgerCreateRecoverySpec extends ColdCreateProofFixture {
     }
   }
 
-  for (phase <- Seq("ledger", "ledger-publisher"))
+  for (phase <- Seq("ledger", "ledger-publisher", "ledger-constrained"))
     it(s"finishes the same first CREATE after a driver dies between its publication record and catalog row ($phase)") {
       interrupted(phase) { (spark, directory, location, id, ddl) =>
         def run(sql: String): Unit = { spark.sql(sql).collect(); () }
@@ -204,9 +205,10 @@ class LedgerCreateRecoverySpec extends ColdCreateProofFixture {
           run("DROP TABLE ccp717_other")
         }
         run(ddl)
+        if (phase == "ledger-constrained") run(ddl)
         val recovered = DeltaTableVersion.requireSnapshot(spark, location)
         recovered.metadata.id shouldBe id
-        recovered.version shouldBe 0L
+        recovered.version shouldBe (if (phase == "ledger-constrained") 2L else 0L)
         correct()
         run(s"INSERT INTO ${source(directory)} VALUES (9,true)")
         run(s"REFRESH MATERIALIZED VIEW $view")
@@ -215,8 +217,8 @@ class LedgerCreateRecoverySpec extends ColdCreateProofFixture {
       }
     }
 
-  Seq(false, true).foreach { skipping =>
-    it(s"releases unpublished state after a live publication failure (skipChangeCommits=$skipping)") {
+  Seq((false, false), (true, false), (false, true)).foreach { case (skipping, constrained) =>
+    it(s"retries a live publication failure (skipChangeCommits=$skipping, constrained=$constrained)") {
       val directory = root("cancel")
       val spark     = RetypeStopRestart.start(directory, 0, localState = true)
       try {
@@ -228,23 +230,31 @@ class LedgerCreateRecoverySpec extends ColdCreateProofFixture {
         spark.conf.set(FeatureGate.RetainedCopyEnabledKey, "true")
         val store   = Paths.get(RetainedDeltaRows.statePath(spark, view))
         val failure = new IllegalStateException("publication cancelled")
+        val required = if (constrained) s""", '${MvColumnContract.Property}'='["v"]'""" else ""
+        val ddl      = declaration(directory, skipping, required)
         var written = Option.empty[(String, String)]
         val thrown = intercept[Exception] {
           CommandConcurrencyInjection.withAfterCreatePublicationRecord { (_, location, id) =>
+            if (constrained) DeltaTableVersion.requireSnapshot(spark, location).version shouldBe 2L
             written = Some(location -> id)
             throw failure
           } {
-            run(declaration(directory, skipping))
+            run(ddl)
           }
         }
         if (!Iterator.iterate[Throwable](thrown)(_.getCause).takeWhile(_ != null).exists(_ eq failure)) throw thrown
         val (location, id) = written.get
         CreatePublicationLedger.published(spark, location, id) shouldBe false
         if (skipping) Files.notExists(store) shouldBe true
-        run(s"DROP MATERIALIZED VIEW IF EXISTS $view")
-        Files.notExists(store) shouldBe true
-        run(declaration(directory, skipping).replace("WHERE ok", "WHERE NOT ok"))
-        sameBag(spark.table(view).select("v"), spark.sql(query(directory).replace("WHERE ok", "WHERE NOT ok")))
+        if (constrained) {
+          run(ddl)
+          sameBag(spark.table(view).select("v"), spark.sql(query(directory)))
+        } else {
+          run(s"DROP MATERIALIZED VIEW IF EXISTS $view")
+          Files.notExists(store) shouldBe true
+          run(ddl.replace("WHERE ok", "WHERE NOT ok"))
+          sameBag(spark.table(view).select("v"), spark.sql(query(directory).replace("WHERE ok", "WHERE NOT ok")))
+        }
       } finally {
         spark.stop()
         SparkSession.clearActiveSession()
