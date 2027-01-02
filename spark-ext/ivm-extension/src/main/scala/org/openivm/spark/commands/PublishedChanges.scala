@@ -8,7 +8,7 @@ import org.apache.spark.sql.delta.actions.{Action, AddCDCFile}
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{col, lit, min, row_number, struct, sum, when}
+import org.apache.spark.sql.functions.{col, count, first, lit, min, row_number, struct, sum, when}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.openivm.spark.analyzer.WindowChangeFiles
@@ -165,7 +165,11 @@ private[commands] object PublishedChanges {
             actions -> NetProjection.expand(net.filter(col(SignColumn) > 0))
           } else {
             // Without deletion vectors, rewrite only files holding the requested copies, not the whole table.
-            val counts = selected.groupBy(col(File)).count().collect()
+            val counts = selected
+              .groupBy(col(File))
+              .agg(first(col(File)).as("path"), count(lit(1)).as("copies"))
+              .select("path", "copies")
+              .collect()
             if (counts.iterator.map(_.getLong(1)).sum != stats.getLong(1)) throw new MissingPublishedCopies
             val paths = counts.iterator.map(r => new Path(java.net.URI.create(r.getString(0))).toUri.getPath).toSet
             val touched = files.filter(f =>

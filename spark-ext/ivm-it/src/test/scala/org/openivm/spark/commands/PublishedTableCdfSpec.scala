@@ -7,7 +7,7 @@ import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 import org.apache.spark.sql.SaveMode
 import org.apache.spark.sql.delta.{DeltaOperations, OptimisticTransaction, Snapshot}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
+import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile}
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode}
 import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBRegistry, RocksDBCodec}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -302,6 +302,56 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
       "SELECT * FROM VALUES (1,'EFBFBD','delete'),(2,'6F6C64','delete')," +
         "(1,'6E6577','insert'),(2,'6E6577','insert') AS t(k,v,kind)"
     )
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
+  }
+
+  it("rewrites published files with grouping columns disabled") {
+    val out   = "pub_nogroup_out"
+    val view  = "pub_nogroup_mv"
+    val query = "SELECT k FROM pub_nogroup_src"
+    sql("CREATE TABLE pub_nogroup_src (k INT) USING DELTA")
+    sql("INSERT INTO pub_nogroup_src VALUES (1),(2)")
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.retainGroupColumns" -> "false")) {
+      sql(publish(view, out, query))
+      sql(s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableDeletionVectors'='false')")
+      sql("DELETE FROM pub_nogroup_src WHERE k=1")
+      refreshMv(view)
+    }
+    assertMvCorrect(out, query)
+  }
+
+  it("reconciles mixed raw and normalized copies before a legacy text delete") {
+    val out   = "pub_mixed_text_out"
+    val view  = "pub_mixed_text_mv"
+    val query = "SELECT v FROM pub_mixed_text_src"
+    sql(s"CREATE TABLE pub_mixed_text_src (k INT,v STRING) USING DELTA TBLPROPERTIES ($cdfTblProps)")
+    sql("INSERT INTO pub_mixed_text_src VALUES (1,CAST(X'80' AS STRING)),(2,CAST(X'80' AS STRING))")
+    sql(publish(view, out, query))
+    sql(
+      s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true','delta.enableDeletionVectors'='false')"
+    )
+    val start  = head(out)
+    val txn    = new OptimisticTransaction(start.deltaLog, None, start)
+    val legacy = sql("SELECT * FROM VALUES (CAST(X'80' AS STRING)),(CAST(X'EFBFBD' AS STRING)) AS t(v)")
+    txn.updateMetadata(
+      start.metadata.copy(configuration =
+        start.metadata.configuration.updated("openivm.publication.commit", (start.version + 1L).toString)
+      )
+    )
+    txn.commit(PublishedTable.replace(txn, legacy), DeltaOperations.Write(SaveMode.Overwrite))
+    sql("DELETE FROM pub_mixed_text_src WHERE k=1")
+    refreshMv(view)
+    assertMvCorrect(out, query)
+    val after = head(out)
+    after.metadata.configuration.keySet shouldBe start.metadata.configuration.keySet
+    after.deltaLog.getChanges(after.version, failOnDataLoss = true).next()._2.collectFirst { case info: CommitInfo =>
+      info.userMetadata.exists(_.endsWith(";text=exact-v1"))
+    } shouldBe Some(true)
+    val actual = sql(
+      s"SELECT hex(CAST(v AS BINARY)),_change_type FROM table_changes('$out',${after.version},${after.version})"
+    )
+    val expected = sql("SELECT * FROM VALUES ('EFBFBD','delete') AS t(v,kind)")
     actual.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(actual).count() shouldBe 0L
   }

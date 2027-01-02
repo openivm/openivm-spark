@@ -179,7 +179,9 @@ as a source. A committed publication records its cursor atomically with the
 rows; an idle refresh advances only metadata. Row-local changes use signed
 backing images when available; deletes use deletion vectors where supported
 or rewrite touched files. A limit or absent feed can require comparing both
-snapshots. Use `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1 FULL` for an explicit
+snapshots. The first changed text publication after upgrading a legacy
+publisher compares the snapshots once to repair any normalized UTF-8 copies.
+Use `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1 FULL` for an explicit
 rebuild when change history has expired. If the identity, schema or external
 write guard fails, stop and reconcile; never advance the guard blindly.
 

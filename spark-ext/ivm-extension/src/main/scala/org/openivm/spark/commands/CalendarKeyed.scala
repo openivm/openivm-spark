@@ -523,6 +523,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         eligibleKeys = ordinal.map(_.order.toSet).orElse(flag.map(_.stable)).orElse(extrema.map(_.keys)),
         allowTaggedOwners = extrema.nonEmpty,
         filterDistinctImages = filterDistinctImages(frozen, boundaries),
+        filterExistenceImages = boundaries.isEmpty,
         useCurrentOwner = ordinal.exists(_.clock.isDefined)
       )
       .toOption
@@ -736,6 +737,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             eligibleKeys = ordinal.map(_.order.toSet).orElse(flag.map(_.stable)).orElse(extrema.map(_.keys)),
             allowTaggedOwners = extrema.nonEmpty,
             filterDistinctImages = filterDistinctImages(frozen, boundaries),
+            filterExistenceImages = boundaries.isEmpty,
             useCurrentOwner = ordinal.exists(_.clock.isDefined),
             priorOwner = if (previous == today && spark.sparkContext.isLocal) {
               val old = StatementClockProjection.previousRows(spark, input.meta)
