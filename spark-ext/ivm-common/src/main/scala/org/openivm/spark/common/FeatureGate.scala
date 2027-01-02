@@ -1147,7 +1147,7 @@ object FeatureGate {
   private[spark] val LookupCacheThreads: Int = 16
 
   def lookupCacheEnabled(spark: SparkSession): Boolean =
-    sessionConf(spark, LookupCacheEnabledKey).exists(_.trim.equalsIgnoreCase("true"))
+    sessionConf(spark, LookupCacheEnabledKey).forall(_.trim.equalsIgnoreCase("true"))
 
   /** The entries of [[DeltaInputsSkipChangeCommitsDatabasesKey]], in order and without blanks or repeats. */
   def deltaInputsSkipChangeCommitsDatabases(spark: SparkSession): Seq[String] =
