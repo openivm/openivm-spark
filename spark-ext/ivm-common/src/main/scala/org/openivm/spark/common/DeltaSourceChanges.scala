@@ -1191,6 +1191,8 @@ object DeltaSourceChanges {
     contract(before) == contract(after)
   }
 
+  private val RowTrackingDomain = RowId.RowTrackingMetadataDomain(0L).toDomainMetadata.domain
+
   /** Whether one commit after metadata `base` keeps the same row bag: a `dataChange=false` OPTIMIZE or REORG PURGE
     * whose metadata differs only in read-neutral properties, VACUUM START or END, a refresh's seal, or (with
     * `allowProperties`) a property-only SET or UNSET TBLPROPERTIES that keeps the read contract and the openivm
@@ -1212,11 +1214,12 @@ object DeltaSourceChanges {
     def rewrite: Boolean =
       DeltaCommitClassifier.keepsRowCount(actions) && actions.count(_.isInstanceOf[Metadata]) <= 1 &&
         actions.forall {
-          case _: CommitInfo => true
-          case f: AddFile    => !f.dataChange
-          case f: RemoveFile => !f.dataChange
-          case m: Metadata   => neutralMetadata(base, m)
-          case _             => false
+          case _: CommitInfo     => true
+          case f: AddFile        => !f.dataChange
+          case f: RemoveFile     => !f.dataChange
+          case m: Metadata       => neutralMetadata(base, m)
+          case d: DomainMetadata => d.domain == RowTrackingDomain && !d.removed
+          case _                 => false
         }
     actions.collect { case info: CommitInfo => info.operation } match {
       case Seq("OPTIMIZE") => rewrite
@@ -1307,7 +1310,7 @@ object DeltaSourceChanges {
     actions.foreach {
       case _: Metadata | _: Protocol | _: AddFile | _: RemoveFile | _: AddCDCFile | _: SetTransaction | _: CommitInfo =>
         ()
-      case domain: DomainMetadata if domain.domain == RowId.RowTrackingMetadataDomain(0L).toDomainMetadata.domain =>
+      case domain: DomainMetadata if domain.domain == RowTrackingDomain =>
         ()
       case _ => throw new IllegalStateException(s"Unsupported Delta log action at $version")
     }
