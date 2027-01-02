@@ -4279,10 +4279,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // by a view. Keep the unmodified attribute when it determines the
     // complete tuple. A computed key alone cannot be inverted this way.
     private def rawOwner(fields: Seq[Attribute]): Option[Attribute] = {
+      // Drop a digest only alongside its raw owner. Discovery never computes or inverts the digest;
+      // matching the raw key routes both signed images even when the same key also appears in a ranked lookup.
+      def spelling(e: Expression): Boolean = e match {
+        case Sha2(bytes: Cast, Literal(224 | 256 | 384 | 512, IntegerType)) if bytes.dataType == BinaryType =>
+          bytes.child match {
+            case c: ConcatWs => c.children.forall(x => x.dataType == StringType && safeProbe(x))
+            case _           => safeProbe(bytes)
+          }
+        case _ => safeProbe(e)
+      }
       def single(node: LogicalPlan, terms: Terms): Option[Attribute] = {
         val raw = terms.indexWhere {
           case a: Attribute if CdfNetChangeGrouping.lossless(a.dataType) =>
-            terms.forall(t => t.deterministic && safeProbe(t) && functionOf(t, Seq(a)))
+            terms.forall(t => t.deterministic && spelling(t) && functionOf(t, Seq(a)))
           case _ => false
         }
         if (raw >= 0) Some(fields(raw))
