@@ -42,12 +42,12 @@ class ProjectionOverwriteCdfSpec extends IvmParitySpecBase("projection-overwrite
       fresh.where(col("_change_type") === "delete").count() shouldBe deleted
       val names = profile.filterNot(row => previous(row.getAs[String]("refresh_id"))).map(_.getAs[String]("step_name"))
       names should contain(step)
-      if (step == "delta_input_projection_overwrite") names should not contain "calendar_projection_net"
+      if (step == "whole_source_overwrite") names should not contain "calendar_projection_net"
       refreshMv(child)
       assertMvCorrect(child, childBody)
     }
 
-    val replace = "delta_input_projection_overwrite"
+    val replace = "whole_source_overwrite"
     sql(s"INSERT OVERWRITE $input SELECT id, id + 5 FROM range(100)")
     sql(s"VACUUM $input RETAIN 0 HOURS")
     check(replace, 100L, 100L)

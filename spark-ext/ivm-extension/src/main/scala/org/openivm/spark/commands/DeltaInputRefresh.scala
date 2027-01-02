@@ -1767,8 +1767,8 @@ private[commands] object DeltaInputRefresh extends Logging {
     if (costFull) cut = cut.copy(overwrite = true, recoveryReason = Some(RefreshCostGuard.Reason))
     val instruction =
       if (cut.preserveTarget) ClockedCdf.Unchanged
-      else if (cut.projectionOverwrite) fullRecompute(cut, "delta_input_projection_overwrite")
       else if (cut.overwrite || (fullSample && !skipping)) fullRecompute(cut)
+      else if (cut.projectionOverwrite) fullRecompute(cut, "delta_input_projection_overwrite")
       else if (netZero) ClockedCdf.Unchanged
       else {
         val inputs = ClockedCdf.Inputs(

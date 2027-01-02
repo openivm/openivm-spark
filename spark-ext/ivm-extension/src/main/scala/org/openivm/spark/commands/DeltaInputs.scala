@@ -3070,8 +3070,12 @@ private[commands] object DeltaInputs extends Logging {
       }) && {
         val batch = intervals.head
         val to    = captured.sources.head
+        val log   = logs(batch.baseTable)
         to.tableId == points.head.source.tableId &&
-        ReplacedInput.mostly(logs(batch.baseTable), batch.startVersionExclusive, batch.endVersionInclusive, spark)
+        ReplacedInput.mostly(log, batch.startVersionExclusive, batch.endVersionInclusive, spark) &&
+        // A DELETE followed by an append can give back the same bag.
+        (!FeatureGate.netZeroReloadSkipEnabled(spark) ||
+          !DeltaCommitClassifier.reloadShaped(log, batch.startVersionExclusive, batch.endVersionInclusive))
       }
     val changes =
       try {
@@ -3209,7 +3213,7 @@ private[commands] object DeltaInputs extends Logging {
         Nil,
         Map.empty,
         insertOnly = false,
-        overwrite = false,
+        overwrite = change.overwrites.nonEmpty,
         skipped = false,
         cutJson.writeValueAsString(report),
         Set.empty,
