@@ -36,12 +36,16 @@ final class SkewedExistenceJoins(session: SparkSession) extends AQEShuffleReadRu
   override def apply(plan: SparkPlan): SparkPlan = {
     if (!FeatureGate.enabled(session) || !session.sessionState.conf.getConf(SQLConf.SKEW_JOIN_ENABLED)) return plan
     val optimized = plan.transformUp {
-      case join: SortMergeJoinExec if join.joinType.isInstanceOf[ExistenceJoin] && !join.isSkewJoin =>
+      case join: SortMergeJoinExec
+          if join.getClass == classOf[SortMergeJoinExec] && join.joinType.isInstanceOf[ExistenceJoin] &&
+            !join.isSkewJoin && join.left.getClass == classOf[SortExec] && join.right.getClass == classOf[SortExec] =>
         skew(join.copy(joinType = LeftAnti, left = sorted(join.left), right = sorted(join.right))) match {
           case split: SortMergeJoinExec if split.isSkewJoin => split.copy(joinType = join.joinType)
           case _                                            => join
         }
-      case join: ShuffledHashJoinExec if join.joinType.isInstanceOf[ExistenceJoin] && !join.isSkewJoin =>
+      case join: ShuffledHashJoinExec
+          if join.getClass == classOf[ShuffledHashJoinExec] && join.joinType
+            .isInstanceOf[ExistenceJoin] && !join.isSkewJoin =>
         skew(join.copy(joinType = LeftAnti, left = shuffle(join.left), right = shuffle(join.right))) match {
           case split: ShuffledHashJoinExec if split.isSkewJoin => split.copy(joinType = join.joinType)
           case _                                               => join

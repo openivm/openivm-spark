@@ -1,14 +1,15 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.ExistenceJoin
 import org.apache.spark.sql.execution.{PartialReducerPartitionSpec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffleReadExec, QueryStageExec}
 import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.functions.{col, count, expr}
 import org.openivm.spark.common.FeatureGate
-import org.openivm.spark.parity.base.IvmParitySpecBase
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-class ExistenceJoinSkewSpec extends IvmParitySpecBase("existence-join-skew") {
+class ExistenceJoinSkewSpec extends IvmParitySpecBase("existence-join-skew") with CdfMode {
   override protected def sparkMaster: String = "local[4]"
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.sql.adaptive.enabled"                                  -> "true",
@@ -56,11 +57,22 @@ class ExistenceJoinSkewSpec extends IvmParitySpecBase("existence-join-skew") {
       .selectExpr("*", "CASE WHEN found THEN CAST(k AS STRING) ELSE '-1' END AS resolved")
   }
 
-  private def execute(hint: String, skewed: Boolean): (DataFrame, SparkPlan) = {
-    val rows   = query(hint, skewed)
+  private def evaluated(
+      hint: String,
+      skewed: Boolean,
+      grouped: Boolean = false,
+      repartitioned: Boolean = false
+  ): (DataFrame, SparkPlan) = {
+    val source = query(hint, skewed)
+    val rows =
+      if (grouped)
+        source.groupBy("k").agg(count("*").as("rows"), expr("SUM(CASE WHEN found THEN 1 ELSE 0 END)").as("found"))
+      else if (repartitioned) source.repartition(16, col("k"))
+      else source
     val result = rows.collect().toSeq
     val plan   = rows.queryExecution.executedPlan
     assert(plan.isInstanceOf[AdaptiveSparkPlanExec])
+    if (repartitioned) rows.rdd.getNumPartitions shouldBe 16
     (spark.createDataFrame(spark.sparkContext.parallelize(result, 2), rows.schema), plan)
   }
 
@@ -70,11 +82,12 @@ class ExistenceJoinSkewSpec extends IvmParitySpecBase("existence-join-skew") {
   }
 
   private def checkSplit(hint: String): Unit = {
-    val (expected, unsplit) = MvCommandHelper.withSessionConf(spark, Map(FeatureGate.EnabledKey -> "false")) {
-      execute(hint, skewed = true)
-    }
+    val (expected, unsplit) =
+      MvCommandHelper.withSessionConf(spark, Map("spark.sql.adaptive.skewJoin.enabled" -> "false")) {
+        evaluated(hint, skewed = true)
+      }
     joins(unsplit).map(_._1) shouldBe Seq(false)
-    val (actual, plan) = execute(hint, skewed = true)
+    val (actual, plan) = evaluated(hint, skewed = true)
     val found          = joins(plan)
     found.map(_._1) shouldBe Seq(true)
     val parts = nodes(found.head._2).collect { case read: AQEShuffleReadExec =>
@@ -97,11 +110,53 @@ class ExistenceJoinSkewSpec extends IvmParitySpecBase("existence-join-skew") {
   }
 
   it("leaves balanced existence joins unsplit") {
-    val (expected, _) = MvCommandHelper.withSessionConf(spark, Map(FeatureGate.EnabledKey -> "false")) {
-      execute("MERGE", skewed = false)
+    val (expected, _) = MvCommandHelper.withSessionConf(spark, Map("spark.sql.adaptive.skewJoin.enabled" -> "false")) {
+      evaluated("MERGE", skewed = false)
     }
-    val (actual, plan) = execute("MERGE", skewed = false)
+    val (actual, plan) = evaluated("MERGE", skewed = false)
     joins(plan).map(_._1) shouldBe Seq(false)
     same(actual, expected)
+  }
+
+  it("adds a shuffle required by a parent only when Spark forceOptimizeSkewedJoin permits it") {
+    val (expected, _) = MvCommandHelper.withSessionConf(spark, Map("spark.sql.adaptive.skewJoin.enabled" -> "false")) {
+      evaluated("MERGE", skewed = true, grouped = true)
+    }
+    Seq(false, true).foreach { force =>
+      MvCommandHelper.withSessionConf(spark, Map("spark.sql.adaptive.forceOptimizeSkewedJoin" -> force.toString)) {
+        val (actual, plan) = evaluated("MERGE", skewed = true, grouped = true)
+        withClue(s"force=$force") {
+          joins(plan).map(_._1) shouldBe Seq(force)
+          same(actual, expected)
+        }
+      }
+    }
+  }
+
+  it("preserves an explicitly requested output repartition") {
+    val (expected, _) = MvCommandHelper.withSessionConf(spark, Map("spark.sql.adaptive.skewJoin.enabled" -> "false")) {
+      evaluated("MERGE", skewed = true, repartitioned = true)
+    }
+    val (actual, _) = evaluated("MERGE", skewed = true, repartitioned = true)
+    same(actual, expected)
+  }
+
+  it("leaves skewed joins alone when the OpenIVM application feature gate is off") {
+    stopSpark()
+    val builder = SparkSession
+      .builder()
+      .master(sparkMaster)
+      .config(
+        "spark.sql.extensions",
+        "io.delta.sql.DeltaSparkSessionExtension,org.openivm.spark.OpenIvmSparkExtensions"
+      )
+      .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+      .config(FeatureGate.EnabledKey, "false")
+      .config("spark.sql.warehouse.dir", warehouseDir)
+      .config("spark.ui.enabled", "false")
+    extraSparkConf.foreach { case (key, value) => builder.config(key, value) }
+    spark = builder.getOrCreate()
+    val (_, plan) = evaluated("MERGE", skewed = true)
+    joins(plan).map(_._1) shouldBe Seq(false)
   }
 }
