@@ -172,7 +172,9 @@ as a source. A committed publication records its cursor atomically with the
 rows; an idle refresh advances only metadata. Row-local changes use signed
 backing images when available; deletes use deletion vectors where supported
 or rewrite touched files. A limit or absent feed can require comparing both
-snapshots. Use `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1 FULL` for an explicit
+snapshots. The first changed text publication after upgrading a legacy
+publisher compares the snapshots once to repair any normalized UTF-8 copies.
+Use `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1 FULL` for an explicit
 rebuild when change history has expired. If the identity, schema or external
 write guard fails, stop and reconcile; never advance the guard blindly.
 
@@ -184,8 +186,8 @@ A downstream `INCREMENTAL STRICT` view can consume a public table's ordinary
 overwrite-mode writes (including `INSERT OVERWRITE`) from a verified Delta
 change feed. A receipt-only publication has no row changes. The public table
 can be published again without invalidating the consumer's maintained state:
-the six `openivm.publication.*` receipt fields (`generation`, `version`,
-`commit`, `refreshId`, `originalVersion`, and `reason`) do not change its read
+the `openivm.publication.*` receipt fields (`generation`, `version`,
+`commit`, `refreshId`, `originalVersion`, `reason`, and `exactTextCommit`) do not change its read
 contract. This includes range aggregates and publications that arrive after a
 refresh has collected its source cut; that refresh keeps the collected cut
 and leaves the later rows for its next run. The public table
