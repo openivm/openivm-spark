@@ -37,9 +37,10 @@ private[commands] object WindowAppendCut {
   }
 
   private def literal(text: String, typ: DataType): Option[Literal] = typ match {
-    case StringType  => Some(Literal(text))
-    case IntegerType => scala.util.Try(Literal(text.toInt)).toOption
-    case LongType    => scala.util.Try(Literal(text.toLong)).toOption
+    // Text statistics can move malformed UTF-8 across a non-ASCII boundary.
+    case StringType if text.forall(_ <= 127) => Some(Literal(text))
+    case IntegerType                         => scala.util.Try(Literal(text.toInt)).toOption
+    case LongType                            => scala.util.Try(Literal(text.toLong)).toOption
     case DateType =>
       scala.util.Try(Literal(Math.toIntExact(java.time.LocalDate.parse(text).toEpochDay), DateType)).toOption
     case _ => None
@@ -56,7 +57,8 @@ private[commands] object WindowAppendCut {
       !cut.sources.forall(_.tracked) || before.identities != cut.identities
     ) return None
     def files(head: Snapshot): Seq[AddFile] =
-      LockedDeltaScan.committedFiles(head, spark.sessionState.conf, whole = true)
+      LockedDeltaScan
+        .committedFiles(head, spark.sessionState.conf, whole = true)
         .getOrElse(head.allFiles.take(MaxFiles + 1).toIndexedSeq)
     val sides = cut.sources.map { source =>
       val log   = cut.verifiedLog(spark, source)

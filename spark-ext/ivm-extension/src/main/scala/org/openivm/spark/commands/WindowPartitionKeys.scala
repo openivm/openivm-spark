@@ -4668,6 +4668,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     def repeatable(meta: MvMetadata): Boolean = RepairLimit.repeatable(meta, root)
 
+    def priorKeysAbsent(stored: DataFrame, candidates: DataFrame): Boolean = {
+      val keys = stored.select(candidates.columns.toIndexedSeq.map(k => stored.col(DistinctPresence.quote(k))): _*)
+      rows(UnionRepairKeys.restrict(keys, candidates).queryExecution.analyzed).isEmpty
+    }
+
     def disjointAppend: Option[(DataFrame, Seq[String])] = {
       if (
         dry || feeds.size != 2 || sources.size() != 2 || extrema.nonEmpty ||
@@ -5265,11 +5270,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         ordinal,
         profile,
         lookupInserts = lookupInserts,
-        digestInserts = retracting.isEmpty && layouts.isEmpty && aged.isEmpty &&
-          query.exists(_.expressions.exists(_.exists {
-            case _: Sha2 | _: Md5 => true
-            case _                => false
-          })),
+        inputAppends = retracting.isEmpty && layouts.isEmpty && aged.isEmpty,
+        digest = query.exists(_.expressions.exists(_.exists {
+          case _: Sha2 | _: Md5 => true
+          case _                => false
+        })),
         leadingPredicate = leadingPredicate
       )(replace)
     }
@@ -5283,7 +5288,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       profile: RefreshProfile,
       groupedOwner: Option[String] = None,
       lookupInserts: Boolean = false,
-      digestInserts: Boolean = false,
+      inputAppends: Boolean = false,
+      digest: Boolean = false,
       leadingPredicate: DataFrame => Option[String] = _ => None
   )(replace: Replace): Unit = {
     val spark = planner.spark
@@ -5409,23 +5415,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         }
       }
       if (
-        window && digestInserts && ordinal.isEmpty && !DeltaInputs.recordedPolicies(meta).values.exists(_.skip) &&
+        window && inputAppends && ordinal.isEmpty && !DeltaInputs.recordedPolicies(meta).values.exists(_.skip) &&
         planner.repeatable(meta)
       ) {
         val appended = planner.disjointAppend.exists { case (slice, keys) =>
-          val fresh = planner.stage(slice, "window_append_candidates", forWrite = true, measure = true)
-          val candidates = fresh.rows.select(keys.map(k => fresh.rows.col(DistinctPresence.quote(k))): _*)
-          val small = storedRows(head).exists(n => fresh.size < n * LeftJoinKeyedRepairGuard.MaxAffectedFraction)
+          val fresh      = planner.stage(slice, "window_append_candidates", forWrite = true)
+          val staged     = unmeasuredKeys(fresh.rows, fresh.size)
+          val candidates = staged.select(keys.map(k => staged.col(DistinctPresence.quote(k))): _*)
+          val small      = storedRows(head).exists(n => fresh.size < n * LeftJoinKeyedRepairGuard.MaxAffectedFraction)
           if (
             !small || !UnionRepairKeys.matches(candidates, fresh.rows, table.schema) ||
-            !profile.timeStep("window_prior_key_probe") {
-              UnionRepairKeys
-                .restrict(
-                  stored.select(keys.map(k => stored.col(DistinctPresence.quote(k))): _*),
-                  candidates
-                )
-                .isEmpty
-            }
+            (fresh.size > 0L && !profile.timeStep("window_prior_key_probe")(
+              planner.priorKeysAbsent(stored, candidates)
+            ))
           ) false
           else {
             verifyTarget()
@@ -5630,7 +5632,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // Matching counts only nominate this shortcut. Even a new day can share a digest with an old
       // winner, so prove disjointness on the complete null-safe owner keys at the pinned target.
       if (
-        window && digestInserts && traced.nonEmpty && ordinal.isEmpty && planner.extrema.isEmpty &&
+        window && inputAppends && digest && traced.nonEmpty && ordinal.isEmpty && planner.extrema.isEmpty &&
         added.isEmpty && current.size > 0L && keys.columns.toSeq == fields &&
         keyCount(keys.queryExecution.analyzed).forall(_ == current.size) && planner.uniqueOwners(keys) &&
         located.fold(profile.timeStep("window_prior_key_probe")(prior.select().isEmpty))(_.size == 0L)

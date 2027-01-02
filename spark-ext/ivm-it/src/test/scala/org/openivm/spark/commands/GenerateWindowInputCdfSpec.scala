@@ -115,13 +115,17 @@ class GenerateWindowInputCdfSpec extends IvmParitySpecBase("generate-window-inpu
   }
 
   it("appends rank winners from disjoint input files without treating a digest as its source tuple") {
-    val stats = "spark.databricks.delta.stats.collect"
+    val stats    = "spark.databricks.delta.stats.collect"
     val previous = spark.conf.getOption(stats)
     spark.conf.set(stats, "true")
     try {
       val view = "gwi_cut_mv"
-      sql("CREATE TABLE gwi_cut_l (sku STRING, zones STRING, day STRING, seen INT) USING DELTA TBLPROPERTIES ('delta.dataSkippingNumIndexedCols'='4')")
-      sql("CREATE TABLE gwi_cut_r (sku STRING, day STRING, v INT) USING DELTA TBLPROPERTIES ('delta.dataSkippingNumIndexedCols'='3')")
+      sql(
+        "CREATE TABLE gwi_cut_l (sku STRING, zones STRING, day STRING, seen INT) USING DELTA TBLPROPERTIES ('delta.dataSkippingNumIndexedCols'='4')"
+      )
+      sql(
+        "CREATE TABLE gwi_cut_r (sku STRING, day STRING, v INT) USING DELTA TBLPROPERTIES ('delta.dataSkippingNumIndexedCols'='3')"
+      )
       sql("""INSERT INTO gwi_cut_l SELECT concat('item', id), 'x,y', 'old', cast(id as int) FROM range(2000)""")
       sql("""INSERT INTO gwi_cut_r SELECT concat('item', id), 'old', cast(id as int) FROM range(2000)""")
       sql("INSERT INTO gwi_cut_l VALUES ('a', 'x', 'b||late', 1)")
@@ -155,12 +159,18 @@ class GenerateWindowInputCdfSpec extends IvmParitySpecBase("generate-window-inpu
       sql("INSERT INTO gwi_cut_r VALUES ('a','late',42)")
       check()
       appends shouldBe 1
+      RefreshProfileCatalog
+        .scanAll(spark)
+        .count(r => r.viewName.endsWith(view) && r.stepName == "window_append_candidates_stage") shouldBe 2
       sql("INSERT INTO gwi_cut_l VALUES ('item1','x','old',3000)")
       sql("INSERT INTO gwi_cut_r VALUES ('item1','old',4000)")
       check()
       appends shouldBe 1
       sql("UPDATE gwi_cut_l SET day=NULL WHERE seen=7")
       sql("DELETE FROM gwi_cut_r WHERE v=6 AND day='new'")
+      check()
+      sql("INSERT INTO gwi_cut_l SELECT concat('bulk',id),'x','later',cast(id as int) FROM range(5000)")
+      sql("INSERT INTO gwi_cut_r SELECT concat('bulk',id),'later',cast(id as int) FROM range(5000)")
       check()
       appends shouldBe 1
     } finally previous.fold(spark.conf.unset(stats))(v => spark.conf.set(stats, v))
