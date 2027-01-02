@@ -4355,6 +4355,45 @@ The bounded terminal-projection fold also consolidates signed changes before
 publishing its replacement. A balanced restamp therefore consumes its input cut
 without replacing a terminal view's files, including with compact writes enabled.
 
+## Opt-in lookup cache for remote storage and catalogs
+
+Where storage and the catalog answer over a network, a refresh can wait longer
+for lookups than for Spark: it lists the same Delta logs, reads the same
+commit files and asks for the same catalog entries many times, one call after
+the other. Set `spark.openivm.lookupCache.enabled=true` (default `false`) in
+the session or in Spark's configuration to avoid most of these calls. Each
+refresh reads the setting when it starts.
+
+With the cache, a refresh
+
+- looks up at the same time what it is about to need, with up to 16 threads per
+  driver;
+- looks at each catalog entry and lists each log once while it plans, from its
+  locks until it has collected its changes;
+- analyzes a plan that it only inspects without a query, once a query of each
+  source succeeded. A user without rights to a source still fails in every
+  refresh;
+- keeps the content of finished commits in driver memory for later refreshes,
+  up to 256 MB or 2% of the heap, whichever is less. A commit counts only
+  when a new listing names its file with the same path, length, modification
+  time and ETag. Storage without ETags keeps nothing between refreshes.
+
+It writes nothing for the cache to storage and never keeps an error, a missing
+table or the finding that nothing changed.
+
+When it has planned, the refresh looks again at each table and catalog entry it
+planned with, and every later check looks again as it does without the cache.
+If a name leads to another table or view by now, or a table has another ID, the
+refresh starts over without the cache. It also does so when it would have to
+write while it plans, for example to recover a refresh that stopped. It has
+changed nothing by then. The driver log says `a refresh starts over without the
+lookup cache` and why.
+
+Only an ordinary refresh that reads change data feeds uses the cache. `CREATE`,
+`ALTER`, `REFRESH ... FULL`, intercept mode and sessions that keep OpenIVM's
+state in Delta tables work as without it. The `lookup_cache` step of the
+[refresh profile](#refresh-timing) counts the answers a refresh took from it.
+
 ## Opt-in running-window refresh
 
 Set `spark.openivm.refresh.windowRunningIncremental.enabled=true` before starting

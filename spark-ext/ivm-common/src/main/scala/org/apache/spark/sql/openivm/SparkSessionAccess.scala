@@ -12,7 +12,9 @@ package org.apache.spark.sql.openivm
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.QueryPlanningTracker
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.connector.catalog.{Table, V1Table}
 import org.openivm.spark.common.FeatureGate
 
@@ -80,6 +82,29 @@ object SparkSessionAccess {
         case Some(session) => SparkSession.setActiveSession(session)
         case None          => SparkSession.clearActiveSession()
       }
+  }
+
+  /** `plan` as `spark` analyzes it, without the query that a Dataset of it starts. A managed service can ask for the
+    * rights to a query's tables each time one is analyzed, a remote call; a reader of a plan's names, schemas or logs
+    * runs nothing that needs them.
+    */
+  def analyze(spark: SparkSession, plan: LogicalPlan): LogicalPlan =
+    withActiveSession(spark)(spark.sessionState.analyzer.executeAndCheck(plan, new QueryPlanningTracker))
+
+  /** `body` for another thread, to run there as `spark` and with the Spark properties, such as the job group, that this
+    * thread has now.
+    */
+  def captured[A](spark: SparkSession)(body: => A): () => A = {
+    val context    = spark.sparkContext
+    val properties = new java.util.Properties
+    val current    = context.getLocalProperties
+    current.stringPropertyNames.forEach(name => properties.setProperty(name, current.getProperty(name)))
+    () => {
+      val previous = context.getLocalProperties
+      context.setLocalProperties(properties)
+      try withActiveSession(spark)(body)
+      finally context.setLocalProperties(previous)
+    }
   }
 
   /** Clone `spark`, install the clone as the active session for this thread,

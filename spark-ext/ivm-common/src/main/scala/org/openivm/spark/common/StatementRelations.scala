@@ -1,15 +1,16 @@
 package org.openivm.spark.common
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot, SnapshotDescriptor}
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
-import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.{DataFrame, SparkSession}
 
+import java.net.URI
 import java.util.Locale
 
 import scala.util.Try
@@ -39,18 +40,67 @@ private[spark] object StatementRelations {
   def tables(spark: SparkSession, names: Seq[String], live: Boolean = true): String => DataFrame = {
     val asked = System.currentTimeMillis()
     def look(log: DeltaLog): Snapshot =
-      if (live) log.update(checkIfUpdatedSinceTs = Some(asked)) else StatementSnapshots.latest(log)
-    val current = registered(spark, names).filter { case (_, plan) => atHead(plan, look) }
+      if (live) StatementSnapshots.head(log, Some(asked)) else StatementSnapshots.latest(log)
+    val kept = registered(spark, names)
+    if (live) StatementSnapshots.lookAt(kept.values.flatMap(DeltaTableVersion.deltaLogFromPlan), asked)
+    val current = kept.filter { case (_, plan) => atHead(plan, look) }
     name =>
       current.get(name) match {
-        case Some(plan) => StreamingDatasetAccess.ofRows(spark, plan)
+        case Some(plan) => StatementSnapshots.frameOf(spark, plan)
         case None =>
           val rows = StatementSnapshots.resolved(spark, name)
-          val plan = rows.queryExecution.analyzed
-          for (kept <- StatementSnapshots.relations(spark); id <- identifier(spark, name))
-            if (entries(plan).exists(_.headOption.exists(isEntry(spark, _, id)))) kept(id) = plan else kept -= id
-          rows
+          StatementSnapshots.rememberFrame(keep(spark, name, rows.queryExecution.analyzed), rows)
       }
+  }
+
+  /** Looks at the relations `names`, the catalog entries `entries`, the entries and the latest commits of `sources`, and
+    * the latest commits of `logs` at the same time, for a planning statement that is about to ask for them one by one
+    * (see [[StatementSnapshots.planning]]). Resolving a relation looks at its table's commits as well. What fails is
+    * looked up again, and fails, where it is asked for.
+    *
+    * @return whether the statement now has a query of each of `names`
+    */
+  def lookAhead(
+      spark: SparkSession,
+      names: Seq[String],
+      entries: Seq[TableIdentifier] = Nil,
+      sources: Seq[TableIdentifier] = Nil,
+      logs: Seq[Path] = Nil
+  ): Boolean = {
+    val kept                 = StatementSnapshots.relations(spark).fold(Set.empty[TableIdentifier])(_.keySet.toSet)
+    val asked                = names.distinct.filterNot(identifier(spark, _).exists(kept))
+    val analyzed             = StatementSnapshots.analyses(spark, asked)
+    val conf                 = spark.sessionState.newHadoopConf()
+    def uri(path: Path): URI = path.getFileSystem(conf).makeQualified(path).toUri.normalize()
+    val paths                = logs.map(path => uri(path) -> path).toMap
+    val tables = (entries ++ sources).distinct.filter(StatementSnapshots.knownEntry(spark, _).isEmpty).map { id =>
+      id -> LookupCache.start(spark) {
+        val table = SessionCatalogLookup.getTableMetadata(spark, id)
+        if (
+          sources.contains(id) && table.tableType != CatalogTableType.VIEW &&
+          !paths.contains(uri(new Path(table.location)))
+        )
+          DeltaTableVersion.registeredLog(spark, table).foreach(_.update())
+        table
+      }
+    }
+    val heads = paths.values.toSeq.map(path => LookupCache.start(spark)(DeltaLog.forTable(spark, path).update()))
+    tables.foreach { case (id, table) => table.answer().foreach(StatementSnapshots.rememberEntry(spark, id, _)) }
+    heads.foreach(_.answer())
+    val found = analyzed()
+    found.foreach { case (name, plan) => keep(spark, name, plan) }
+    found.size == asked.size
+  }
+
+  private def keep(spark: SparkSession, name: String, plan: LogicalPlan): LogicalPlan = {
+    for (kept <- StatementSnapshots.relations(spark); id <- identifier(spark, name)) {
+      val built = entries(plan)
+      if (built.exists(_.headOption.exists(isEntry(spark, _, id)))) {
+        kept(id) = plan
+        built.toSeq.flatten.foreach(table => StatementSnapshots.rememberEntry(spark, local(table.identifier), table))
+      } else kept -= id
+    }
+    plan
   }
 
   /** The analysis of `name` for a reader of its catalog entries and the Delta logs behind them, not of its rows: the

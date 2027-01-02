@@ -6,8 +6,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
-import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.RefreshTypeCode
+import org.openivm.spark.common.{RefreshTypeCode, StatementSnapshots}
 
 /** Execution-only current images. Keep the analyzed aliases, column IDs and public view
   * projections intact; only replace the underlying unversioned Delta scans.
@@ -64,12 +63,29 @@ private[commands] final class JoinedCdfCut(spark: SparkSession, val snapshots: M
         }
       }
 
-  def rows(name: String, input: DataFrame): DataFrame =
-    sources.get(name).fold(input) { source =>
-      val pinned = StreamingDatasetAccess.ofRows(spark, bind(input.queryExecution.analyzed))
-      CdfCreateSnapshots.verifyRead(pinned, name, source.dataPath, source.tableId, source.version)
-      pinned
+  // With the lookup cache, the pinned rows by name and input: both stay as they are for the whole refresh.
+  private val pinned = scala.collection.mutable.Map.empty[String, (DataFrame, DataFrame)]
+
+  def rows(name: String, input: DataFrame): DataFrame = rows(Seq(name -> input)).head
+
+  /** [[rows]] of each of `inputs`. */
+  def rows(inputs: Seq[(String, DataFrame)]): Seq[DataFrame] = {
+    val open = inputs.filter { case (name, input) =>
+      sources.contains(name) && !pinned.get(name).exists(_._1 eq input)
     }
+    val made = open.zip(StatementSnapshots.framesOf(spark, open.map(input => bind(input._2.queryExecution.analyzed))))
+    made.foreach { case ((name, input), rows) =>
+      val source = sources(name)
+      CdfCreateSnapshots.verifyRead(rows, name, source.dataPath, source.tableId, source.version)
+      if (StatementSnapshots.remembers) pinned(name) = input -> rows
+    }
+    inputs.map { case (name, input) =>
+      made
+        .collectFirst { case ((`name`, `input`), rows) => rows }
+        .orElse(pinned.get(name).filter(_._1 eq input).map(_._2))
+        .getOrElse(input)
+    }
+  }
 }
 
 private[commands] object JoinedCdfCut {

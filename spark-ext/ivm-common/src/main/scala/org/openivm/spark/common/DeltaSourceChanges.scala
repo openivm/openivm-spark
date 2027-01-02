@@ -20,6 +20,7 @@ import org.apache.spark.sql.delta.actions.{
 }
 import org.apache.spark.sql.functions.{broadcast, col, lit, raise_error, when}
 import org.apache.spark.sql.types.{StructField, StructType}
+import org.openivm.spark.common.DeltaCommits._
 
 import java.net.URI
 import java.nio.charset.StandardCharsets.UTF_8
@@ -403,7 +404,7 @@ object DeltaSourceChanges {
         }
         val replays = replayed.map { change =>
           val version = change.version
-          val at      = if (beforeMapping(version)) log.getSnapshotAt(version) else snapshot
+          val at      = if (beforeMapping(version)) StatementSnapshots.version(log, version) else snapshot
           val rows    = InlineDeletionVectors.stamped(spark, log, version, readFiles(log, at, change))
           if (beforeMapping(version))
             rows.select((projected(rows, at.schema, version, version) ++ FeedColumns.map(col)): _*)
@@ -414,13 +415,13 @@ object DeltaSourceChanges {
           .map { case (first, last) =>
             // The current mapped snapshot cannot decode a legacy CDF range using its new physical names.
             val own     = schemaAt(last)
-            lazy val at = if (sameColumns(own)) snapshot else log.getSnapshotAt(last)
+            lazy val at = if (sameColumns(own)) snapshot else StatementSnapshots.version(log, last)
             val frame =
               try {
                 if (byteExact || beforeMapping(last))
                   CollectedChangeFeed.changes(spark, at, first, last, at.schema.fieldNames.toSeq ++ FeedColumns)
                 else if (collected)
-                  CollectedChangeFeed.read(spark, log.dataPath.toString, first, log.getSnapshotAt(last))
+                  CollectedChangeFeed.read(spark, log.dataPath.toString, first, StatementSnapshots.version(log, last))
                 else
                   spark.read
                     .format("delta")
@@ -578,7 +579,7 @@ object DeltaSourceChanges {
       s"Delta table $tableId at ${log.dataPath} no longer contains version $end"
     )
     val commits = log
-      .getChanges(start + 1L, failOnDataLoss = true)
+      .commits(start + 1L, failOnDataLoss = true)
       .take((end - start).toInt)
       .zipWithIndex
       .map { case ((version, actions), index) =>
@@ -604,7 +605,7 @@ object DeltaSourceChanges {
     // deliberately not read. Schema, protocol, reset and commit continuity checks below remain mandatory.
     val skipBaseline =
       if (skip && end > start && start >= 0L && needsOldFiles && !needCoverage)
-        Some(Try(log.getSnapshotAt(start)))
+        Some(Try(StatementSnapshots.version(log, start)))
       else None
     val missingSkipBaseline =
       skipBaseline.exists(_.failed.toOption.exists(CdfChangeAvailability.isChangeDataUnavailable))
@@ -627,9 +628,9 @@ object DeltaSourceChanges {
       else if (changesMetadata || needsOldFiles || needCoverage) math.max(start, 0L)
       else end
     val base =
-      if (anchor == start) skipBaseline.map(_.get).getOrElse(log.getSnapshotAt(anchor))
+      if (anchor == start) skipBaseline.map(_.get).getOrElse(StatementSnapshots.version(log, anchor))
       else if (anchor == live.version) live
-      else log.getSnapshotAt(anchor)
+      else StatementSnapshots.version(log, anchor)
     require(base.version == anchor, s"Delta table $tableId at ${log.dataPath} no longer contains version $anchor")
     if (base.metadata.id != tableId) throw new RecreatedTable(log.dataPath.toString, anchor, tableId, base.metadata.id)
     require(
@@ -667,7 +668,7 @@ object DeltaSourceChanges {
     // A pure append needs no snapshot file-listing job. For corrections only touched metadata comes to the driver.
     val active = mutable.HashMap.empty[String, AddFile]
     val readSnapshot = if (changesMetadata) {
-      val target = if (end == live.version) live else log.getSnapshotAt(end)
+      val target = if (end == live.version) live else StatementSnapshots.version(log, end)
       require(
         target.version == end && compatible(previous, target.metadata, readColumns) && target.protocol == protocol,
         s"Incompatible Delta snapshot at $end"
@@ -767,7 +768,7 @@ object DeltaSourceChanges {
                 throw new IllegalStateException(
                   s"Cannot classify Delta operation '$operation' without expired baseline at $start"
                 )
-              reset(operation, if (needCoverage) before else log.getSnapshotAt(version - 1L).numOfFiles)
+              reset(operation, if (needCoverage) before else StatementSnapshots.version(log, version - 1L).numOfFiles)
             case kind =>
               val append = kind.contains(true)
               if (skip && !managed && !append) {
@@ -780,7 +781,7 @@ object DeltaSourceChanges {
                 val timestamp = commit.inCommitTimestamp
                   .map(t => new Timestamp(t))
                   .orElse(Option(commit.timestamp))
-                  .getOrElse(new Timestamp(log.getSnapshotAt(version).timestamp))
+                  .getOrElse(new Timestamp(StatementSnapshots.version(log, version).timestamp))
                 val change =
                   Change(version, timestamp, added, removed, cdc, append, InlineDeletionVectors.isRestore(operation))
                 if (verify && !deferChecks) checks.verify(change)
@@ -1174,10 +1175,10 @@ object DeltaSourceChanges {
       readColumns: Option[Set[String]] = None,
       cdf: Boolean = true
   ): Unit = {
-    val base     = log.getSnapshotAt(start)
+    val base     = StatementSnapshots.version(log, start)
     var previous = base.metadata
     var protocol = base.protocol
-    log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end).foreach { case (version, actions) =>
+    log.commits(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end).foreach { case (version, actions) =>
       if (replaces(previous.id, version, actions)) requireFits(log, previous, version, actions, readColumns)
       else {
         val changes = contractChangesFor(log, cdf, protocol, previous, actions, readColumns, version)
@@ -1364,7 +1365,7 @@ object DeltaSourceChanges {
   private[spark] def replacedInPlace(log: DeltaLog, tableId: String, start: Long, end: Long): Boolean =
     start >= 0L && end > start && end - start <= Int.MaxValue && (try {
       val commits = log
-        .getChanges(start + 1L, failOnDataLoss = true)
+        .commits(start + 1L, failOnDataLoss = true)
         .take((end - start).toInt)
         .map { case (version, actions) => version -> actions.toVector }
         .toVector
@@ -1411,7 +1412,7 @@ object DeltaSourceChanges {
       val prior = StatementSnapshots.at(log, start)
       prior.version == start && prior.metadata.id == tableId &&
       log
-        .getChanges(start + 1L, failOnDataLoss = true)
+        .commits(start + 1L, failOnDataLoss = true)
         .take((end.version - start).toInt)
         .map(_._1)
         .toVector == (start + 1L to end.version)

@@ -166,7 +166,7 @@ private[commands] object ExactTextCdf {
       !meta.properties.contains(DeltaSourcePolicy.Property) &&
       !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
       (try {
-        val query   = spark.sql(meta.querySql).queryExecution.analyzed
+        val query   = StatementSnapshots.analysis(spark, meta.querySql)
         val clocked = meta.properties.contains(ClockedCdf.Property)
         val program =
           if (clocked)
@@ -598,7 +598,7 @@ private[commands] object ExactTextCdf {
             SparkExpressionPrepass.RestoredInitialLoadProperty,
             throw new IllegalArgumentException("Unverifiable historical CDF text cut: missing grouping state")
           )
-          val (physical, floating) = derived(spark.sql(sql).queryExecution.analyzed)
+          val (physical, floating) = derived(StatementSnapshots.analysis(spark, sql))
           (physical, rows, floating)
         case _ =>
           val (definition, floating) = derived(query)
@@ -615,7 +615,7 @@ private[commands] object ExactTextCdf {
                 SparkExpressionPrepass.RestoredInitialLoadProperty,
                 throw new IllegalArgumentException("Unverifiable historical CDF text cut: missing count state")
               )
-              val physical = prior.initialRows(spark, spark.sql(sql).queryExecution.analyzed)
+              val physical = prior.initialRows(spark, StatementSnapshots.analysis(spark, sql))
               val columns = (proof.keys.map(k => names.physical(k.name)) ++ counts).distinct
                 .map(n => col(DistinctPresence.quote(n)))
               if (ClockedCdf.differs(rows.select(columns: _*), physical.select(columns: _*)))

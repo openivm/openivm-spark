@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Union,
   UnresolvedWith
 }
+import org.openivm.spark.common.StatementSnapshots
 
 private[commands] object SharedUnmatchedLookup extends PredicateHelper {
   val EnabledKey = "spark.openivm.refresh.sharedUnmatchedLookup.enabled"
@@ -41,7 +42,7 @@ private[commands] object SharedUnmatchedLookup extends PredicateHelper {
     try {
       val original = analyzed
       replacement(spark, sql, original).flatMap { rewritten =>
-        val plan = spark.sql(rewritten).queryExecution.analyzed
+        val plan = StatementSnapshots.analysis(spark, rewritten)
         if (plan.output.map(a => a.name -> a.dataType) == original.output.map(a => a.name -> a.dataType))
           Some(rewritten -> plan)
         else None

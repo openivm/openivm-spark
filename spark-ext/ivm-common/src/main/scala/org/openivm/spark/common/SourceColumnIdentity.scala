@@ -25,6 +25,7 @@ import org.apache.spark.sql.delta.actions.Metadata
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructField, StructType}
+import org.openivm.spark.common.DeltaCommits._
 
 /** Delta column mapping gives every column a physical identity: an ID and a physical name. Dropping a column and
   * adding one with the same name and type, or swapping two columns by renames, keeps the logical schema. Every
@@ -72,12 +73,12 @@ private[spark] object SourceColumnIdentity {
       if (latest.version == version) Vector.empty
       else
         log
-          .getChanges(version + 1L, failOnDataLoss = true)
+          .commits(version + 1L, failOnDataLoss = true)
           .takeWhile(_._1 <= latest.version)
           .flatMap(_._2.collect { case metadata: Metadata => metadata.schema })
           .toVector
     if (schemas.isEmpty) Set.empty
-    else unstable(log.getSnapshotAt(version).metadata.schema +: schemas, latest.metadata.schema, columns)
+    else unstable(StatementSnapshots.version(log, version).metadata.schema +: schemas, latest.metadata.schema, columns)
   }
 
   /** Lower-case names of the columns of `source`'s Delta table that `plan` reads, or `None` when that cannot be
