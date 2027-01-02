@@ -242,9 +242,11 @@ object WorkloadFactsRegistry {
       }
       StatementSnapshots.latest(log).metadata.configuration
     } catch {
-      case _: Throwable =>
+      // A name the session catalog doesn't know isn't a path: on OneLake, listing it as one waits out a retry.
+      case _: Throwable if DeltaTableVersion.looksLikePath(table) =>
         try StatementSnapshots.latest(DeltaLog.forTable(spark, new Path(table))).metadata.configuration
         catch { case _: Throwable => Map.empty[String, String] }
+      case _: Throwable => Map.empty
     }
 
   private def catalogProperties(catalogTable: Option[CatalogTable]): Map[String, String] =

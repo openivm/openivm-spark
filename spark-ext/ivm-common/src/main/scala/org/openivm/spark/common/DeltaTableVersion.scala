@@ -322,6 +322,6 @@ object DeltaTableVersion {
       catch { case NonFatal(_) => Nil }
     }
 
-  private def looksLikePath(tableNameOrPath: String): Boolean =
+  private[common] def looksLikePath(tableNameOrPath: String): Boolean =
     tableNameOrPath.startsWith("/") || tableNameOrPath.startsWith("file:") || tableNameOrPath.contains("/")
 }
