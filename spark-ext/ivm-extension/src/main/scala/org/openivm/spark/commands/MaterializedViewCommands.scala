@@ -15979,7 +15979,7 @@ case class RefreshMaterializedViewCommand(
             (rows, target) <- recomputeDiffPlan(detail)
           } yield (detail, grid.fold(rows)(_.rows), target)
       def storedBytes: Option[Long] =
-        DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().sizeInBytes)
+        DeltaTableVersion.deltaLogOption(spark, meta.location).map(log => SnapshotFacts.bytes(log.update()))
       // The repair of a grid is as compact as its load. A computation follows only one that took longer.
       computed(RepairLimit.computeFirst(spark, meta, compiledProgram || grid.isDefined, storedBytes)) match {
         case Some((costs, rows, target)) =>

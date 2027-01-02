@@ -7,7 +7,7 @@ import org.apache.spark.sql.delta.{DeltaColumnMapping, Snapshot, TypeWidening}
 import org.apache.spark.sql.delta.skipping.clustering.ClusteredTableUtils
 import org.apache.spark.sql.functions.{count, expr, lit, max, min}
 import org.apache.spark.sql.types._
-import org.openivm.spark.common.SparkRefreshRewriter
+import org.openivm.spark.common.{SnapshotFacts, SparkRefreshRewriter}
 
 private[commands] object RemovalScanBounds {
   import DistinctPresence.quote
@@ -26,7 +26,7 @@ private[commands] object RemovalScanBounds {
       timestampRanges: Boolean = false
   ): Option[String] = {
     // Bounds and partition values may describe an older physical type.
-    if (head.numOfFiles <= 1 || TypeWidening.isSupported(head.protocol)) return None
+    if (SnapshotFacts.files(head) <= 1 || TypeWidening.isSupported(head.protocol)) return None
     val types = keys.schema.fields.map(f => f.name -> f.dataType).toMap
     val eligible = head.schema.fields.toSeq.filter { field =>
       types.get(field.name).contains(field.dataType) && CharVarcharUtils.getRawType(field.metadata).isEmpty
