@@ -15,6 +15,7 @@ import scala.jdk.CollectionConverters._
 class OpenIvmInsightsBrokerTerminalBoundsSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
 
   private var spark: SparkSession = _
+  private val queueCapacity       = 32
   private val warehouse =
     new File(s"target/test-warehouse-insights-terminal-bounds-${UUID.randomUUID().toString.take(8)}")
 
@@ -27,6 +28,7 @@ class OpenIvmInsightsBrokerTerminalBoundsSpec extends AnyFunSpec with Matchers w
       .appName("OpenIvmInsightsBrokerTerminalBoundsSpec")
       .config("spark.sql.warehouse.dir", warehouse.getAbsolutePath)
       .config("spark.ui.enabled", "false")
+      .config("spark.scheduler.listenerbus.eventqueue.shared.capacity", queueCapacity.toString)
       .config(OpenIvmInsightsContract.ConfigPrefix + "maxCaptures", "1")
       // request_started fits exactly; request_succeeded does not.
       .config(OpenIvmInsightsContract.MaxFieldBytesKey, "15")
@@ -63,6 +65,51 @@ class OpenIvmInsightsBrokerTerminalBoundsSpec extends AnyFunSpec with Matchers w
       } finally {
         resume.countDown()
         sc.removeSparkListener(stalled)
+      }
+    }
+
+    it("reposts after a dropped listener barrier without waiting for another END") {
+      val sc                            = spark.sparkContext
+      val parked                        = new CountDownLatch(1)
+      val resume                        = new CountDownLatch(1)
+      val drained                       = new CountDownLatch(1)
+      def terminal(id: String): Boolean = OpenIvmInsightsBroker.page(spark, id, 0L, 1).status.terminal
+
+      OpenIvmInsightsBroker.begin(spark, "lost-cut", "run", "node")
+      try {
+        OpenIvmRequestMetricsCollector.postListenerBarrier(sc) {
+          parked.countDown()
+          resume.await(15, TimeUnit.SECONDS)
+          ()
+        }
+        parked.await(3, TimeUnit.SECONDS) shouldBe true
+        for (_ <- 1 to queueCapacity) OpenIvmRequestMetricsCollector.postListenerBarrier(sc)(drained.countDown())
+        OpenIvmInsightsBroker.end(spark, "lost-cut", succeeded = true)
+        resume.countDown()
+        drained.await(3, TimeUnit.SECONDS) shouldBe true
+        val caughtUp = new CountDownLatch(1)
+        OpenIvmRequestMetricsCollector.postListenerBarrier(sc)(caughtUp.countDown())
+        caughtUp.await(3, TimeUnit.SECONDS) shouldBe true
+        terminal("lost-cut") shouldBe false
+        OpenIvmInsightsBroker.release(spark, "lost-cut")
+
+        // Stagger the deadlines: the second cut can only finish this early if the first deadline reposts it.
+        Thread.sleep(2000L)
+        OpenIvmInsightsBroker.begin(spark, "next-cut", "run", "node")
+        OpenIvmInsightsBroker.end(spark, "next-cut", succeeded = true)
+        val waitUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+        while (!terminal("next-cut") && System.nanoTime() < waitUntil) Thread.sleep(10L)
+        withClue("healthy queued END did not complete before its own deadline: ") {
+          terminal("next-cut") shouldBe true
+        }
+        OpenIvmInsightsBroker.release(spark, "next-cut")
+
+        OpenIvmInsightsBroker.begin(spark, "lost-cut", "run", "node")
+        OpenIvmInsightsBroker.end(spark, "lost-cut", succeeded = true)
+        terminal("lost-cut") shouldBe true
+      } finally {
+        resume.countDown()
+        Seq("lost-cut", "next-cut").foreach(OpenIvmInsightsBroker.release(spark, _))
       }
     }
 

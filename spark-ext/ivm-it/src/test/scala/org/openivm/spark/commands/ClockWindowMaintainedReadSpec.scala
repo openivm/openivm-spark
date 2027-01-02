@@ -146,6 +146,26 @@ class ClockWindowMaintainedReadSpec extends IvmParitySpecBase("clock-window-main
     view -> coverage(s"${prefix}_a", s"${prefix}_b", s"${prefix}_m")
   }
 
+  it("#763 updates a saved MAX across ordinary publications instead of rebuilding the read") {
+    usage("cwmr_feed")
+    sql(
+      "CREATE MATERIALIZED VIEW cwmr_publisher TBLPROPERTIES ('openivm.publish.table'='cwmr_served'," +
+        "'delta.enableChangeDataFeed'='true') REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM cwmr_feed"
+    )
+    val query =
+      """SELECT w.unit_class, w.units, w.event_ts, c.latest FROM cwmr_served w
+        |CROSS JOIN (SELECT MAX(event_ts) AS latest FROM cwmr_served) c
+        |WHERE CAST(w.event_ts AS DATE) >= DATE_SUB(CURRENT_DATE(),28) AND CAST(w.event_ts AS DATE) < CURRENT_DATE()""".stripMargin
+    created("cwmr_maximum", query)
+    def publish(day: Int): String = {
+      sql(s"INSERT INTO cwmr_feed VALUES (TIMESTAMP '2026-03-$day 08:00:00','pool',$day)")
+      refreshMv("cwmr_publisher")
+      outcomes(refreshed("cwmr_maximum", query, days(day - 9)))("cwmr_served")
+    }
+    publish(10) shouldBe "rebuilt:no_state"
+    publish(11) shouldBe "updated"
+  }
+
   it("keeps the latest day of each whole-read fact as state under a one-byte lookup limit") {
     val (view, query) = coverageOf("cwmr_kept")
     created(view, query)

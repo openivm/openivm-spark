@@ -86,20 +86,27 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
       meta.querySql should not be completed
       val target = DeltaTableVersion.requireSnapshot(spark, meta.location)
       sql("ALTER TABLE swi_alias_input ADD COLUMNS (extra INT FIRST)")
+      approved(prefix + body.replace("ROW_NUMBER()", "/* restate */ ROW_NUMBER()")) shouldBe "create_already_exists"
+      val restated = MvCatalog.lookupReadOnly(spark, TableIdentifier(name)).get
+      restated.querySql shouldBe physical
+      val after = DeltaTableVersion.requireSnapshot(spark, meta.location)
+      (after.metadata.id, after.version) shouldBe ((target.metadata.id, target.version))
+      assertMvCorrect(name, completed)
       sql("ALTER TABLE swi_alias_input ALTER COLUMN v FIRST")
+      command(name, body).withCompletedWindowOrder(spark).originalQueryText shouldBe completed
       val sourcePath = spark.sessionState.catalog.getTableMetadata(TableIdentifier("swi_alias_input")).location.toString
       val source     = DeltaTableVersion.requireSnapshot(spark, sourcePath)
-      val legacy = meta.properties.updated(
+      val legacy = restated.properties.updated(
         StrictWindowBinding.Property,
-        meta.properties(StrictWindowBinding.Property).split(":", -1).take(3).mkString(":")
+        restated.properties(StrictWindowBinding.Property).split(":", -1).take(3).mkString(":")
       )
-      MvCatalog.upsert(spark, meta.copy(properties = legacy))
+      MvCatalog.upsert(spark, restated.copy(properties = legacy))
       try {
         command(name, body).withCompletedWindowOrder(spark).originalQueryText shouldBe completed
         val different = StrictWindowOrder.complete(spark, body, policy)
         different should not be completed
         val hints = org.openivm.spark.common.PublicOutputNames.plan(spark, different).get.physicalSql
-        MvCatalog.upsert(spark, meta.copy(querySql = hints, properties = legacy))
+        MvCatalog.upsert(spark, restated.copy(querySql = hints, properties = legacy))
         intercept[IllegalArgumentException](
           command(name, body).withCompletedWindowOrder(spark)
         ).getMessage should include(
@@ -110,11 +117,12 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
         (refused.metadata.id, refused.version) shouldBe ((target.metadata.id, target.version))
         val sourceAfter = DeltaTableVersion.requireSnapshot(spark, sourcePath)
         (sourceAfter.metadata.id, sourceAfter.version) shouldBe ((source.metadata.id, source.version))
-      } finally MvCatalog.upsert(spark, meta)
-      approved(prefix + body.replace("ROW_NUMBER()", "/* restate */ ROW_NUMBER()")) shouldBe "create_already_exists"
+      } finally MvCatalog.upsert(spark, restated)
+      approved(prefix + body)
       MvCatalog.lookupReadOnly(spark, TableIdentifier(name)).get.querySql shouldBe physical
-      val after = DeltaTableVersion.requireSnapshot(spark, meta.location)
-      (after.metadata.id, after.version) shouldBe ((target.metadata.id, target.version))
+      val reconciled = DeltaTableVersion.requireSnapshot(spark, meta.location)
+      reconciled.metadata.id shouldBe target.metadata.id
+      reconciled.version should be > target.version
       assertMvCorrect(name, completed)
     }
   }

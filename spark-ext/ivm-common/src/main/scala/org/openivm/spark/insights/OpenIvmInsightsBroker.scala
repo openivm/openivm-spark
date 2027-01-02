@@ -87,11 +87,11 @@ object OpenIvmInsightsBroker {
       nextGeneration.toString
     }
 
-    // A blocked Spark bus holds at most one barrier. Ends posted after it need the next barrier.
-    private val pending = mutable.LinkedHashMap.empty[Long, (Long, () => Unit)]
-    private var ticket  = 0L
-    private var posted  = false
-    private var alarm   = false
+    // Only the current cut can finish pending ENDs; a full Spark listener queue can silently drop a cut.
+    private val pending       = mutable.LinkedHashMap.empty[Long, (Long, () => Unit)]
+    private var ticket        = 0L
+    private var postedThrough = 0L
+    private var alarm         = false
     private val deadlines = Executors.newSingleThreadScheduledExecutor((r: Runnable) => {
       val thread = new Thread(r, "openivm-insights-end")
       thread.setDaemon(true)
@@ -109,20 +109,22 @@ object OpenIvmInsightsBroker {
           finally done.countDown()
         )
       )
-      armDeadline()
+      armDeadline(sc)
       post(sc)
       done
     }
 
-    private def post(sc: SparkContext): Unit = if (!posted && pending.nonEmpty) {
+    private def post(sc: SparkContext): Unit = if (postedThrough == 0L && pending.nonEmpty) {
       val through = ticket
-      posted = true
+      postedThrough = through
       OpenIvmRequestMetricsCollector.postListenerBarrier(sc) {
         synchronized {
-          try pending.keysIterator.takeWhile(_ <= through).toVector.foreach(finishOne)
-          finally {
-            posted = false
-            post(sc)
+          if (postedThrough == through) {
+            try pending.keysIterator.takeWhile(_ <= through).toVector.foreach(finishOne)
+            finally {
+              postedThrough = 0L
+              post(sc)
+            }
           }
         }
       }
@@ -130,11 +132,11 @@ object OpenIvmInsightsBroker {
 
     private def finishOne(id: Long): Unit = pending.remove(id).foreach { case (_, finish) => finish() }
 
-    private def armDeadline(): Unit = if (!alarm) pending.headOption.foreach { case (_, (due, _)) =>
+    private def armDeadline(sc: SparkContext): Unit = if (!alarm) pending.headOption.foreach { case (_, (due, _)) =>
       alarm = true
       deadlines.schedule(
         new Runnable {
-          override def run(): Unit = expire()
+          override def run(): Unit = expire(sc)
         },
         due - System.nanoTime(),
         TimeUnit.NANOSECONDS
@@ -142,15 +144,23 @@ object OpenIvmInsightsBroker {
       ()
     }
 
-    private def expire(): Unit = synchronized {
+    private def expire(sc: SparkContext): Unit = synchronized {
       alarm = false
       val now = System.nanoTime()
       try pending.iterator.takeWhile { case (_, (due, _)) => due - now <= 0 }.map(_._1).toVector.foreach(finishOne)
-      finally armDeadline()
+      finally {
+        // Retire a possibly lost cut once every END it covered has expired. Later ENDs need their own cut.
+        if (!pending.headOption.exists(_._1 <= postedThrough)) {
+          postedThrough = 0L
+          post(sc)
+        }
+        armDeadline(sc)
+      }
     }
 
     def close(): Unit = synchronized {
       pending.clear()
+      postedThrough = 0L
       deadlines.shutdownNow()
       ()
     }

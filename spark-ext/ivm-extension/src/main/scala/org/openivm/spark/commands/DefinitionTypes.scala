@@ -37,12 +37,20 @@ private[commands] object DefinitionTypes {
   }
 
   /** `public`, the public columns of `view`, each at the type its definition `querySql`, analyzed over the sources'
-    * current columns, gives the column at its position.
+    * current columns, gives the column at its position. The stored definition uses `names`' physical output names.
     */
-  def published(spark: SparkSession, view: String, querySql: String, public: StructType): StructType = {
+  def published(
+      spark: SparkSession,
+      view: String,
+      querySql: String,
+      public: StructType,
+      names: PublicOutputNames
+  ): StructType = {
     val defined = spark.sql(querySql).schema
     val matches = defined.length == public.length &&
-      defined.fields.zip(public.fields).forall { case (output, column) => output.name.equalsIgnoreCase(column.name) }
+      defined.fields.zip(public.fields).forall { case (output, column) =>
+        output.name.equalsIgnoreCase(names.physical(column.name))
+      }
     if (!matches)
       throw refusal(view, s"its definition outputs ${listed(defined)} where the view has ${listed(public)}")
     StructType(public.fields.zip(defined.fields).map { case (column, output) =>
