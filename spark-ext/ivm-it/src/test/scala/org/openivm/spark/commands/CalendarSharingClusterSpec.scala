@@ -15,7 +15,7 @@ class CalendarSharingClusterSpec extends IvmParitySpecBase("calendar-sharing-clu
   override protected def sparkMaster: String = "local-cluster[1,2,1024]"
 
   override protected def extraSparkConf: Map[String, String] = Map(
-    "spark.sql.session.timeZone" -> "UTC",
+    "spark.sql.session.timeZone"    -> "UTC",
     "spark.executor.extraClassPath" -> sys.props("java.class.path"),
     "spark.executor.extraJavaOptions" -> ManagementFactory.getRuntimeMXBean.getInputArguments.toArray
       .map(_.toString)
@@ -68,15 +68,16 @@ class CalendarSharingClusterSpec extends IvmParitySpecBase("calendar-sharing-clu
         ()
       }
     }
-    val context = spark.sparkContext
+    val context   = spark.sparkContext
     val persisted = context.getPersistentRDDs.keySet
     OpenIvmCostCountBus.drain(context)
     context.addSparkListener(listener)
-    val shared = try {
-      val result = materialize(tree)
-      OpenIvmCostCountBus.drain(context)
-      result
-    } finally context.removeSparkListener(listener)
+    val shared =
+      try {
+        val result = materialize(tree)
+        OpenIvmCostCountBus.drain(context)
+        result
+      } finally context.removeSparkListener(listener)
     executors.isEmpty shouldBe false
     executors.contains("driver") shouldBe false
     shared.cteDefs.head.child.isInstanceOf[LocalRelation] shouldBe true
@@ -89,19 +90,19 @@ class CalendarSharingClusterSpec extends IvmParitySpecBase("calendar-sharing-clu
   it("materializes old and fresh pinned calendars independently even after the live source advances") {
     sql("CREATE TABLE csc_pinned(day INT) USING DELTA")
     sql("INSERT INTO csc_pinned VALUES (1), (2), (2), (NULL)")
-    val calendar = "SELECT day, MAX(day) OVER () AS last FROM csc_pinned"
-    val tree = shape(calendar)
-    val sources = Seq("default.csc_pinned")
-    val schemas = Map(sources.head -> spark.table(sources.head).schema)
+    val calendar  = "SELECT day, MAX(day) OVER () AS last FROM csc_pinned"
+    val tree      = shape(calendar)
+    val sources   = Seq("default.csc_pinned")
+    val schemas   = Map(sources.head -> spark.table(sources.head).schema)
     def capture() = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, tree)
-    val before = capture()
+    val before    = capture()
     sql("UPDATE csc_pinned SET day = 3 WHERE day = 2")
     sql("INSERT INTO csc_pinned VALUES (4)")
     val pinned = capture()
     sql("INSERT INTO csc_pinned VALUES (99)")
     def share(cut: CdfCreateSnapshots.Captured): WithCTE =
       materialize(cut.bind(spark, tree, (_, _) => ()).asInstanceOf[WithCTE])
-    val old = share(before)
+    val old   = share(before)
     val fresh = share(pinned)
     old.cteDefs.head.id shouldBe fresh.cteDefs.head.id
     old.cteDefs.head.child.isInstanceOf[LocalRelation] shouldBe true
@@ -115,7 +116,7 @@ class CalendarSharingClusterSpec extends IvmParitySpecBase("calendar-sharing-clu
 
   it("keeps unsupported and over-budget calendars lazy until a bounded read is permitted") {
     val calendar = "SELECT day, MAX(day) OVER () AS last FROM VALUES (1), (2), (2), (NULL) AS dates(day)"
-    val tree = shape(calendar)
+    val tree     = shape(calendar)
     val unsupported = Seq(
       shape(calendar.replace("SELECT day", "SELECT CAST(day AS STRING) AS day")),
       shape(calendar.replace("SELECT day", "SELECT array(day) AS day")),
@@ -150,7 +151,7 @@ class CalendarSharingClusterSpec extends IvmParitySpecBase("calendar-sharing-clu
         same(rows(shared), rows(tree))
       } finally initial.fold(spark.conf.unset(key))(spark.conf.set(key, _))
     }
-    val empty = shape(calendar + " WHERE day > 2")
+    val empty       = shape(calendar + " WHERE day > 2")
     val sharedEmpty = materialize(empty)
     sharedEmpty.cteDefs.head.child.isInstanceOf[LocalRelation] shouldBe true
     same(rows(sharedEmpty), rows(empty))
