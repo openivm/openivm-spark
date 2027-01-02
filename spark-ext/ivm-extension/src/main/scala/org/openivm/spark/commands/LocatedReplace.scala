@@ -27,6 +27,7 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRela
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.functions.{array, col, count, explode, lit}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.types.StructType
 
 /** Replaces stored rows whose positions a refresh already knows.
   *
@@ -46,6 +47,9 @@ private[commands] object LocatedReplace extends PredicateHelper {
   // position instead, so a caller that measured that cost may lift the row limit (`anySize`).
   private val MaxRows  = 1L << 20
   private val MaxFiles = 10000L
+
+  // The rows to remove are kept on the executors, and their positions as bitmaps per file.
+  private val MaxRemoved = 1L << 24
 
   def simpleProtocol(head: Snapshot): Boolean =
     head.protocol.writerFeatures match {
@@ -197,47 +201,130 @@ private[commands] object LocatedReplace extends PredicateHelper {
     }
   }
 
-  // MERGE would shuffle the entire insert stream against the target even though only delete keys can match.
+  /** Removes every stored copy of `keys` by position and inserts what `insert` makes of those copies, in one commit.
+    * False, with nothing written, where a MERGE is as fast or the only way. A MERGE reads the target three times: for
+    * the files that match, for their change rows and for their deletion vectors. It also shuffles the entire insert
+    * stream against the target, even though only delete keys can match.
+    */
   def mixed(path: String, keys: DataFrame, deletes: Long, additions: Long, version: Option[Long])(
       insert: DataFrame => DataFrame
   ): Boolean = {
     if (
-      additions < 100000L || deletes > MaxRows || deletes >= additions ||
-      !keys.schema.forall(f => CdfNetChangeGrouping.lossless(f.dataType))
+      deletes > MaxRemoved || deletes + additions <= 0L ||
+      !keys.schema.forall(f => CdfNetChangeGrouping.supports(f.dataType))
     ) return false
     val spark = keys.sparkSession
     val conf  = spark.sessionState.conf
-    val marker = for {
-      id <- conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID)
-      v  <- conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION)
-    } yield SetTransaction(id, v, Some(System.currentTimeMillis()))
-    val token = marker.getOrElse(return false)
     val log   = DeltaLog.forTable(spark, new Path(path))
-    val head  = log.update()
+    val small = MvCommandHelper.smallTarget(log.unsafeVolatileSnapshot)
+    if (small && (additions < 100000L || deletes > MaxRows || deletes >= additions)) return false
+    val marker = transaction(spark)
+    val head   = log.update()
     if (
-      version.exists(_ != head.version) || head.transactions.get(token.appId).exists(_ >= token.version) ||
+      version.exists(_ != head.version) ||
+      marker.exists(m => head.transactions.get(m.appId).exists(_ >= m.version)) ||
       !useVectors(head, spark) || head.metadata.schema.map(f => f.name -> f.dataType) != keys.schema
         .map(f => f.name -> f.dataType)
     ) return false
     val bounds =
-      if (deletes <= 1024L && head.metadata.partitionColumns.isEmpty)
+      if (
+        deletes <= 1024L && head.metadata.partitionColumns.isEmpty &&
+        keys.schema.forall(f => CdfNetChangeGrouping.lossless(f.dataType))
+      )
         RemovalScanBounds
           .predicate(keys, head, timestampRanges = true)
           // Many copies of one key can hide a missing key in the total retirement count.
           .filter(RemovalScanBounds.includesAll(keys, _))
       else None
-    val all     = locate(read(spark, path, head, bounds), head, deletes, allowDistributed = true, marker = marker)
+    val all = locate(
+      read(spark, path, head, bounds),
+      head,
+      deletes,
+      allowDistributed = true,
+      marker = marker,
+      anySize = true
+    )
     var written = false
     all.foreach { stored =>
-      WindowRankOne.withStagedChanges(UnionRepairKeys.restrict(stored, keys)) { removed =>
+      WindowRankOne.withStagedChanges(holding(stored, keys)) { removed =>
         val incoming = insert(rows(removed))
-        val bytes    = BigInt(additions) * EstimationUtils.getSizePerRow(incoming.queryExecution.analyzed.output)
+        val bytes =
+          (BigInt(additions) + deletes) * EstimationUtils.getSizePerRow(incoming.queryExecution.analyzed.output)
         written = RefreshProfile.timeActiveStep("located_mixed_write") {
           commit(log, head, removed, incoming, WriteSizing.writers(spark, bytes), marker = marker).isDefined
         }
       }
     }
     written
+  }
+
+  // The marker of the write a refresh runs in. `locate` refuses a session that sets only one of the two.
+  private def transaction(spark: SparkSession): Option[SetTransaction] = {
+    val conf = spark.sessionState.conf
+    for {
+      id <- conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID)
+      v  <- conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION)
+    } yield SetTransaction(id, v, Some(System.currentTimeMillis()))
+  }
+
+  /** The snapshot a [[keyed]] write can replace rows of: a MERGE suits a smaller table, a clustered or constrained one,
+    * and keys of another type than their column.
+    */
+  def keyedTarget(spark: SparkSession, log: DeltaLog, keys: StructType, rows: StructType): Option[Snapshot] = {
+    def types(schema: StructType) = schema.map(f => f.name -> f.dataType)
+    if (MvCommandHelper.smallTarget(log.unsafeVolatileSnapshot)) None
+    else
+      Some(log.update()).filter { head =>
+        head.version >= 0L && useVectors(head, spark) && types(rows) == types(head.metadata.schema) &&
+        keys.nonEmpty && keys.forall { k =>
+          CdfNetChangeGrouping.lossless(k.dataType) && types(head.metadata.schema).contains(k.name -> k.dataType)
+        } && !transaction(spark).exists(m => head.transactions.get(m.appId).exists(_ >= m.version))
+      }
+  }
+
+  /** Removes every row of the table whose key is in `keys` by position and inserts the staged `rows`, in one commit that
+    * reads the table once, where a MERGE reads it three times. `among` is as in [[WindowActiveKeys.replaceKeys]]. False,
+    * with nothing written, where only a MERGE may replace the rows.
+    */
+  def keyed(log: DeltaLog, keys: DataFrame, rows: DataFrame, among: Option[String]): Boolean = {
+    val spark = rows.sparkSession
+    // Maintenance may have rewritten the table's files while the rows were staged.
+    val head   = keyedTarget(spark, log, keys.schema, rows.schema).getOrElse(return false)
+    val marker = transaction(spark)
+    val stored = locate(
+      read(spark, log.dataPath.toString, head),
+      head,
+      0L,
+      allowDistributed = true,
+      marker = marker,
+      anySize = true
+    ).map(all => among.fold(all)(test => all.alias("v").where(test)))
+    stored.exists { all =>
+      WindowRankOne.withStagedChanges(UnionRepairKeys.restrict(all, keys.distinct())) { removed =>
+        val (deletes, additions) = (removed.count(), rows.count())
+        if (deletes > MaxRemoved || deletes + additions == 0L) false
+        else
+          RefreshProfile.timeActiveStep("located_mixed_write") {
+            val bytes =
+              (BigInt(additions) + deletes) * EstimationUtils.getSizePerRow(rows.queryExecution.analyzed.output)
+            commit(log, head, removed, rows, WriteSizing.writers(spark, bytes), marker = marker).isDefined
+          }
+      }
+    }
+  }
+
+  // Floating-point values match by their bits, as the change counts group them: a stored 0.0 is not a removed -0.0.
+  private def holding(stored: DataFrame, keys: DataFrame): DataFrame = {
+    val fields = keys.schema.fields.toSeq
+    if (fields.forall(f => CdfNetChangeGrouping.lossless(f.dataType))) UnionRepairKeys.restrict(stored, keys)
+    else {
+      val bits = fields.zipWithIndex.map { case (f, i) => f -> s"openivm_removed_key_$i" }
+      stored.join(
+        keys.select(bits.map { case (f, name) => CdfNetChangeGrouping.key(f).as(name) }: _*),
+        bits.map { case (f, name) => CdfNetChangeGrouping.key(f) <=> col(name) }.reduce(_ && _),
+        "left_semi"
+      )
+    }
   }
 
   /** Commits, on top of `head`, the removal of the `removed` located rows and the insertion of `rows`. Returns the
@@ -308,9 +395,10 @@ private[commands] object LocatedReplace extends PredicateHelper {
           require(inserted >= 0L, "Cannot account for surviving and inserted window rows")
           // Readers of the log tell an insert-only MERGE, and one without an effect, by the target metrics. Delta fails
           // the commit of a MERGE that counts no source rows.
+          val source = if (inserted > 0L) inserted else result.deleted
           val metrics = Map(
-            "operationNumSourceRows" -> inserted,
-            "numSourceRows"          -> inserted,
+            "operationNumSourceRows" -> source,
+            "numSourceRows"          -> source,
             "numTargetRowsInserted"  -> inserted,
             "numTargetRowsUpdated"   -> 0L,
             "numTargetRowsDeleted"   -> result.deleted,

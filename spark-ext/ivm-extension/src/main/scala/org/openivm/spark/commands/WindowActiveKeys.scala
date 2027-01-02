@@ -45,7 +45,13 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, max, min, sum}
 import org.apache.spark.sql.types.{StructType, TimestampNTZType, TimestampType}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.{CdfChangePropagation, MvProjectionSource, StagingDeltaView, TempViewSql}
+import org.openivm.spark.common.{
+  CdfChangePropagation,
+  DeltaTableVersion,
+  MvProjectionSource,
+  StagingDeltaView,
+  TempViewSql
+}
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 import scala.collection.mutable
@@ -948,6 +954,29 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       clock: Option[(String, Long)] = None,
       among: Option[String] = None
   ): Unit = MvCommandHelper.withBoundedWritePlanning(rows.sparkSession) {
+    val spark = rows.sparkSession
+    val located =
+      if (clock.nonEmpty) None
+      else
+        DeltaTableVersion
+          .deltaLogFromPlan(spark.table(target).queryExecution.analyzed)
+          .filter(LocatedReplace.keyedTarget(spark, _, keys.schema, rows.schema).nonEmpty)
+    located match {
+      case Some(log) =>
+        WindowRankOne.withStagedChanges(rows) { fresh =>
+          if (!LocatedReplace.keyed(log, keys, fresh, among)) mergeKeys(target, keys, fresh, clock, among)
+        }
+      case None => mergeKeys(target, keys, rows, clock, among)
+    }
+  }
+
+  private def mergeKeys(
+      target: String,
+      keys: DataFrame,
+      rows: DataFrame,
+      clock: Option[(String, Long)],
+      among: Option[String]
+  ): Unit = {
     val spark    = rows.sparkSession
     val suffix   = java.util.UUID.randomUUID().toString.replace("-", "_")
     val affected = s"openivm_keys_$suffix"
