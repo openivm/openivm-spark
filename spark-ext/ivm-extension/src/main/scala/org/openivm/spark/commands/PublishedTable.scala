@@ -655,10 +655,12 @@ private[commands] object PublishedTable {
               System.currentTimeMillis() - retention / 2L
           catch { case NonFatal(error) if CdfChangeAvailability.isChangeDataUnavailable(error) => false }
         }
-      // Advance before retention expires, or when a new checkpoint makes old commits eligible for cleanup.
+      // Advance before retention expires or checkpoints permit cleanup, and seal displaced receipts at their own commit.
       if (
         !creating && !rebuild && attached && !retake && sourceUnchanged &&
-        recent(source, previous) && receipt.exists(version => recent(head, version) && unchanged(head, version)) &&
+        recent(source, previous) && receipt.exists(version =>
+          state.get(Receipt).contains(version.toString) && recent(head, version) && unchanged(head, version)
+        ) &&
         !((replaces(props) || emptyStart) && props.contains(InitialCut))
       ) {
         // A previous attempt can have committed the receipt but stopped before invalidating cached readers.
@@ -667,9 +669,10 @@ private[commands] object PublishedTable {
       }
       if (!creating || !attached || retake || previous != source.version) {
         val text          = schema.exists(_.dataType == StringType) && PublishedChanges.comparable(schema)
-        val textCertified = text && exactTextAt(log, state.get(Receipt))
+        val textCertified = text && exactTextAt(log, receipt.map(_.toString))
         // A legacy refresh can leave both raw and normalized copies, so locating a matching delete proves nothing.
-        val reconcileText = text && !textCertified && previous >= 0L && previous < source.version && !rebuild
+        val reconcileText =
+          text && !textCertified && previous >= 0L && previous < source.version && !sourceUnchanged && !rebuild
         val stamp = Map(
           Owner   -> owner,
           Cut     -> source.version.toString,

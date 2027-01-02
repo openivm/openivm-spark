@@ -96,7 +96,8 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
           view,
           out,
           query,
-          s",'delta.enableChangeDataFeed'='true','delta.enableDeletionVectors'='${layout == "dv"}'"
+          s",'delta.enableChangeDataFeed'='true','delta.enableDeletionVectors'='${layout == "dv"}'" +
+            (if (layout == "append") ",'delta.checkpointInterval'='1'" else "")
         )
       )
       val readers = Seq("log", "cdf").map { mode =>
@@ -143,9 +144,24 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
         refreshMv(reader)
         assertMvCorrect(reader, query)
       }
+      val ready = if (layout == "append") {
+        actual.deltaLog.checkpoint(actual)
+        refreshMv(view)
+        val renewed = head(out)
+        renewed.version shouldBe actual.version + 1L
+        renewed.metadata.configuration("openivm.publication.commit") shouldBe renewed.version.toString
+        renewed.allFiles.collect().toSet shouldBe actual.allFiles.collect().toSet
+        renewed.deltaLog.checkpoint(renewed)
+        val fs = renewed.deltaLog.logPath.getFileSystem(spark.sparkContext.hadoopConfiguration)
+        (0L until renewed.version).foreach { version =>
+          fs.delete(new Path(renewed.deltaLog.logPath, f"$version%020d.json"), false) shouldBe true
+        }
+        DeltaLog.clearCache()
+        renewed
+      } else actual
       sql(s"INSERT INTO $input VALUES (5)")
       refreshMv(view)
-      head(out).version shouldBe actual.version + 1L
+      head(out).version shouldBe ready.version + 1L
       assertMvCorrect(out, query)
       readers.foreach { reader =>
         refreshMv(reader)
