@@ -1054,6 +1054,20 @@ private[commands] object ClockDelta extends PredicateHelper {
         }
     }
 
+  private def offSpine(name: String): String = s"$name changed and is read off the row-local spine"
+
+  // The join sides that hold every read of the input `name`, none when a read lies elsewhere: no change of such an
+  // input leaves a region.
+  private def lookupsOf(shape: Shape, name: String): Seq[Lookup] = {
+    def count(p: LogicalPlan): Int = shape.sourceOf(p) match {
+      case Some(read) => if (read == name) 1 else 0
+      case None =>
+        p.children.map(count).sum + p.expressions.flatMap(_.collect { case s: SubqueryExpression => count(s.plan) }).sum
+    }
+    val holding = shape.lookups.filter(_.inputs.contains(name))
+    if (holding.map(l => count(l.plan)).sum == shape.reads.count(_.input == name)) holding else Nil
+  }
+
   /** The output rows that the changes of the input `name` can reach when only sides of joins of the spine that match
     * the spine's rows read it: none when each such side holds the same rows after the changes as before them, and else
     * the rows whose join key holds a value a changed row of that side gives it.
@@ -1066,14 +1080,8 @@ private[commands] object ClockDelta extends PredicateHelper {
       from: Long,
       to: Long
   ): Either[String, Seq[Piece]] = {
-    def count(p: LogicalPlan): Int = shape.sourceOf(p) match {
-      case Some(read) => if (read == name) 1 else 0
-      case None =>
-        p.children.map(count).sum + p.expressions.flatMap(_.collect { case s: SubqueryExpression => count(s.plan) }).sum
-    }
-    val holding = shape.lookups.filter(_.inputs.contains(name))
-    if (holding.isEmpty || holding.map(l => count(l.plan)).sum != shape.reads.count(_.input == name))
-      scala.util.Left(s"$name changed and is read off the row-local spine")
+    val holding = lookupsOf(shape, name)
+    if (holding.isEmpty) scala.util.Left(offSpine(name))
     else if (holding.exists(_.inputs.exists(read => input.policies.get(read).exists(_.skip))))
       scala.util.Left(s"$name changed and a lookup that reads it reads a skipping input")
     else {
@@ -1107,15 +1115,17 @@ private[commands] object ClockDelta extends PredicateHelper {
   }
 
   /** The region a refresh of a view with `shape` from the instant `from` to `to` (microseconds) must rewrite, or why it
-    * must recompute the whole view.
+    * must recompute the whole view. With `quickLoad`, recomputing it takes less than reading the changes of an input
+    * that could leave no region, only to learn that they cancel.
     */
   def region(
       spark: SparkSession,
       shape: Shape,
       from: Long,
       to: Long,
-      input: ClockedCdf.Inputs
-  ): Either[String, Region] = region(spark, shape, from, to, Some(input))
+      input: ClockedCdf.Inputs,
+      quickLoad: Boolean
+  ): Either[String, Region] = region(spark, shape, from, to, Some(input), quickLoad)
 
   /** Output-only bounds for a caller that has proved all source rows unchanged. */
   def clockOnlyRegion(spark: SparkSession, shape: Shape, from: Long, to: Long): Either[String, Region] =
@@ -1126,7 +1136,8 @@ private[commands] object ClockDelta extends PredicateHelper {
       shape: Shape,
       from: Long,
       to: Long,
-      input: Option[ClockedCdf.Inputs]
+      input: Option[ClockedCdf.Inputs],
+      quickLoad: Boolean = false
   ): Either[String, Region] = {
     val sourceChanges = input.toSeq.flatMap(_.batches)
     if (shape.prefixWindow && sourceChanges.nonEmpty)
@@ -1192,17 +1203,20 @@ private[commands] object ClockDelta extends PredicateHelper {
     val preferred = shape.sites.flatMap(_.compared).collect { case (_, a: Attribute) => a.exprId }
     val batches   = sourceChanges.iterator
     while (batches.hasNext) {
-      val active = input.getOrElse(return scala.util.Left("source changes have no pinned input"))
-      val batch  = batches.next()
-      val name   = batch.baseTable
-      val reads  = shape.reads.filter(_.input == name)
+      val active    = input.getOrElse(return scala.util.Left("source changes have no pinned input"))
+      val batch     = batches.next()
+      val name      = batch.baseTable
+      val reads     = shape.reads.filter(_.input == name)
+      def unbounded = reads.isEmpty || (reads.exists(!_.spine) && lookupsOf(shape, name).isEmpty)
+      if (quickLoad && !active.keptRows(name) && unbounded)
+        return scala.util.Left(s"$name may have changed and is read off the row-local spine")
       if (reads.isEmpty || reads.exists(!_.spine)) {
         val nonempty = changeRows(active, batch) match {
           case scala.util.Left(reason) => return scala.util.Left(reason)
           case scala.util.Right(rows)  => rows.exists(!_.isEmpty)
         }
         if (nonempty) {
-          if (reads.isEmpty) return scala.util.Left(s"$name changed and is read off the row-local spine")
+          if (reads.isEmpty) return scala.util.Left(offSpine(name))
           lookupChanges(spark, shape, active, name, from, to) match {
             case scala.util.Left(reason) => return scala.util.Left(reason)
             case scala.util.Right(pieces) =>
