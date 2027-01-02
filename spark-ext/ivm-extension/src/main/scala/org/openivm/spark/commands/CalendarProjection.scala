@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
@@ -22,6 +23,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias, Union}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.files.TahoeBatchFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.functions.{col, lit}
@@ -194,8 +196,11 @@ private[commands] object CalendarProjection extends PredicateHelper {
             (partitions.contains(a.name) || a.dataType == DateType || a.dataType == TimestampType)
         )
         .map(_.name)
+      val target = input.calendarFeedTarget.getOrElse {
+        StatementSnapshots.at(DeltaLog.forTable(input.spark, new Path(input.meta.location)), input.meta.lastVersion)
+      }
       NetProjection.write(
-        NetProjection.consolidated(signed),
+        NetProjection.consolidated(NetProjection.storedPartitions(signed, NetProjection.textPartitions(target))),
         input.target,
         input.meta.location,
         input.meta.lastVersion
