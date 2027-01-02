@@ -493,6 +493,7 @@ private[commands] object DeltaInputRefresh extends Logging {
       val actions    = entries.toVector
       val operations = actions.collect { case info: CommitInfo => info.operation }
       val seal       = DeltaCommitClassifier.isRefreshSeal(actions)
+      val clustering = DeltaSourceChanges.clusteringOnly(actions)
       // A commit of metadata and protocol alone changes no row while its metadata keeps the target contract and its
       // protocol only adds support for later writes or V2 checkpoints. Without a baseline that contract is unknown: a
       // commit of one metadata action alone counts only when it changes nothing but read-neutral properties of the
@@ -531,6 +532,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         case Vector("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") => metadataOnly()
         case Vector("REORG")                                     => DeltaCommitClassifier.isPurge(actions) && rewrite
         case Vector("OPTIMIZE")                                  => rewrite
+        case Vector("CLUSTER BY")                               => clustering
         // Fabric commits its V-Order compaction as OPTIMIZE_VORDER_FAST_REWRITE.
         case Vector(op) if DeltaCommitClassifier.isOptimize(op) && rewrite => true
         case Vector("VACUUM START") | Vector("VACUUM END")                 => actions.size == 1
@@ -559,7 +561,7 @@ private[commands] object DeltaInputRefresh extends Logging {
       }
       if (!valid) return false
       actions.collectFirst { case m: Metadata => m }.foreach(m => previous = Some(m))
-      if (highWaterMark.nonEmpty) {
+      if (highWaterMark.nonEmpty && !clustering) {
         highWaterMark = verifiedRowHighWaterMark(actions, highWaterMark.get)
         if (highWaterMark.isEmpty) return false
       }

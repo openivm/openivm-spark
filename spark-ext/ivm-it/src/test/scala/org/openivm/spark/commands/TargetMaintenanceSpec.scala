@@ -4,7 +4,7 @@ import java.io.File
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile, SetTransaction}
+import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, DomainMetadata, RemoveFile, SetTransaction}
 import org.openivm.spark.common.{DeltaCommitClassifier, DeltaSourceChanges, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
@@ -142,6 +142,46 @@ abstract class TargetMaintenanceScenarios extends IvmParitySpecBase("target-main
 }
 
 class TargetMaintenanceSpec extends TargetMaintenanceScenarios with InterceptMode
+
+class ClusteringMaintenanceCdfSpec extends IvmParitySpecBase("clustering-maintenance") with CdfMode {
+  for (onSource <- Seq(true, false); skip <- Seq(true, false)) {
+    it(s"refreshes across a clustering-key change with onSource=$onSource and skip=$skip") {
+      val src       = s"cluster_maintenance_${onSource}_${skip}_src"
+      val mv        = s"cluster_maintenance_${onSource}_${skip}_mv"
+      val srcLayout = if (onSource) "CLUSTER BY (v)" else ""
+      sql(
+        s"CREATE TABLE $src (k INT, v INT) USING DELTA $srcLayout " +
+          "TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"
+      )
+      sql(s"INSERT INTO $src VALUES (1,10),(1,10),(2,30)")
+      val sourceLocation = sql(s"DESCRIBE DETAIL $src").head().getAs[String]("location")
+      val input =
+        if (skip) s"$src WITH ('changeFeedMode'='log','skipChangeCommits'='true')" else s"delta.`$sourceLocation`"
+      val targetLayout = if (onSource) "" else "CLUSTER BY (v)"
+      val hash         = "0123456789abcdef0123456789abcdef"
+      val props        = s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash')"
+      sql(
+        s"CREATE MATERIALIZED VIEW $mv $props $targetLayout REFRESH POLICY INCREMENTAL STRICT AS SELECT k,v FROM $input"
+      )
+      val location = if (onSource) sourceLocation else mvDataLocation(mv)
+      val relation = if (onSource) src else s"delta.`$location`"
+      val log      = DeltaLog.forTable(spark, location)
+      Seq("(k)", "NONE").zipWithIndex.foreach { case (keys, i) =>
+        val before = log.update()
+        spark.sql(s"ALTER TABLE $relation CLUSTER BY $keys").collect()
+        val (version, actions) = log.getChanges(before.version + 1L, failOnDataLoss = true).next()
+        version shouldBe before.version + 1L
+        sql(s"INSERT INTO $src VALUES (${3 + i},40)")
+        val outcome = sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head()
+        outcome.getAs[String]("outcome") shouldBe "incremental_executed"
+        assertMvCorrect(mv, s"SELECT k,v FROM $src")
+        DeltaSourceChanges.preservesSnapshot(before.metadata, actions) shouldBe true
+        Seq(before.metadata, before.protocol, DomainMetadata("unrecognized.test.domain", "{}", removed = false))
+          .foreach(extra => DeltaSourceChanges.preservesSnapshot(before.metadata, actions :+ extra) shouldBe false)
+      }
+    }
+  }
+}
 
 class TargetMaintenanceCdfSpec extends TargetMaintenanceScenarios with CdfMode {
   it("refreshes a STRICT window across a real REORG PURGE with pending input changes") {
