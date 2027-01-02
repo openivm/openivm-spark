@@ -36,40 +36,14 @@ import org.apache.spark.sql.catalyst.expressions.{
   UnboundedFollowing,
   UnboundedPreceding,
   WindowExpression,
-  PredicateHelper,
-  BloomFilterMightContain,
-  ScalarSubquery,
-  XxHash64
+  PredicateHelper
 }
-import org.apache.spark.sql.catalyst.expressions.aggregate.{
-  AggregateExpression,
-  BloomFilterAggregate,
-  Complete,
-  Count,
-  Max,
-  MaxBy,
-  Min
-}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Max, MaxBy, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{
-  ArrayType,
-  BinaryType,
-  BooleanType,
-  ByteType,
-  DataType,
-  DateType,
-  DecimalType,
-  IntegerType,
-  LongType,
-  ShortType,
-  StringType,
-  StructType,
-  TimestampNTZType,
-  TimestampType
-}
+import org.apache.spark.sql.types.{BooleanType, DataType, DateType, LongType, StringType, StructType, TimestampType}
 import org.apache.spark.storage.StorageLevel
 import scala.util.control.NonFatal
 
@@ -978,8 +952,10 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     StreamingDatasetAccess.ofRows(current.sparkSession, replacement)
   }
 
-  /** The changed keys a Bloom filter holds at most, at a byte each. With more, most keys have changed: keep the plan. */
-  private val MaxPrefilteredKeys = 4000000L
+  /** The key columns a key filter tests at most. Catalyst keeps the filter as a constraint and copies it for every key
+    * column a projection renames, doubling the copies with each column (#831).
+    */
+  private val MaxPrefilteredKeyColumns = 4
 
   /** The bytes a restricted plan must read before a Bloom filter of its keys pays off: 1 GiB unless the session sets
     * another. A smaller input sorts as quickly as the keys are counted and the filter is built.
@@ -992,22 +968,11 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       .flatMap(v => scala.util.Try(v.trim.toLong).toOption)
       .getOrElse(1L << 30)
 
-  /** Whether equal keys of `dataType` always hash equally. Signed zeros and NaN payloads compare equal with different
-    * bits, and a collated string can equal another with different bytes.
-    */
-  private def hashesEqualKeys(dataType: DataType): Boolean = dataType match {
-    case StringType | BinaryType | BooleanType | ByteType | ShortType | IntegerType | LongType | DateType |
-        TimestampType | TimestampNTZType =>
-      true
-    case _: DecimalType     => true
-    case struct: StructType => struct.fields.forall(f => hashesEqualKeys(f.dataType))
-    case array: ArrayType   => hashesEqualKeys(array.elementType)
-    case _                  => false
-  }
-
-  /** `plan` without the rows of keys a Bloom filter of the cached `keys` rules out. Catalyst pushes the filter below the
-    * windows the keys partition, the groups they form and the joins that keep them, down to the scans: a few changed keys
-    * then sort their own history, not every key's. A false positive only keeps a row for the exact semi-join above.
+  /** `plan` without the rows of keys a filter of the cached `keys` rules out. Catalyst pushes the filter below the windows
+    * the keys partition, the groups they form and the joins that keep them, down to the scans: a few changed keys then
+    * sort their own history, not every key's. The filter is OpenIVM's own expression, built and evaluated in the JVM,
+    * never partly in a native engine, and it passes every key before it is used. A false positive only keeps a row for
+    * the exact semi-join above.
     */
   private def prefiltered(
       plan: LogicalPlan,
@@ -1016,17 +981,18 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       pairs: Seq[(Attribute, Attribute)]
   ): LogicalPlan =
     if (
-      keys.storageLevel == StorageLevel.NONE ||
-      !pairs.forall { case (output, key) => output.dataType == key.dataType && hashesEqualKeys(key.dataType) } ||
-      ShuffleSizing.inputBytes(plan) < prefilterInputBytes(keys.sparkSession)
+      keys.storageLevel == StorageLevel.NONE || pairs.size > MaxPrefilteredKeyColumns ||
+      !pairs.forall { case (output, key) =>
+        KeyFilter.sameType(output.dataType, key.dataType) && KeyFilter.hashable(key.dataType)
+      } ||
+      !KeyFilter.keepsValues(plan) || ShuffleSizing.inputBytes(plan) < prefilterInputBytes(keys.sparkSession)
     ) plan
     else {
       val count = keys.count()
-      if (count == 0L || count > MaxPrefilteredKeys) plan
+      if (count == 0L || count > KeyFilter.MaxKeys) plan
       else {
-        val bloom = new BloomFilterAggregate(new XxHash64(pairs.map(_._2)), count).toAggregateExpression()
-        val held  = ScalarSubquery(Aggregate(Nil, Seq(Alias(bloom, "openivm_repair_keys")()), changePlan))
-        Filter(BloomFilterMightContain(held, new XxHash64(pairs.map(_._1))), plan)
+        val held = KeyFilter.of(keys.sparkSession, changePlan, pairs.map(_._2), count)
+        Filter(KeyFilter(held, pairs.map(_._1)), plan)
       }
     }
 }
