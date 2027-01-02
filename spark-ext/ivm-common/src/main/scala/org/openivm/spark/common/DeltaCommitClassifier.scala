@@ -600,6 +600,14 @@ object DeltaCommitClassifier {
     }
   }
 
+  /** An insert-only verdict alone can include MERGE rewrites. A file append cannot. */
+  private[spark] def onlyAppendedFiles(actions: Seq[Action]): Boolean =
+    actions.forall {
+      case file: AddFile => file.dataChange && file.deletionVector == null
+      case _: CommitInfo | _: org.apache.spark.sql.delta.actions.SetTransaction => true
+      case _                                                                    => false
+    } && actions.exists(_.isInstanceOf[AddFile]) && classifyCommit(actions) == InsertOnly
+
   /** After CDF preflight, allow ordinary overwrites and publisher receipts, not DDL or storage changes. */
   private[spark] def checkedOverwrite(snapshot: Snapshot, start: Long): BatchVerdict = {
     val log = snapshot.deltaLog

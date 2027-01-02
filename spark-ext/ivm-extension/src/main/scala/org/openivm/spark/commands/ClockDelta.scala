@@ -689,7 +689,7 @@ private[commands] object ClockDelta extends PredicateHelper {
     */
   def expire(input: ClockedCdf.Inputs, shape: Shape, frozen: LogicalPlan, from: Long, to: Long): Boolean = {
     val spark   = input.spark
-    val appends = input.appendFiles.getOrElse(return false)
+    val appends = input.appended.getOrElse(return false)
     if (
       to <= from || !input.regional || !input.rowsProven || input.checkOutput ||
       input.originalTables.nonEmpty || input.reconcileOwners || input.agedPrior.nonEmpty ||
@@ -794,7 +794,7 @@ private[commands] object ClockDelta extends PredicateHelper {
       frozen: LogicalPlan,
       drivers: Set[String],
       active: Map[String, CdfChangeBatch],
-      appends: Map[String, DeltaSourceChanges.Plan]
+      appends: CdfChangeBatch => DataFrame
   ): Option[DataFrame] = {
     val spark   = input.spark
     val sources = input.pinned.sources.filter(s => drivers(s.name))
@@ -815,8 +815,7 @@ private[commands] object ClockDelta extends PredicateHelper {
           )
         case Some(batch) =>
           if (batch.endVersionInclusive != source.version) return None
-          val plan = appends.getOrElse(table, return None)
-          plan.read(spark, byteExact = true).drop("_change_type", "_commit_version", "_commit_timestamp")
+          appends(batch)
       }
       cut = cut.withInput(table, () => rows)
     }
