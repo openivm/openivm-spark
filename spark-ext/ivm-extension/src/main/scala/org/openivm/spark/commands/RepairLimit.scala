@@ -189,10 +189,17 @@ private[commands] object RepairLimit {
   // Comparing more stored rows than this can take longer than a repair, and spill more than the executors hold.
   val MaxComparedBytes: Long = 64L * 1024 * 1024 * 1024
 
-  /** The expected costs of a view to compute whole instead of looking for the keys to repair. */
-  def computeFirst(spark: SparkSession, meta: MvMetadata, storedBytes: => Option[Long]): Option[String] =
+  /** The expected costs of a view to compute whole instead of looking for the keys to repair. A `compiled` program
+    * often only appends its changes, so a computation follows only one that took longer.
+    */
+  def computeFirst(
+      spark: SparkSession,
+      meta: MvMetadata,
+      compiled: Boolean,
+      storedBytes: => Option[Long]
+  ): Option[String] =
     Some(new Costs(spark, meta))
-      .filter(_.computeFirst(ScopedUnknownMs))
+      .filter(_.computeFirst(if (compiled) 0L else ScopedUnknownMs))
       .filter(_ => storedBytes.exists(_ <= MaxComparedBytes))
       .map(_.detail)
 
@@ -221,10 +228,15 @@ private[commands] object RepairLimit {
           case _                      => false
         }))
 
-  /** Whether computing `query` again returns every row that did not change bit for bit, so that it writes no others.
-    * CREATE found that no order-dependent function of the view meets a tie.
+  /** Recorded once a computation returned a sum that could be the stored one, added in another order. */
+  val RoundingProperty = "_ivm_sums_round"
+
+  /** Whether computing `query` again returns every row that did not change, except for the rounding of its sums. CREATE
+    * found that no order-dependent function of the view meets a tie.
     */
-  def repeatable(meta: MvMetadata, query: LogicalPlan): Boolean =
-    meta.properties.get(TieOrder.DependentKey).contains("false") && CdfNetChangeGrouping.valueDetermined(query) &&
-      !returnsFloatSums(query)
+  def determined(meta: MvMetadata, query: LogicalPlan): Boolean =
+    meta.properties.get(TieOrder.DependentKey).contains("false") && CdfNetChangeGrouping.valueDetermined(query)
+
+  /** Whether computing `query` again returns every row that did not change bit for bit, so that it writes no others. */
+  def repeatable(meta: MvMetadata, query: LogicalPlan): Boolean = determined(meta, query) && !returnsFloatSums(query)
 }

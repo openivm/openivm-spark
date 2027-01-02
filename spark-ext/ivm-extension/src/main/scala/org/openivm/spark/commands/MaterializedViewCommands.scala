@@ -13185,6 +13185,7 @@ case class RefreshMaterializedViewCommand(
       var policyBaselineProperties = Map.empty[String, String]
       // When the refresh chose to repair the view's keys, whichever writer does it. Publication records what it took.
       var repairStarted            = Option.empty[Long]
+      var sumsRound                = false
       var refreshProperties        = meta.properties
       var settledSettingsDrift     = Option.empty[Set[String]]
       var identityResetSources     = Set.empty[String]
@@ -13363,6 +13364,7 @@ case class RefreshMaterializedViewCommand(
             repairStarted.fold(Map.empty[String, String])(
               RepairLimit.measured(spark, meta, whole = false, _, profile)
             ) ++
+            (if (sumsRound) Map(RepairLimit.RoundingProperty -> "true") else Map.empty) ++
             clockedTextWindow.flatMap(_.groupedEvidence(dataSnapshot))
         )
         // An incremental refresh publishes the registration it read with new cursors, so a proof is recorded after it.
@@ -15078,12 +15080,14 @@ case class RefreshMaterializedViewCommand(
       def writeRecomputeDiff(
           current: DataFrame,
           target: StructType,
-          output: MvStateLag.ProjectionTarget = new MvStateLag.ProjectionTarget(spark, name, meta)
+          output: MvStateLag.ProjectionTarget = new MvStateLag.ProjectionTarget(spark, name, meta),
+          accepts: DataFrame => Boolean = _ => true
       ): Unit = {
         val prior = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
         // A Dataset cache holds a lock while it computes the view, which every other view's write and clean-up needs.
         val budget = math.max(0L, spark.sessionState.conf.autoBroadcastJoinThreshold)
         WindowRankOne.withStagedChanges(RecomputeDiff.changes(current, prior, target), budget) { changed =>
+          if (!accepts(changed)) throw RepairLimit.Exceeded
           val (shrunk, appended) = writeDiffRows(changed, target, output)
           projectionOutput = Some(output)
           profile.appendStep("recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
@@ -15801,7 +15805,10 @@ case class RefreshMaterializedViewCommand(
       def recomputeDiffPlan(detail: String): Option[(DataFrame, StructType)] = {
         val target = spark.read.format("delta").load(meta.location).schema
         val physical =
-          if (target.fieldNames.contains("openivm_left_key"))
+          if (
+            target.fieldNames.contains("openivm_left_key") ||
+            (meta.usesBackingDataTable && meta.refreshType == RefreshTypeCode.WindowPartition)
+          )
             meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
           else meta.querySql
         profile
@@ -15896,11 +15903,16 @@ case class RefreshMaterializedViewCommand(
       if (propagation.mode == ChangeFeedMode.Cdf && groupedLookupChange && !strictLookup)
         return executeFull(MvCommandHelper.GroupedLookupReason)
 
+      lazy val keyRepaired = partitionedWindow || strictGroup || strictLookup || strictDistinctUnion
+      // A program of refresh SQL, which computes its changes from those of each input.
+      lazy val compiledProgram = !keyRepaired && strictCdf && ordinaryCdfCut && canBindCdf && targetHasCdf &&
+        cdfRebaselineReasons.isEmpty && meta.refreshType != RefreshTypeCode.FullRefresh
+      lazy val floatSums = RepairLimit.returnsFloatSums(signedPlan)
       // Computed once and compared, whichever writer the repair would have used.
       def computeFirst: Option[(String, DataFrame, StructType)] =
         if (
-          !(partitionedWindow || strictGroup || strictLookup || strictDistinctUnion) || !requireCommittedCut ||
-          (meta.usesBackingDataTable &&
+          !((keyRepaired && requireCommittedCut) || compiledProgram) ||
+          (meta.usesBackingDataTable && !(partitionedWindow && repairInitialLoad.nonEmpty) &&
             !spark.read.format("delta").load(meta.location).schema.fieldNames.contains("openivm_left_key")) ||
           filteredBackingCascade || policyChange.nonEmpty || preparedSourceAdvance.nonEmpty ||
           executionSnapshotPinsByQualified.nonEmpty || layoutBatches.nonEmpty || agedFeeds.nonEmpty ||
@@ -15918,9 +15930,12 @@ case class RefreshMaterializedViewCommand(
             costs <- RepairLimit.computeFirst(
               spark,
               meta,
+              compiledProgram,
               DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().sizeInBytes)
             )
-            if RepairLimit.repeatable(meta, signedPlan)
+            if RepairLimit.determined(meta, signedPlan)
+            if !floatSums ||
+              (!meta.properties.contains(RepairLimit.RoundingProperty) && refreshPinnedIdentities.isEmpty)
             if Try(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery)).isSuccess
             (rows, target) <- recomputeDiffPlan(costs)
           } yield (costs, rows, target)
@@ -15932,23 +15947,39 @@ case class RefreshMaterializedViewCommand(
             0L
           )
           val started = System.nanoTime()
-          return applyBoundedCdf(
-            cdfChangeBatches,
-            s"${WindowPartitionKeys.kind(meta.refreshType)}_recompute_diff",
-            RepairLimit.measured(spark, meta, whole = true, started, profile)
-          ) {
-            withSessionConf(
-              spark,
-              Map(
-                DeltaCommitClassifier.CommitUserMetadataKey ->
-                  DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+          try
+            return applyBoundedCdf(
+              cdfChangeBatches,
+              s"${WindowPartitionKeys.kind(meta.refreshType)}_recompute_diff",
+              RepairLimit.measured(spark, meta, whole = true, started, profile)
+            ) {
+              withSessionConf(
+                spark,
+                Map(
+                  DeltaCommitClassifier.CommitUserMetadataKey ->
+                    DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+                )
+              )(
+                writeRecomputeDiff(
+                  rows,
+                  target,
+                  accepts = changed => !floatSums || !RecomputeDiff.mayBeRounding(changed, target)
+                )
               )
-            )(writeRecomputeDiff(rows, target))
+            }
+          catch {
+            // Nothing was written. The repair leaves the rows alone whose inputs did not change.
+            case RepairLimit.Exceeded =>
+              sumsRound = true
+              profile.appendStep(
+                s"${WindowPartitionKeys.kind(meta.refreshType)}_repair_limit",
+                "decision=repair;limit=sums_round",
+                0L
+              )
           }
-        case None =>
-          if (partitionedWindow || strictGroup || strictLookup || strictDistinctUnion)
-            repairStarted = Some(System.nanoTime())
+        case None => ()
       }
+      if (keyRepaired || compiledProgram) repairStarted = Some(System.nanoTime())
 
       // A composite lookup cannot use the native single-key repair. With
       // complete physical feeds we can consume the same verified cut here,
