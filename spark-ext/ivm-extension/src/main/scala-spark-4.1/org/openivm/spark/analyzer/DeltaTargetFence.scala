@@ -46,6 +46,7 @@ private[spark] object DeltaTargetFence {
       }
       val fenced = if (BackingWrite.keys(txn).isEmpty) new Fenced else new Fenced with BackingWrite
       fenced.readWholeTable()
+      fenced.txnVersion(DeltaTargetEpoch.appId(expected))
       fenced
     }
 }

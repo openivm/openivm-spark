@@ -54,7 +54,8 @@ private[spark] object DeltaWriteTransactions {
         val anchor =
           if (
             txn.deltaLog.dataPath == expected.deltaLog.dataPath &&
-            snapshot.metadata.id == expected.metadata.id && snapshot.version > expected.version && canAdvance(snapshot)
+            snapshot.metadata.id == expected.metadata.id && snapshot.version > expected.version &&
+            DeltaTargetEpoch.same(expected, snapshot) && canAdvance(snapshot)
           ) snapshot
           else expected
         DeltaTargetFence(txn, anchor, previous)
