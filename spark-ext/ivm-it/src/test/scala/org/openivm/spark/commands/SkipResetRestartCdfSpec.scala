@@ -169,7 +169,7 @@ class SkipResetRestartCdfSpec extends RetypeStopRestartScenarios(backing = true)
         val token = receipt(root)
         val path  = MvCatalog.lookup(spark, TableIdentifier(View)).get.location
         val tag   = spark.sql(s"DESCRIBE HISTORY delta.`$path` LIMIT 1").head().getAs[String]("userMetadata")
-        DeltaCommitClassifier.marker(tag) shouldBe DeltaCommitClassifier.FullRecomputeCdfCommit
+        DeltaCommitClassifier.marker(tag) shouldBe DeltaCommitClassifier.RefreshCommit
         DeltaCommitClassifier.refreshEvidence(tag).flatMap(RefreshCommitEvidence.intentOf).get should include(token)
         same(spark.table(View), spark.table(Source))
         same(spark.table(Child), spark.sql("SELECT * FROM VALUES (1,10),(1,10),(2,20) AS t(k,v)"))
