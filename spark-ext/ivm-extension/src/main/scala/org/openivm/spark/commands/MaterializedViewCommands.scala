@@ -14787,7 +14787,9 @@ case class RefreshMaterializedViewCommand(
                             val timed = FixedDurationAdd(grouped)
                             if (timed ne grouped) profile.appendStep("full_refresh_fixed_duration", "", 0L)
                             val df = sourceOrder.fold(timed) { schema =>
-                              timed.select(schema.fieldNames.toSeq.map(name => col(s"`${name.replace("`", "``")}`")): _*)
+                              timed.select(
+                                schema.fieldNames.toSeq.map(name => col(s"`${name.replace("`", "``")}`")): _*
+                              )
                             }
                             // Before anything is written: a view's own table, which no public view casts, stores each
                             // column at the type its definition gives, as a CREATE does (#491).

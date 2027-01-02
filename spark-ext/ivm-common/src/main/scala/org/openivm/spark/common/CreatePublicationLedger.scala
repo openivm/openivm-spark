@@ -27,7 +27,13 @@ private[spark] object CreatePublicationLedger {
       Seq("create-v1", RocksDbMvCatalogBackend.serializeName(name), location, id, commitChain).map(RocksDBCodec.utf8)
     )
 
-  def pending(spark: SparkSession, name: TableIdentifier, location: String, id: String, commitChain: String): Boolean = {
+  def pending(
+      spark: SparkSession,
+      name: TableIdentifier,
+      location: String,
+      id: String,
+      commitChain: String
+  ): Boolean = {
     val expected = intent(name, location, id, commitChain)
     !FeatureGate.deltaCatalogEnabled(spark) &&
     OpenIvmRocksDBRegistry

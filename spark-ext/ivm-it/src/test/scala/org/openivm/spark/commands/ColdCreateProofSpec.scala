@@ -228,11 +228,11 @@ class LedgerCreateRecoverySpec extends ColdCreateProofFixture {
             "SELECT * FROM VALUES (7, true), (9, false), (9, false) AS t(v, ok)"
         )
         spark.conf.set(FeatureGate.RetainedCopyEnabledKey, "true")
-        val store   = Paths.get(RetainedDeltaRows.statePath(spark, view))
-        val failure = new IllegalStateException("publication cancelled")
+        val store    = Paths.get(RetainedDeltaRows.statePath(spark, view))
+        val failure  = new IllegalStateException("publication cancelled")
         val required = if (constrained) s""", '${MvColumnContract.Property}'='["v"]'""" else ""
         val ddl      = declaration(directory, skipping, required)
-        var written = Option.empty[(String, String)]
+        var written  = Option.empty[(String, String)]
         val thrown = intercept[Exception] {
           CommandConcurrencyInjection.withAfterCreatePublicationRecord { (_, location, id) =>
             if (constrained) DeltaTableVersion.requireSnapshot(spark, location).version shouldBe 2L

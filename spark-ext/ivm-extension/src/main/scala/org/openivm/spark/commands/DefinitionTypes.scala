@@ -22,10 +22,10 @@ private[commands] object DefinitionTypes {
 
   def reordered(spark: SparkSession, computed: StructType, stored: StructType): Option[StructType] = {
     val resolver = spark.sessionState.conf.resolver
-    val matches  = computed.fields.map { output =>
+    val matches = computed.fields.map { output =>
       stored.fields.filter(field => resolver(output.name, field.name)) match {
         case Array(field) if DataType.equalsIgnoreNullability(output.dataType, field.dataType) => Some(field)
-        case _                                                                               => None
+        case _                                                                                 => None
       }
     }
     val ordered = matches.flatten

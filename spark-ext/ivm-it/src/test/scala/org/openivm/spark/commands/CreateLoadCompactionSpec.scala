@@ -49,7 +49,7 @@ class CreateLoadCompactionSpec extends IvmParitySpecBase("create-load-compaction
     sql("CREATE TABLE load_compact_pub_src(k INT) USING DELTA")
     sql("INSERT INTO load_compact_pub_src VALUES (1), (2)")
     sql(s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('$Property' = 'true') AS $query")
-    def head = DeltaTableVersion.registeredDeltaLogOption(spark, out).get.update()
+    def head  = DeltaTableVersion.registeredDeltaLogOption(spark, out).get.update()
     val stamp = s"${head.metadata.id}@${head.version}"
     val ddl = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES (" +
       s"'openivm.publish.table'='$out', 'openivm.publish.takeover'='$stamp', '$Property'='false') AS $query"
