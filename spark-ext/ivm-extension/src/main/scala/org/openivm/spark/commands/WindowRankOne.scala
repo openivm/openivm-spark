@@ -124,6 +124,17 @@ private[commands] object WindowRankOne {
       partition.forall(k => matched.contains(k.exprId))
     }
 
+  private[commands] def exposedOwners(plan: LogicalPlan): Option[(Window, Seq[String])] =
+    rankedInput(plan, allowNested = true).flatMap { case (prefix, window, partition) =>
+      val names = partition.flatMap { key =>
+        plan.output.filter(a => atWindow(a, prefix).exists(_.semanticEquals(key))) match {
+          case Seq(a) if CdfNetChangeGrouping.lossless(a.dataType) => Some(a.name)
+          case _                                                   => None
+        }
+      }
+      if (names.size == partition.size && names.distinct.size == names.size) Some(window -> names) else None
+    }
+
   private def rankedInput(
       plan: LogicalPlan,
       allowNested: Boolean = false

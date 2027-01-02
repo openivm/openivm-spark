@@ -1323,6 +1323,15 @@ a tie between shared values, stays with the refresh. `ALTER MATERIALIZED VIEW
 ... SET REFRESH POLICY INCREMENTAL STRICT` builds the same trace and refuses
 such a view with the same reason, and the view keeps its policy.
 
+For a two-input inner or left join that keeps the first row of each exposed
+window key, sparse appends can avoid tracing the old inputs. Delta file bounds
+must separate the same join value on both inputs, and that column must pass
+unchanged through any lower window as a partition column. The refresh ranks
+only the new files and checks the **full, null-safe window key** against the
+stored keys before appending. This is reported as `scope=disjoint_input_slice`.
+Missing file statistics, overlapping keys, skipped change commits, or dense
+changes leave the ordinary repair in place.
+
 An uncorrelated scalar subquery, such as the latest date in
 `WHERE dt = (SELECT MAX(dt) FROM s)`, reads its whole table, so the trace can't
 follow a change to it row by row. Where the refresh would read such a subquery
