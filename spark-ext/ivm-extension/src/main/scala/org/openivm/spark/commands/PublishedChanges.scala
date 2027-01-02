@@ -149,10 +149,12 @@ private[commands] object PublishedChanges {
     try {
       val stats =
         try {
-          NetProjection.cacheWithAdaptivePartitioning(net)
-          observed("publish_read") {
-            val sign = col(SignColumn)
-            net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
+          ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(signed.queryExecution.analyzed)) {
+            NetProjection.cacheWithAdaptivePartitioning(net)
+            observed("publish_read") {
+              val sign = col(SignColumn)
+              net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
+            }
           }
         } catch {
           case NonFatal(error) if retry.nonEmpty && CdfChangeAvailability.isChangeDataUnavailable(error) =>
@@ -206,7 +208,9 @@ private[commands] object PublishedChanges {
         def dataActions: Seq[Action] = {
           val (retired, replacement) = if (vectors) {
             val (actions, deleted, _) = observed("publish_write") {
-              LocatedReplace.retire(spark, head.deltaLog, txn, files, selected)
+              ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(selected.queryExecution.analyzed)) {
+                LocatedReplace.retire(spark, head.deltaLog, txn, files, selected)
+              }
             }
             require(
               deleted == stats.getLong(1),
@@ -216,12 +220,14 @@ private[commands] object PublishedChanges {
           } else {
             // Without deletion vectors, rewrite only files holding the requested copies, not the whole table.
             val paths = observed("publish_read") {
-              selected
-                .select(File)
-                .distinct()
-                .collect()
-                .map(r => new Path(java.net.URI.create(r.getString(0))).toUri.getPath)
-                .toSet
+              ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(selected.queryExecution.analyzed)) {
+                selected
+                  .select(File)
+                  .distinct()
+                  .collect()
+                  .map(r => new Path(java.net.URI.create(r.getString(0))).toUri.getPath)
+                  .toSet
+              }
             }
             val touched = files.filter(f =>
               paths(new Path(head.deltaLog.dataPath, new Path(java.net.URI.create(f.path))).toUri.getPath)
