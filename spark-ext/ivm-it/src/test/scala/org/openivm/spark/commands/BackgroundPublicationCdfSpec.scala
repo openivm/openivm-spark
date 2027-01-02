@@ -29,7 +29,7 @@ class BackgroundPublicationCdfSpec extends LookupCacheTwins("background-publicat
     assertMvCorrect(s"${p}_out", query(p))
   }
 
-  /** Runs `body` while the publications into `p`'s table wait, and lets them go on when it calls its argument or ends. */
+  /** Runs `body` while the publications into `p`'s table wait. They go on when it calls its argument or ends. */
   private def held[A](p: String)(body: (() => Unit) => A): A = {
     val table  = PublishedTable.destinationLock(spark, TableIdentifier(s"${p}_view"), s"${p}_out")
     val locked = new CountDownLatch(1)
@@ -211,6 +211,16 @@ class BackgroundPublicationCdfSpec extends LookupCacheTwins("background-publicat
     })
     published("bp_wait")
     assertMvCorrect("bp_wait_reader", "SELECT id, amount FROM bp_wait_fact")
+  }
+
+  it("fails the wait when another table took the place of the published one") {
+    create("bp_taken", query("bp_taken"), ",'openivm.publish.table'='bp_taken_out'")
+    change("bp_taken")
+    background(held("bp_taken") { _ =>
+      refresh("bp_taken") shouldBe "incremental_executed"
+      sql("CREATE OR REPLACE TABLE bp_taken_out USING DELTA AS SELECT 1 AS id, 2 AS amount, 3 AS v")
+    })
+    (the[IllegalStateException] thrownBy publications()).getMessage should include("bp_taken_view into bp_taken_out")
   }
 
   it("publishes before it returns unless it is enabled") {

@@ -360,17 +360,17 @@ written in the background. At the end of a run, call:
 WAIT FOR PUBLICATIONS;
 ```
 
-It waits for every publication of the driver, publishes each view whose table
-is still behind, also from a driver that stopped,
-and fails if one failed again or still runs after an hour, with the names of
-the views. Without this statement a failure is only logged, and a session that
-ends early leaves the public table on its last complete version until the next
-refresh of the view. In dbt, set the option in `on-run-start`
-and make the statement the first `on-run-end` hook, which also runs after a
-model failed.
+It waits for every publication of the driver. Then it publishes each view whose
+publication failed, or whose table is behind because an earlier driver stopped.
+It fails with the names of the views if that fails or takes longer than an hour.
+Without this statement a failure is only logged, and a session that ends early
+leaves the public table on its last complete version until the next refresh of
+the view. In dbt, set the option in `on-run-start` and make the statement the
+first `on-run-end` hook, which also runs after a model failed.
 
 - Refreshes that read the view run while it is published. The next refresh of
-  the view, `DROP` and `CREATE OR REPLACE` wait.
+  the view, `DROP` and `CREATE OR REPLACE` wait. `DROP` and `CREATE` refuse if
+  the publication failed.
 - A reader of the public table sees its last complete version until the new one
   is committed. A refresh that reads the public table waits for it.
 - `OPTIMIZE` and `VACUUM` in the same driver wait for all publications.

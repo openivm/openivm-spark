@@ -5115,9 +5115,9 @@ case class CreateMaterializedViewCommand(
     if (ifNotExists) MaterializedViewCommandResult.output else Seq.empty
 
   override def run(spark: SparkSession): Seq[Row] = {
-    val tables = (name.table +: properties.get(PublishedTable.Table).toSeq).map(_.toLowerCase(java.util.Locale.ROOT))
-    BackgroundPublication.finish(spark, s"CREATE MATERIALIZED VIEW ${MvCommandHelper.sqlIdent(name)}") {
-      publication => tables.exists(Seq(publication.view.split('.').last, publication.table).map(_.toLowerCase(java.util.Locale.ROOT)).contains)
+    val names = name.table +: properties.get(PublishedTable.Table).toSeq
+    BackgroundPublication.finish(spark, s"CREATE MATERIALIZED VIEW ${MvCommandHelper.sqlIdent(name)}") { publication =>
+      names.exists(table => table.equalsIgnoreCase(publication.table) || table.equalsIgnoreCase(publication.name.table))
     }
     EvaluationClock.scoped(spark) {
       org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext) {

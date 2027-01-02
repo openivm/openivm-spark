@@ -511,14 +511,13 @@ private[commands] object PublishedTable {
   def ordinary(meta: MvMetadata): Boolean =
     meta.properties.contains(Table) && !Seq(InitialCut, EmptyStart, RetiredOwner).exists(meta.properties.contains)
 
-  /** Whether the table that `meta` publishes lacks a version that the view's refreshes have registered. */
-  def behind(spark: SparkSession, meta: MvMetadata): Boolean =
-    ordinary(meta) && {
-      val head  = DeltaLog.forTable(spark, new Path(meta.properties(Location))).update()
-      val state = head.metadata.configuration
-      head.version >= 0L && state.get(Owner).contains(generation(meta)) &&
-      state.get(Cut).forall(_.toLong < meta.lastVersion)
-    }
+  /** The version of the view `meta` that its table holds, or None when the table is not the view's own. */
+  def publishedVersion(spark: SparkSession, meta: MvMetadata): Option[Long] = {
+    val head  = DeltaLog.forTable(spark, new Path(meta.properties(Location))).update()
+    val state = head.metadata.configuration
+    if (head.version < 0L || !state.get(Owner).contains(generation(meta))) None
+    else Some(state.get(Cut).fold(-1L)(_.toLong))
+  }
 
   /** A publication that shares the view's lock with the refreshes that read the view needs that lock for itself. */
   private[commands] object NeedsViewLock extends scala.util.control.ControlThrowable

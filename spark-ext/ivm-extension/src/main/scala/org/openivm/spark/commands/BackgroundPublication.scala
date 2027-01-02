@@ -30,7 +30,7 @@ private[spark] object BackgroundPublication extends Logging {
   /** One publication, which is `done` with the reason why it failed, if it did. */
   final class Publication private[BackgroundPublication] (
       spark: SparkSession,
-      private[BackgroundPublication] val name: TableIdentifier,
+      val name: TableIdentifier,
       generation: Option[String],
       refreshId: String,
       val view: String,
@@ -91,7 +91,11 @@ private[spark] object BackgroundPublication extends Logging {
       TimeUnit.SECONDS,
       new LinkedBlockingQueue[Runnable](),
       (task: Runnable) => {
-        val thread = new Thread(() => { inside.set(true); task.run() }, s"openivm-publish-${threadIds.incrementAndGet()}")
+        val marked: Runnable = () => {
+          inside.set(true)
+          task.run()
+        }
+        val thread = new Thread(marked, s"openivm-publish-${threadIds.incrementAndGet()}")
         thread.setDaemon(true)
         thread
       }
@@ -151,7 +155,7 @@ private[spark] object BackgroundPublication extends Logging {
     */
   def finish(spark: SparkSession, statement: String)(concerns: Publication => Boolean): Unit =
     of(spark).filter(concerns).foreach { publication =>
-      publication.done.join().filter(_ => behind(spark, publication.name)).foreach { failure =>
+      publication.done.join().filter(_ => lacks(spark, publication.name)).foreach { failure =>
         throw new IllegalStateException(
           s"$statement refuses: ${publication.view} is not published into ${publication.table} yet " +
             s"(${failure.getMessage}). REFRESH MATERIALIZED VIEW ${publication.view} and WAIT FOR PUBLICATIONS first.",
@@ -160,11 +164,14 @@ private[spark] object BackgroundPublication extends Logging {
       }
     }
 
-  private def behind(spark: SparkSession, name: TableIdentifier): Boolean =
-    MvCatalog.lookupForRelation(spark, name).exists(PublishedTable.behind(spark, _))
+  // After a failed publication a table that is no longer the view's own lacks its rows as well.
+  private def lacks(spark: SparkSession, name: TableIdentifier): Boolean =
+    MvCatalog.lookupForRelation(spark, name).filter(generation(_).isDefined).exists { meta =>
+      !PublishedTable.publishedVersion(spark, meta).exists(_ >= meta.lastVersion)
+    }
 
-  /** Waits for every publication, then publishes each registered view whose table still lacks a version, whether its
-    * publication failed or the driver that refreshed it stopped, and fails if that fails or takes too long.
+  /** Waits for every publication, then publishes each registered view whose publication failed or whose table lacks a
+    * version because the driver that refreshed it stopped, and fails if that fails or takes too long.
     */
   def await(spark: SparkSession): Seq[Row] = {
     val until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
@@ -181,12 +188,19 @@ private[spark] object BackgroundPublication extends Logging {
     finished(all.map(publication => publication.view -> publication.done))
     val failed = all.flatMap(publication => publication.done.join().map(publication.view -> _))
     failed.foreach { case (view, failure) => logWarning(s"[openivm] the publication of $view failed", failure) }
-    val looks = MvCatalog.list(spark).filter(PublishedTable.ordinary).map { meta =>
+    val retried = failed.map(_._1).toSet
+    val views   = LakehouseRoots.command(spark, dryRun = true)(MvCatalog.list(spark))
+    val looks = views.filter(PublishedTable.ordinary).map { meta =>
       val look = new CompletableFuture[Boolean]
       // A table that cannot be read fails where it is published.
       workers.execute { () =>
         look.complete(
-          try SparkSessionAccess.withActiveSession(spark)(PublishedTable.behind(spark, meta))
+          try
+            SparkSessionAccess.withActiveSession(spark) {
+              PublishedTable
+                .publishedVersion(spark, meta)
+                .fold(retried(MvCommandHelper.metaName(meta.name)))(_ < meta.lastVersion)
+            }
           catch { case NonFatal(_) | _: LinkageError => true }
         )
       }
@@ -225,7 +239,10 @@ private[spark] object BackgroundPublication extends Logging {
 case class WaitForPublicationsCommand(
     override val output: Seq[Attribute] = WaitForPublicationsCommand.schema
 ) extends LeafRunnableCommand {
-  override def run(spark: SparkSession): Seq[Row] = BackgroundPublication.await(spark)
+  override def run(spark: SparkSession): Seq[Row] = {
+    LakehouseRoots.requireRestoredState(spark, "WAIT FOR PUBLICATIONS")
+    BackgroundPublication.await(spark)
+  }
 }
 
 object WaitForPublicationsCommand {
