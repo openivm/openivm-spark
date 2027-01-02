@@ -260,6 +260,7 @@ class RetainedProjectionHistorySpec extends RetainedProjectionHistoryBase("retai
     val names = Seq("rph_static_a", "rph_static_b")
     val mv    = "rph_static_mv"
     names.foreach(source(_))
+    names.foreach(name => append(name, "(77,NULL,NULL),(77,NULL,NULL)"))
     create(mv, projection(names, calendar = false))
     names.foreach(retire(_))
     val before = mvDataVersion(mv)
