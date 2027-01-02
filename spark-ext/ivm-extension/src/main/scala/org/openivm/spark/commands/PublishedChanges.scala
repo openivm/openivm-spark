@@ -20,7 +20,8 @@ import org.openivm.spark.common.{
   DeltaCommitClassifier,
   MvMetadata,
   MvProjectionSource,
-  PublicOutputNames
+  PublicOutputNames,
+  SnapshotFacts
 }
 
 private[commands] object PublishedChanges {
@@ -206,7 +207,7 @@ private[commands] object PublishedChanges {
           // filterFiles drops the row counts required to distinguish partial from complete file retirement.
           val files = observed("publish_read") {
             if (canVectorize) {
-              val tracked = head.allFiles.collect().toSeq
+              val tracked = SnapshotFacts.active(head).getOrElse(head.allFiles.collect().toSeq)
               txn.trackFilesRead(tracked)
               tracked
             } else txn.filterFiles()

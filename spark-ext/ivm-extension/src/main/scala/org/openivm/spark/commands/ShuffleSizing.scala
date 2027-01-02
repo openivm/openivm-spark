@@ -10,6 +10,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   OverwriteByExpression,
   WithCTE
 }
+import org.apache.spark.sql.delta.files.TahoeLogFileIndex
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 
@@ -66,10 +68,24 @@ private[commands] object ShuffleSizing {
         read(w.plan, w.cteDefs.foldLeft(ctes)((known, d) => known.updated(d.id, read(d.child, known))))
       case ref: CTERelationRef => ctes.getOrElse(ref.cteId, BigInt(0))
       case leaf: LeafNode =>
-        Try(leaf.stats.sizeInBytes).toOption.filter(_ < leaf.conf.defaultSizeInBytes).getOrElse(BigInt(0))
+        Try(tableBytes(leaf).getOrElse(leaf.stats.sizeInBytes)).toOption
+          .filter(_ < leaf.conf.defaultSizeInBytes)
+          .getOrElse(BigInt(0))
       case other => (other.children ++ other.subqueries).map(read(_, ctes)).sum
     }
     Try(read(plan, Map.empty)).getOrElse(BigInt(0))
+  }
+
+  /** The size a Delta table's statistics report, from the checksum of the snapshot they are taken from. */
+  private def tableBytes(leaf: LeafNode): Option[BigInt] = leaf match {
+    case table: LogicalRelation if !table.catalogTable.exists(_.stats.nonEmpty) =>
+      table.relation match {
+        case HadoopFsRelation(index: TahoeLogFileIndex, _, _, _, _, _) =>
+          index.deltaLog.unsafeVolatileSnapshot.checksumOpt
+            .map(c => BigInt((c.tableSizeBytes * leaf.conf.fileCompressionFactor).toLong))
+        case _ => None
+      }
+    case _ => None
   }
 
   /** The bytes a SQL statement reads: a MERGE's source and target, an INSERT's query. Another statement reads none

@@ -15907,7 +15907,7 @@ case class RefreshMaterializedViewCommand(
             costs <- RepairLimit.computeFirst(
               spark,
               meta,
-              DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().sizeInBytes)
+              DeltaTableVersion.deltaLogOption(spark, meta.location).map(log => SnapshotFacts.bytes(log.update()))
             )
             if RepairLimit.repeatable(meta, signedPlan)
             if Try(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery)).isSuccess

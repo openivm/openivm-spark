@@ -86,7 +86,7 @@ private[commands] object DeltaInputRefresh extends Logging {
     else {
       val appId = s"openivm.$family.${target.metadata.id}"
       require(
-        target.transactions.get(appId).forall(_ < (next << 32)),
+        SnapshotFacts.transaction(target, appId).forall(_ < (next << 32)),
         s"Delta transaction $appId is ahead of target version ${target.version}"
       )
       Some(TxnMarker(appId, (next << 32) | (java.util.UUID.randomUUID().getLeastSignificantBits & 0xffffffffL)))
@@ -783,7 +783,7 @@ private[commands] object DeltaInputRefresh extends Logging {
     pending.path("reason").asText() == program.plan.reason &&
     pending.path("table").asText() == target.metadata.id && pending.path("before").asText() == before(meta) &&
     base.isIntegralNumber && base.canConvertToLong && base.asLong(-1L) == target.version &&
-    validMarker && target.transactions.get(txn.appId).forall(_ < txn.version) &&
+    validMarker && SnapshotFacts.transaction(target, txn.appId).forall(_ < txn.version) &&
     DeltaInputs.definition(Map(Property -> pending.path("cut").asText())) == DeltaInputs.definition(meta.properties) &&
     !program
       .previous(Map(ClockedCdf.Property -> pending.path("clock").asText()))

@@ -659,7 +659,14 @@ object DeltaSourceChanges {
     } else base
     if (start >= 0 && needsOldFiles && !missingSkipBaseline) {
       val paths = actions.collect { case f: RemoveFile => f.path; case f: AddFile => f.path }.distinct
-      base.allFiles.filter(col("path").isin(paths: _*)).collect().foreach { file =>
+      val touched = SnapshotFacts
+        .active(base)
+        .map { all =>
+          val named = paths.toSet
+          all.filter(f => named(f.path))
+        }
+        .getOrElse(base.allFiles.filter(col("path").isin(paths: _*)).collect().toSeq)
+      touched.foreach { file =>
         require(active.put(file.path, file).isEmpty, s"Ambiguous active Delta file ${file.path}")
       }
     }
@@ -675,7 +682,7 @@ object DeltaSourceChanges {
               } =>
             version
         }
-    var fileCount      = if (needCoverage && start >= 0) base.numOfFiles else 0L
+    var fileCount      = if (needCoverage && start >= 0) SnapshotFacts.files(base) else 0L
     val accepted       = Vector.newBuilder[Long]
     val skipped        = Vector.newBuilder[Long]
     var firstSkipped   = Option.empty[(Long, String)]
@@ -750,7 +757,7 @@ object DeltaSourceChanges {
                 throw new IllegalStateException(
                   s"Cannot classify Delta operation '$operation' without expired baseline at $start"
                 )
-              reset(operation, if (needCoverage) before else log.getSnapshotAt(version - 1L).numOfFiles)
+              reset(operation, if (needCoverage) before else SnapshotFacts.files(log.getSnapshotAt(version - 1L)))
             case kind =>
               val append = kind.contains(true)
               if (skip && !managed && !append) {

@@ -648,7 +648,7 @@ private[commands] object ClockedCdf {
         ) Some(pinned.initialRows(spark, plan.frozen)).filter(PublishedChanges.acceptsSlice(current, _))
         else None
       }
-      val comparable = head.sizeInBytes <= RepairLimit.MaxComparedBytes
+      val comparable = SnapshotFacts.bytes(head) <= RepairLimit.MaxComparedBytes
       def writeWhole(rows: DataFrame): Unit =
         require(
           writeSlice(current, KeySlice(Nil, _ => rows, None, keepDistinct = false, exactCalendar = true, whole = true)),
