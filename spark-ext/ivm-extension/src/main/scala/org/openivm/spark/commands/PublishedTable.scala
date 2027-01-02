@@ -22,6 +22,7 @@ import org.apache.spark.sql.delta.stats.StatisticsCollection
 import org.apache.spark.sql.delta.openivm.DeltaOptionsAccess
 import org.apache.spark.sql.types.{DataType, StringType, StructField, StructType}
 import org.openivm.spark.common.{
+  DeltaCommitClassifier,
   DeltaSourceChanges,
   DeltaSourcePolicy,
   DeltaTableVersion,
@@ -67,8 +68,9 @@ private[commands] object PublishedTable {
     receipt.flatMap(v => scala.util.Try(v.toLong).toOption).exists { version =>
       log.getChanges(version, failOnDataLoss = false).take(1).exists { case (found, actions) =>
         found == version && actions.exists {
-          case info: CommitInfo => info.userMetadata.exists(TextTags)
-          case _                => false
+          case info: CommitInfo =>
+            info.userMetadata.exists(tag => TextTags.exists(t => tag == t || tag.startsWith(t + ";")))
+          case _ => false
         }
       }
     }
@@ -669,13 +671,16 @@ private[commands] object PublishedTable {
           replaceable(spark, meta, head, retired)
         }
         val net =
-          first || fresh || !rewriteSchema && PublishedChanges.comparable(schema) && (retake || attached && !rebuild)
-        val wrote     = if (net) DeltaSourceChanges.NetPublication else DeltaSourceChanges.WholePublication
+          first || fresh || PublishedChanges.comparable(schema) && attached && !retake && !rebuild
+        val tag       = if (net) DeltaSourceChanges.NetPublication else DeltaSourceChanges.WholePublication
         val exactText = text && (fresh || textCertified || reconcileText)
         val operation = DeltaOperations.Write(
           SaveMode.Overwrite,
           Some(txn.metadata.partitionColumns),
-          userMetadata = Some(wrote + (if (exactText) ExactTextTag else ""))
+          userMetadata = Some(
+            (Seq(if (exactText) tag + ExactTextTag else tag) ++
+              spark.conf.getOption(DeltaCommitClassifier.CommitUserMetadataKey)).mkString(";")
+          )
         )
         val version = txn.commit(actions, operation)
         CommandConcurrencyInjection.publicationCommit(committed = true)
