@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.delta.ColdAutoCompactStats
-import org.openivm.spark.common.MvCatalog
+import org.openivm.spark.common.{DeltaTableVersion, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** The test build turns `spark.openivm.delta.autoCompact` off and pins Delta's
@@ -148,6 +148,47 @@ class CreateLoadCompactionSpec extends IvmParitySpecBase("create-load-compaction
       files(data) shouldBe 1L
     } finally spark.conf.unset(Trigger)
     assertMvCorrect("many_view", query)
+  }
+
+  it("compacts tiny refresh files without rewriting medium files from the load") {
+    val query = "SELECT id, payload FROM medium_inputs"
+    val limit = "spark.databricks.delta.autoCompact.minFileSize"
+    val settings = Map(
+      "spark.databricks.delta.autoCompact.maxFileSize" -> "1048576",
+      "spark.sql.files.maxRecordsPerFile"              -> "4000",
+      "spark.sql.files.openCostInBytes"                -> "1",
+      "spark.sql.files.minPartitionNum"                -> "6",
+      Trigger                                          -> "3"
+    )
+    MvCommandHelper.withSessionConf(spark, settings) {
+      sql(
+        "CREATE TABLE medium_inputs USING DELTA AS " +
+          "SELECT id, sha2(CAST(id AS STRING), 256) AS payload FROM range(0, 24000, 1, 6)"
+      )
+      sql(s"CREATE MATERIALIZED VIEW medium_view REFRESH POLICY INCREMENTAL STRICT AS $query")
+      val log     = DeltaTableVersion.deltaLogOption(spark, mvDataLocation("medium_view")).get
+      val initial = log.update().allFiles.collect().toSeq
+      initial.size should be >= 6
+      initial.foreach { file =>
+        file.size should be > 65536L
+        file.size should be < 524288L
+      }
+      val data = s"delta.`${mvDataLocation("medium_view")}`"
+      operations(data) should not contain "OPTIMIZE"
+      val callerLimit = spark.conf.getOption(limit)
+      MvCommandHelper.withSessionConf(spark, Map("spark.sql.files.maxRecordsPerFile" -> "0")) {
+        (1 to 3).foreach { i =>
+          sql(s"INSERT INTO medium_inputs VALUES (${24000 + i}, 'tiny')")
+          refreshMv("medium_view")
+          spark.conf.getOption(limit) shouldBe callerLimit
+        }
+      }
+      operations(data) should contain("OPTIMIZE")
+      val after = log.update().allFiles.collect().toSeq
+      after.map(_.path).toSet should contain allElementsOf initial.map(_.path)
+      after.size should be < (initial.size + 3)
+      assertMvCorrect("medium_view", query)
+    }
   }
 
   it("appends a small change as one file, so the load's files stay under the threshold") {
