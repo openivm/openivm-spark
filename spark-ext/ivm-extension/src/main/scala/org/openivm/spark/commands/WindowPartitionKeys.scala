@@ -813,6 +813,48 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   // Microsoft Spark 3.5 writes partial filters in words but restores only complete 256-bit blocks.
   private val FilterBlockBits = 256L
 
+  /** Drops most rows no key matches ahead of the shuffle that joins an input to a key set too large to broadcast. The
+    * join still decides every row, so a false positive only costs its shuffle.
+    */
+  private def filterProbes(
+      plan: LogicalPlan,
+      maxFilterBlocks: Long,
+      filterable: LogicalPlan => Option[Long]
+  ): LogicalPlan = plan.transformUp {
+    case j @ Join(input, keys, LeftSemi, Some(_), _) if !input.isInstanceOf[LogicalRDD] =>
+      val pairs = UnionRepairKeys.equalities(j, keys).collect {
+        case (term, key, _)
+            if term.references.nonEmpty && term.references.subsetOf(input.outputSet) && safeProbe(term) =>
+          term -> key
+      }
+      filterable(keys).filter(_ => pairs.nonEmpty).fold[LogicalPlan](j) { count =>
+        val blocks = (BloomFilter.optimalNumOfBits(count, 0.03) + FilterBlockBits - 1L) / FilterBlockBits
+        val bits   = blocks.min(maxFilterBlocks) * FilterBlockBits
+        val bloom  = new BloomFilterAggregate(new XxHash64(pairs.map(_._2)), Literal(count), Literal(bits))
+        val tasks  = ((count - 1L) / KeysPerFilterTask + 1L).toInt
+        val built = Aggregate(
+          Nil,
+          Seq(Alias(bloom.toAggregateExpression(), "openivm_key_filter")()),
+          Repartition(tasks, shuffle = false, keys)
+        )
+        j.copy(left = Filter(BloomFilterMightContain(ScalarSubquery(built), new XxHash64(pairs.map(_._1))), input))
+      }
+  }
+
+  // Only the staged semi-join is priced here. The defining query can contain unrelated semi-joins.
+  def filterRanked(rows: DataFrame, keys: DataFrame): DataFrame = {
+    val spark  = rows.sparkSession
+    val conf   = spark.sessionState.conf
+    val blocks = conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS) / FilterBlockBits
+    if (!conf.runtimeFilterBloomFilterEnabled || blocks < 1L) rows
+    else {
+      val domain     = keys.queryExecution.analyzed
+      lazy val count = Option(keys.count()).filter(n => n > 0L && n <= MaxFilterKeys)
+      val plan       = filterProbes(rows.queryExecution.analyzed, blocks, k => if (k eq domain) count else None)
+      StreamingDatasetAccess.ofRows(spark, plan)
+    }
+  }
+
   /** A staged key set too large to broadcast, with its row count for the filter that stands in for the broadcast. */
   private def unmeasuredKeys(frame: DataFrame, count: Long): DataFrame = {
     frame.queryExecution.analyzed match {
@@ -1294,29 +1336,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (!spark.sessionState.conf.runtimeFilterBloomFilterEnabled || broadcastable(keys) || maxFilterBlocks < 1L) None
       else keyCount(keys).filter(n => n > 0L && n <= MaxFilterKeys)
 
-    /** Drops most rows no key matches ahead of the shuffle that joins an input to a key set too large to broadcast. The
-      * join still decides every row, so a false positive only costs its shuffle.
-      */
-    private def filterProbes(plan: LogicalPlan): LogicalPlan = plan.transformUp {
-      case j @ Join(input, keys, LeftSemi, Some(_), _) if !input.isInstanceOf[LogicalRDD] =>
-        val pairs = UnionRepairKeys.equalities(j, keys).collect {
-          case (term, key, _)
-              if term.references.nonEmpty && term.references.subsetOf(input.outputSet) && safeProbe(term) =>
-            term -> key
-        }
-        filterable(keys).filter(_ => pairs.nonEmpty).fold[LogicalPlan](j) { count =>
-          val blocks = (BloomFilter.optimalNumOfBits(count, 0.03) + FilterBlockBits - 1L) / FilterBlockBits
-          val bits   = blocks.min(maxFilterBlocks) * FilterBlockBits
-          val bloom  = new BloomFilterAggregate(new XxHash64(pairs.map(_._2)), Literal(count), Literal(bits))
-          val tasks  = ((count - 1L) / KeysPerFilterTask + 1L).toInt
-          val built = Aggregate(
-            Nil,
-            Seq(Alias(bloom.toAggregateExpression(), "openivm_key_filter")()),
-            Repartition(tasks, shuffle = false, keys)
-          )
-          j.copy(left = Filter(BloomFilterMightContain(ScalarSubquery(built), new XxHash64(pairs.map(_._1))), input))
-        }
-    }
+    private def filterProbes(plan: LogicalPlan): LogicalPlan =
+      WindowPartitionKeys.filterProbes(plan, maxFilterBlocks, filterable)
 
     // An SQL cache still embeds its producer in every physical plan and AQE event.
     // Stage the bounded data once, with its own observable SQL execution. Keep

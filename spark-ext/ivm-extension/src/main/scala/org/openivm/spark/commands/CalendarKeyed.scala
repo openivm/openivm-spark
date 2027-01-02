@@ -785,7 +785,9 @@ private[commands] object CalendarKeyed extends PredicateHelper {
                   input.originalTables.isEmpty && input.agedPrior.isEmpty && feeds.size == 1 &&
                   !keys.queryExecution.analyzed.exists(_.isInstanceOf[Join])
               ) { staged =>
-                UnionRepairKeys.restrict(rows, staged, rankedLookup = ranked && reason == "digest_key_repair")
+                val digest   = ranked && reason == "digest_key_repair"
+                val selected = UnionRepairKeys.restrict(rows, staged, rankedLookup = digest)
+                if (digest) WindowPartitionKeys.filterRanked(selected, staged) else selected
               }
             } { o =>
               val moved = groupDelta(sources, sourceOf).exists {
