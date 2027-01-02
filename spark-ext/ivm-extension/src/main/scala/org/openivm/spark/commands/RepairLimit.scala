@@ -262,13 +262,16 @@ private[commands] object RepairLimit {
     * little, and each such row would be written.
     */
   def returnsFloatSums(query: LogicalPlan): Boolean =
-    query.output.exists(a => floating(a.dataType)) &&
-      query
-        .collectWithSubqueries { case node => node }
-        .exists(_.expressions.exists(_.exists {
-          case a: AggregateExpression => addsFloats(a.aggregateFunction)
-          case _                      => false
-        }))
+    query.output.exists(a => floating(a.dataType)) && addsFloats(query)
+
+  /** Whether `query` adds floating-point values anywhere, whatever type it returns them as. */
+  def addsFloats(query: LogicalPlan): Boolean =
+    query
+      .collectWithSubqueries { case node => node }
+      .exists(_.expressions.exists(_.exists {
+        case a: AggregateExpression => addsFloats(a.aggregateFunction)
+        case _                      => false
+      }))
 
   /** Recorded once a computation returned a sum that could be the stored one, added in another order. */
   val RoundingProperty = "_ivm_sums_round"

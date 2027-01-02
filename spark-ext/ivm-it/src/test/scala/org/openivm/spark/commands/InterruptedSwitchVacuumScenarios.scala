@@ -67,6 +67,8 @@ abstract class InterruptedSwitchVacuumScenarios extends IvmParitySpecBase("inter
     sql(s"CREATE MATERIALIZED VIEW ${definition(view, from, body)}")
     if (dependent) sql(s"CREATE MATERIALIZED VIEW ${view}_dep AS ${reads(view)}")
     sql(s"INSERT INTO $src VALUES (10, 'c', 45), (11, 'e', 7)")
+    // A changed stored row takes the file that holds it out of the version the rewrite commits.
+    sql(s"UPDATE $src SET amount = 41 WHERE id = 5")
     val location = mvDataLocation(view)
     stopped(intercept[Exception] {
       CommandConcurrencyInjection.withBeforeRefreshFinalize {
