@@ -87,6 +87,44 @@ class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broa
     }
   }
 
+  it("discovers hashed owners from changed keys without ranking the lookup history") {
+    sql("CREATE TABLE wdb_meter_seed (k STRING, label STRING) USING DELTA")
+    sql("CREATE TABLE wdb_meter_obs (k STRING, ts INT, day STRING, stamp INT) USING DELTA")
+    sql("INSERT INTO wdb_meter_seed VALUES (' A ', 'a'), ('a', 'duplicate'), ('c', 'seed')")
+    sql("INSERT INTO wdb_meter_obs VALUES ('a', 2, 'day2', 1), ('b', 1, 'day1', 1)")
+    val query = """WITH seeded AS (SELECT lower(trim(k)) AS k, label FROM wdb_meter_seed),
+                  |latest AS (
+                  |  SELECT k, day FROM (
+                  |    SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, stamp DESC, STRUCT(*)) AS rn
+                  |    FROM wdb_meter_obs
+                  |  ) ranked WHERE rn = 1
+                  |), ids AS (SELECT k FROM seeded UNION SELECT k FROM latest)
+                  |SELECT sha2(concat_ws('||', 'meter', ids.k), 256) AS meter_key, ids.k, s.label,
+                  |       coalesce(o.day, 'none') AS event_day, sha2(concat_ws('||', 'meter', ids.k), 256) AS pk
+                  |FROM ids LEFT JOIN seeded s ON ids.k = s.k LEFT JOIN latest o ON ids.k = o.k""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW wdb_meter $strict AS $query")
+    val version = mvDataVersion("wdb_meter")
+    sql("INSERT INTO wdb_meter_obs VALUES ('a', 1, 'late', 2)")
+    val domains = refresh("wdb_meter", _ == "window_domain")
+    assertMvCorrect("wdb_meter", query)
+    mvDataVersion("wdb_meter") shouldBe version
+    domains should not be empty
+    domains.foreach { plan =>
+      withClue(plan.treeString) {
+        Plans.collect(plan) {
+          case p if p.nodeName.contains("Window") || p.nodeName.contains("Join") => p
+        } shouldBe empty
+      }
+    }
+    sql("INSERT INTO wdb_meter_obs VALUES ('a', 2, 'changed', 2), ('d', 1, 'new', 1)")
+    sql("UPDATE wdb_meter_seed SET k = 'b' WHERE label = 'duplicate'")
+    refresh("wdb_meter")
+    assertMvCorrect("wdb_meter", query)
+    sql("DELETE FROM wdb_meter_obs WHERE stamp = 2 OR k = 'd'")
+    refresh("wdb_meter")
+    assertMvCorrect("wdb_meter", query)
+  }
+
   describe("a window over a lookup grouped by its join key") {
     it("broadcasts the keys that probe a join grouped by a computed column") {
       tables(
