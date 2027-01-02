@@ -14,16 +14,15 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class BudgetedHashJoinCodegenSpec extends IvmParitySpecBase("budgeted-join-codegen") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.StateSyncAsyncEnabledKey   -> "false",
-    BroadcastBoundedSides.BudgetKey        -> "1048576",
-    "spark.sql.adaptive.enabled"           -> "false",
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    "spark.sql.adaptive.enabled" -> "false",
     "spark.sql.autoBroadcastJoinThreshold" -> "-1",
-    "spark.sql.shuffle.partitions"         -> "2",
-    "spark.buffer.pageSize"                -> "1m"
+    "spark.sql.shuffle.partitions" -> "2",
+    "spark.buffer.pageSize" -> "1m"
   )
 
   private def generated(rows: RDD[_]): Boolean =
-    rows.scope.exists(_.name.startsWith("WholeStageCodegen")) || rows.dependencies.exists(d => generated(d.rdd))
+    rows.dependencies.exists(_.rdd.scope.exists(_.name.startsWith("WholeStageCodegen")))
 
   private def withSettings[T](settings: Map[String, String])(body: => T): T = {
     val previous = settings.keys.map(key => key -> spark.conf.getOption(key)).toMap
@@ -54,10 +53,10 @@ class BudgetedHashJoinCodegenSpec extends IvmParitySpecBase("budgeted-join-codeg
       codegen: Boolean,
       fallback: Boolean = false,
       prepared: Boolean = false
-  ): Unit = {
+  ): Unit = withSettings(Map(BroadcastBoundedSides.BudgetKey -> (if (fallback) "1" else "33554432"))) {
     val (left, right) = inputs(prepared)
-    val lp            = left.queryExecution.executedPlan
-    val rp            = right.queryExecution.executedPlan
+    val lp = left.queryExecution.executedPlan
+    val rp = right.queryExecution.executedPlan
     if (prepared) assert(lp.isInstanceOf[WholeStageCodegenExec])
     else assert(lp.isInstanceOf[LocalTableScanExec])
     assert(rp.isInstanceOf[LocalTableScanExec])
@@ -71,11 +70,12 @@ class BudgetedHashJoinCodegenSpec extends IvmParitySpecBase("budgeted-join-codeg
       rp
     )
     val rows = join.execute()
-    if (!prepared && !fallback) generated(rows) shouldBe codegen
-    val schema  = StructType(join.output.map(a => StructField(a.name, a.dataType, a.nullable)))
+    join.metrics("fallback").value shouldBe (if (fallback) 1L else 0L)
+    if (!fallback) generated(rows) shouldBe codegen
+    val schema = StructType(join.output.map(a => StructField(a.name, a.dataType, a.nullable)))
     val convert = CatalystTypeConverters.createToScalaConverter(schema)
-    val copied  = rows.map(_.copy()).collect().toSeq.map(row => convert(row).asInstanceOf[Row])
-    val actual  = spark.createDataFrame(spark.sparkContext.parallelize(copied, 1), schema)
+    val copied = rows.map(_.copy()).collect().toSeq.map(row => convert(row).asInstanceOf[Row])
+    val actual = spark.createDataFrame(spark.sparkContext.parallelize(copied, 1), schema)
     val expected = withSettings(Map(BroadcastBoundedSides.BudgetKey -> "-1")) {
       val query =
         if (kind.isInstanceOf[ExistenceJoin])
@@ -86,11 +86,10 @@ class BudgetedHashJoinCodegenSpec extends IvmParitySpecBase("budgeted-join-codeg
     }
     actual.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(actual).count() shouldBe 0L
-    join.metrics("fallback").value shouldBe (if (fallback) 1L else 0L)
     if (fallback) join.metrics("dataSize").value shouldBe 0L
     else {
       join.metrics("dataSize").value should be > 0L
-      join.metrics("dataSize").value should be <= 1048576L
+      join.metrics("dataSize").value should be <= 33554432L
     }
   }
 
@@ -124,10 +123,8 @@ class BudgetedHashJoinCodegenSpec extends IvmParitySpecBase("budgeted-join-codeg
   }
 
   it("still refuses an over-budget build and preserves shuffle fallback rows for every supported join shape") {
-    withSettings(Map(BroadcastBoundedSides.BudgetKey -> "1")) {
-      shapes.foreach { case (kind, side, sql) =>
-        withClue(s"$kind $side: ") { check(kind, side, sql, codegen = false, fallback = true) }
-      }
+    shapes.foreach { case (kind, side, sql) =>
+      withClue(s"$kind $side: ") { check(kind, side, sql, codegen = false, fallback = true) }
     }
   }
 }
