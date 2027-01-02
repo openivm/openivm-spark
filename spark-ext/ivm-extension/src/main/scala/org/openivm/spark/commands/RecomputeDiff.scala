@@ -7,10 +7,13 @@ import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.functions.{
+  abs,
   coalesce,
   col,
   explode,
   first,
+  floor,
+  greatest,
   lit,
   max,
   octet_length,
@@ -19,7 +22,7 @@ import org.apache.spark.sql.functions.{
   try_sum,
   when
 }
-import org.apache.spark.sql.types.{DoubleType, FloatType, StringType, StructType}
+import org.apache.spark.sql.types.{DataType, DoubleType, FloatType, StringType, StructType}
 import org.openivm.spark.common.{
   TempViewSql,
   CdfChangeBatch,
@@ -199,6 +202,35 @@ private[commands] object RecomputeDiff {
         if (floating.contains(f)) col(quote(f.name))
         else col(quote(s"openivm_diff_key_${f.name}")).as(f.name)
       } ++ Seq(col(NewRows), col(OldRows)): _*)
+  }
+
+  // Far more than the order of adding a group's values changes their sum, unless large values cancel out. A FLOAT
+  // holds seven digits of it.
+  private def rounding(dataType: DataType): Double = if (dataType == FloatType) 1e-6 else 1e-9
+
+  /** Whether a row of `changed` may only have been added up in another order: it replaces one that differs in nothing
+    * but floating-point values, and in those by a rounding error.
+    */
+  def mayBeRounding(changed: DataFrame, schema: StructType): Boolean = {
+    val (floating, others) = schema.fields.toSeq.partition(f => f.dataType == DoubleType || f.dataType == FloatType)
+    val grows              = col(NewRows) > col(OldRows)
+    def side(grown: Boolean, value: Column) = max(when(if (grown) grows else !grows, value))
+    val values = floating.zipWithIndex.flatMap { case (f, i) =>
+      val value = col(quote(f.name)).cast("double")
+      Seq(side(grown = true, value).as(s"new_$i"), side(grown = false, value).as(s"old_$i"))
+    }
+    val close = floating.zipWithIndex.map { case (f, i) =>
+      val (now, before) = (col(s"new_$i"), col(s"old_$i"))
+      // A DOUBLE holds every whole number below 2^53, a FLOAT below 2^24, so the sums of such numbers never round.
+      val exact = lit(if (f.dataType == FloatType) 1L << 24 else 1L << 53)
+      val whole = now === floor(now) && before === floor(before) && greatest(abs(now), abs(before)) < exact
+      (now <=> before) || (!whole && abs(now - before) <= greatest(abs(now), abs(before)) * rounding(f.dataType))
+    }
+    floating.nonEmpty && !changed
+      .groupBy(others.zipWithIndex.map { case (f, i) => CdfNetChangeGrouping.key(f).as(s"key_$i") }: _*)
+      .agg(side(grown = true, lit(1)).as("grown"), side(grown = false, lit(1)).as("shrunk") +: values: _*)
+      .where(close.foldLeft(col("grown").isNotNull && col("shrunk").isNotNull)(_ && _))
+      .isEmpty
   }
 
   /** Of `changed`, the tuples that shrink and the copies added, as [[write]] counts the rows it removes and appends. */
