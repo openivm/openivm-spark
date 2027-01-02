@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.ExistenceJoin
-import org.apache.spark.sql.execution.{PartialReducerPartitionSpec, SparkPlan}
+import org.apache.spark.sql.execution.{CoalescedPartitionSpec, PartialReducerPartitionSpec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffleReadExec, QueryStageExec}
 import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.functions.{col, count, expr}
@@ -81,7 +81,7 @@ class ExistenceJoinSkewSpec extends IvmParitySpecBase("existence-join-skew") wit
     expected.exceptAll(actual).count() shouldBe 0L
   }
 
-  private def checkSplit(hint: String): Unit = {
+  private def checkSplit(hint: String, maxPartitions: Option[Int] = None): Unit = {
     val (expected, unsplit) =
       MvCommandHelper.withSessionConf(spark, Map("spark.sql.adaptive.skewJoin.enabled" -> "false")) {
         evaluated(hint, skewed = true)
@@ -93,9 +93,12 @@ class ExistenceJoinSkewSpec extends IvmParitySpecBase("existence-join-skew") wit
     val parts = nodes(found.head._2).collect { case read: AQEShuffleReadExec =>
       read.partitionSpecs.collect { case part: PartialReducerPartitionSpec => part }
     }.flatten
-    val hot = sql("SELECT pmod(hash(CAST(0 AS BIGINT)), 16), pmod(hash(CAST(NULL AS BIGINT)), 16)").head()
+    val partitions = spark.conf.get("spark.sql.shuffle.partitions").toInt
+    val hot =
+      sql(s"SELECT pmod(hash(CAST(0 AS BIGINT)), $partitions), pmod(hash(CAST(NULL AS BIGINT)), $partitions)").head()
     parts.count(_.reducerIndex == hot.getInt(0)) should be > 1
     parts.count(_.reducerIndex == hot.getInt(1)) should be > 1
+    maxPartitions.foreach(limit => found.head._2.execute().getNumPartitions should be < limit)
     actual.where("k IS NULL AND found").count() shouldBe 0L
     actual.where("k > 63 AND found").count() shouldBe 0L
     same(actual, expected)
@@ -139,6 +142,34 @@ class ExistenceJoinSkewSpec extends IvmParitySpecBase("existence-join-skew") wit
     }
     val (actual, _) = evaluated("MERGE", skewed = true, repartitioned = true)
     same(actual, expected)
+  }
+
+  Seq("MERGE", "SHUFFLE_HASH").foreach { hint =>
+    it(s"keeps small partitions coalesced after splitting $hint existence joins") {
+      MvCommandHelper.withSessionConf(spark, Map("spark.sql.shuffle.partitions" -> "1024")) {
+        checkSplit(hint, maxPartitions = Some(256))
+      }
+    }
+  }
+
+  it("does not re-coalesce when Spark coalescing is disabled or excluded") {
+    Seq(
+      "spark.sql.adaptive.coalescePartitions.enabled" -> "false",
+      "spark.sql.adaptive.optimizer.excludedRules" -> "org.apache.spark.sql.execution.adaptive.CoalesceShufflePartitions"
+    ).foreach { setting =>
+      MvCommandHelper.withSessionConf(spark, Map("spark.sql.shuffle.partitions" -> "64", setting)) {
+        val (_, plan) = evaluated("MERGE", skewed = true)
+        val found     = joins(plan)
+        found.map(_._1) shouldBe Seq(true)
+        val widths = nodes(found.head._2).collect { case read: AQEShuffleReadExec =>
+          read.partitionSpecs.collect { case part: CoalescedPartitionSpec =>
+            part.endReducerIndex - part.startReducerIndex
+          }
+        }.flatten
+        widths should not be empty
+        widths.forall(_ == 1) shouldBe true
+      }
+    }
   }
 
   it("leaves skewed joins alone when the OpenIVM application feature gate is off") {
