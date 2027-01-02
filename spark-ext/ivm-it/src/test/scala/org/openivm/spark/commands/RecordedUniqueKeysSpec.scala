@@ -161,6 +161,35 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
       assertMvCorrect(reader, query)
     }
 
+    it("does not refuse a complete authored order or publish a key record after an optional lookup fails") {
+      val query    = latest.replace("ruk_src", "default.ruk_latest")
+      val name     = "ruk_optional_lookup"
+      var failures = 0
+      UniqueKeys.beforeLookupForTesting.withValue(Some { id =>
+        if (id.table == "ruk_latest" && failures == 0) {
+          failures += 1
+          throw new IllegalStateException("test lookup timeout")
+        }
+      }) { create(name, query) }
+      failures shouldBe 1
+      row(name).properties.contains(UniqueKeys.RecordedKey) shouldBe false
+      assertMvCorrect(name, query)
+    }
+
+    it("retries a failed lookup for a required window key before refusing CREATE") {
+      val query    = byValue("default.ruk_latest")
+      val name     = "ruk_required_lookup"
+      var attempts = 0
+      UniqueKeys.beforeLookupForTesting.withValue(Some { id =>
+        if (id.table == "ruk_latest") {
+          attempts += 1
+          if (attempts == 1) throw new IllegalStateException("test lookup timeout")
+        }
+      }) { create(name, query) }
+      attempts should be >= 2
+      assertMvCorrect(name, query)
+    }
+
     it("distinguishes an absent registration from a failed upstream key read") {
       val reader  = spark.newSession()
       val catalog = java.nio.file.Paths.get(warehouseDir, "key-read-catalog")
@@ -175,9 +204,10 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
         .write
         .format("delta")
         .save(catalog.resolve("mv_metadata").toString)
-      val error = intercept[IllegalStateException](TieOrder.findings(reader, plan))
-      error.getMessage should include("while proving unique keys")
-      error.getCause.getMessage should include("Duplicate MV registration for default.ruk_src")
+      val failures = TieOrder.findings(reader, plan)
+      failures.map(_.code) shouldBe Seq(TieOrder.UnreadKeyCode)
+      failures.head.message should include("while proving unique keys")
+      failures.head.message should include("Duplicate MV registration for default.ruk_src")
     }
 
     it("are recorded by its CREATE with the views they were proved from") {

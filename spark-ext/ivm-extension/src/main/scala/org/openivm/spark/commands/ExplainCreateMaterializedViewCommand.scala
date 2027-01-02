@@ -259,7 +259,7 @@ case class ExplainCreateMaterializedViewCommand(
         else listed
       val warnings     = determinism.filterNot(refused.contains)
       val eligible     = blockers.isEmpty
-      val tieCodes     = Set(TieOrder.WindowCode, TieOrder.AggregateCode, TieOrder.LimitCode)
+      val tieCodes     = Set(TieOrder.WindowCode, TieOrder.AggregateCode, TieOrder.LimitCode, TieOrder.UnreadKeyCode)
       val tieDependent = classification.reason == AnyRowsLimit.Reason || determinism.exists(f => tieCodes(f.code))
 
       if (!validationOnly)
@@ -281,7 +281,7 @@ case class ExplainCreateMaterializedViewCommand(
         spark,
         name,
         result.outputSchema,
-        tieMemo.checked(Try(TieOrder.outputKeys(spark, result.analyzed, memo = tieMemo)).getOrElse(Seq.empty)) ++
+        Try(TieOrder.outputKeys(spark, result.analyzed, memo = tieMemo)).getOrElse(Seq.empty) ++
           Seq(declaredKey.map(result.publicOutputs.publicName)).filter(_.nonEmpty)
       )
 
