@@ -186,6 +186,44 @@ class PublishedReaderOrderCdfSpec extends IvmParitySpecBase("published-reader-or
     }
   }
 
+  it("keeps a named UNION incremental across a publication when two other inputs share a Delta path") {
+    val shared = new java.io.File(warehouseDir, "pro_alias_shared").getAbsolutePath
+    sql(s"CREATE TABLE pro_alias_a(k INT,v INT) USING DELTA LOCATION '$shared'")
+    sql(s"CREATE TABLE pro_alias_b USING DELTA LOCATION '$shared'")
+    sql("INSERT INTO pro_alias_a VALUES (3,11)")
+    sql("CREATE TABLE pro_alias_src USING DELTA AS SELECT 1 AS k,7 AS extra,9 AS v")
+    sql(
+      "CREATE TABLE pro_alias_out USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS SELECT k,v FROM pro_alias_src"
+    )
+    val query =
+      "SELECT k,v FROM pro_alias_out UNION ALL SELECT k,v FROM pro_alias_a UNION ALL SELECT k,v FROM pro_alias_b"
+    val reader = "pro_alias_reader"
+    sql(s"""CREATE MATERIALIZED VIEW $reader TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')
+           |REFRESH POLICY INCREMENTAL STRICT AS $query""".stripMargin)
+    val before = meta(reader)
+    val logs =
+      before.sourceTables.map(name => name -> DeltaTableVersion.registeredDeltaLogOption(spark, name).get).toMap
+    val starts = logs.map { case (name, log) => name -> log.update() }
+    sql("INSERT INTO pro_alias_a VALUES (4,12)")
+    sql("INSERT INTO pro_alias_src VALUES (2,8,10)")
+    publish("pro_alias", "k,extra,v")
+    val ends    = logs.map { case (name, log) => name -> log.update() }
+    val cursors = starts.map { case (name, snapshot) => name -> snapshot.version }
+    val alias   = before.sourceTables.find(_.endsWith(".pro_alias_b")).get
+    intercept[AnalysisException] {
+      SourceFingerprint.requirePublicationOrder(
+        spark,
+        before,
+        ends.map { case (name, end) => name -> end.schema },
+        cursors.updated(alias, ends(alias).version),
+        ends,
+        starts.map { case (name, start) => name -> start.schema.fieldNames.toVector }
+      )
+    }.getMessage should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
+    refresh(reader) shouldBe "incremental_executed"
+    assertMvCorrect(reader, query)
+  }
+
   it("keeps a named CTE incremental after an ordinary source gains an unread leading column") {
     sql("CREATE TABLE pro_ordinary USING DELTA AS SELECT 1 AS k,9 AS v")
     val body = "WITH q AS (SELECT k FROM pro_ordinary) SELECT k FROM q"

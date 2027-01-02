@@ -227,6 +227,7 @@ private[commands] object SourceFingerprint {
       spark: SparkSession,
       meta: MvMetadata,
       schemas: Map[String, StructType],
+      cursors: Map[String, Long],
       ends: Map[String, Snapshot],
       previous: Map[String, StructType]
   ): Boolean = Try {
@@ -240,8 +241,16 @@ private[commands] object SourceFingerprint {
         val ref     = parts.map(n => "`" + n.replace("`", "``") + "`").mkString(".")
         val log     = DeltaTableVersion.registeredDeltaLogOption(spark, ref)
         val matches = ends.collect { case (source, end) if log.exists(_.dataPath == end.deltaLog.dataPath) => source }
-        require(matches.size <= 1)
-        parts -> matches.headOption
+        // Multiple registrations of one table must describe the same cut and both layouts.
+        if (matches.size > 1) {
+          val evidence = matches.map { source =>
+            val end     = ends(source)
+            val current = schemas(source)
+            (end.metadata.id, cursors(source), end.version, previous.getOrElse(source, current), current)
+          }
+          require(evidence.toSet.size == 1)
+        }
+        parts -> matches
       }
       .toMap
     require(previous.keySet.subsetOf(sources.values.flatten.toSet))
@@ -257,10 +266,10 @@ private[commands] object SourceFingerprint {
     def bind(layout: Map[String, StructType]): LogicalPlan = {
       val plan = parsed.transformUpWithSubqueries {
         case _: RelationTimeTravel => throw new IllegalArgumentException("Time travel input")
-        case r: UnresolvedRelation if sources(r.multipartIdentifier).isDefined =>
+        case r: UnresolvedRelation if sources(r.multipartIdentifier).nonEmpty =>
           require(r.options.isEmpty && !r.isStreaming)
           val name   = r.multipartIdentifier
-          val source = sources(name).get
+          val source = sources(name).head
           val schema = layout.getOrElse(source, schemas(source))
           val fields = (schemas(source).toSeq ++ previous.get(source).toSeq.flatMap(_.toSeq)).groupBy(_.name)
           val slots = fields.toSeq.sortBy(_._1).map { case (column, variants) =>
@@ -328,7 +337,7 @@ private[commands] object SourceFingerprint {
     }
     if (
       changed.nonEmpty && (changed.values.exists(_.isEmpty) ||
-        !sameBinding(spark, meta, schemas, ends, changed.collect { case (name, Some(was)) => name -> was }))
+        !sameBinding(spark, meta, schemas, cursors, ends, changed.collect { case (name, Some(was)) => name -> was }))
     ) {
       val (source, schema) = changed.head
       val previous         = schema.map(_.fieldNames)
@@ -363,7 +372,7 @@ private[commands] object SourceFingerprint {
           .map(start => source -> StatementSnapshots.at(end.deltaLog, start).schema)
       }
       require(
-        layouts.nonEmpty && sameBinding(spark, meta, schemas, ends, layouts),
+        layouts.nonEmpty && sameBinding(spark, meta, schemas, cursors, ends, layouts),
         "Query may depend on source column order"
       )
     }
