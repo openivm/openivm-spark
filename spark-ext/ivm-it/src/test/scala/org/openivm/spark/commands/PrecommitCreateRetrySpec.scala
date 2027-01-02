@@ -416,7 +416,7 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
     }
   }
 
-  it("keeps an ordinary first managed CREATE on its existing path after a table conversion") {
+  it("does not claim foreign metadata on an ordinary first managed CREATE") {
     val directory = root("converted-first")
     session(directory) { spark =>
       tables(spark, directory)
@@ -425,10 +425,14 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
       val fs       = path.getFileSystem(spark.sessionState.newHadoopConf())
       val metadata = new HadoopPath(path, "metadata")
       fs.mkdirs(metadata) shouldBe true
-      fs.create(new HadoopPath(metadata, "v1.metadata.json"), false).close()
+      val foreign = new HadoopPath(metadata, "v1.metadata.json")
+      fs.create(foreign, false).close()
       CreateRecoveryProof.hasAttempt(spark, path.toString) shouldBe false
-      spark.sql(requiredDdl).collect()
-      sameBag(spark.table(requiredView), spark.sql(requiredQuery))
+      intercept[IllegalArgumentException](spark.sql(requiredDdl).collect()).getMessage should include(
+        "unproven CREATE location"
+      )
+      fs.exists(foreign) shouldBe true
+      fs.exists(new HadoopPath(path, "_delta_log")) shouldBe false
     }
   }
 
