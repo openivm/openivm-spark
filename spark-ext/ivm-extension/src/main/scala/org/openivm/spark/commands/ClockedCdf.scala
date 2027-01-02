@@ -356,12 +356,12 @@ private[commands] object ClockedCdf {
 
   /** Whether `difference`, rows a proof derives from tables, has any. Cached rows prove nothing about the tables. */
   def nonEmpty(difference: DataFrame): Boolean = {
-    val any = difference.select().limit(1)
+    val any = difference.select()
     require(
       any.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
       "Cannot prove a clocked baseline from cached rows"
     )
-    WideConstraints.planning(any)(any.collect()).nonEmpty
+    WideConstraints.planning(any)(RowExists(any))
   }
 
   // A settings match proves which options were used, not whether every file was actually read.
