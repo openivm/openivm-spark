@@ -213,7 +213,7 @@ private[commands] object NetProjection {
     val net    = cacheWithAdaptivePartitioning(rows)
     val weight = col(SignColumn)
     try {
-      val stats = net.agg(min(weight), max(weight), count(lit(1))).head()
+      val stats = net.agg(min(weight), max(weight), count(lit(1)), count(when(weight < 0, lit(1)))).head()
       if (stats.isNullAt(0)) return
       def commit(dml: => Unit): Unit = output.fold(dml)(_.write(dml))
       val positive                   = net.filter(weight > 0)
@@ -266,10 +266,14 @@ private[commands] object NetProjection {
             commit { WindowActiveKeys.replaceKeys(target, keys, replacement(current, net)) }
           case None =>
             // Wide change sets stay relational.
-            val neg       = net.filter(weight < 0).withColumn(SignColumn, -weight)
-            val keys      = neg.drop(SignColumn)
-            val survivors = affected(keys).exceptAll(expand(neg))
-            commit { WindowActiveKeys.replaceKeys(target, keys, survivors.union(inserts)) }
+            val neg                          = net.filter(weight < 0).withColumn(SignColumn, -weight)
+            val keys                         = neg.drop(SignColumn)
+            def incoming(removed: DataFrame) = removed.exceptAll(expand(neg)).union(inserts)
+            commit {
+              val deletes = stats.getLong(3)
+              if (!LocatedReplace.mixed(path, keys, deletes, stats.getLong(2) - deletes, Some(version))(incoming))
+                WindowActiveKeys.replaceKeys(target, keys, incoming(affected(keys)))
+            }
         }
       }
     } finally net.unpersist()

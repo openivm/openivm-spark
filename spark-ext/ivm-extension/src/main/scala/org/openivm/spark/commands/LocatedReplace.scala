@@ -10,9 +10,10 @@ import org.apache.spark.sql.catalyst.expressions.PredicateHelper
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.catalyst.plans.logical.Filter
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, OptimisticTransaction, Snapshot}
-import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile}
+import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, SetTransaction}
 import org.apache.spark.sql.delta.commands.{
   DeletionVectorBitmapGenerator,
   DeletionVectorUtils,
@@ -63,7 +64,8 @@ private[commands] object LocatedReplace extends PredicateHelper {
       recomputed: Long,
       allowDistributed: Boolean = false,
       wholeKeys: Boolean = false,
-      compactCopy: Boolean = false
+      compactCopy: Boolean = false,
+      marker: Option[SetTransaction] = None
   ): Option[DataFrame] = {
     val spark = stored.sparkSession
     val conf  = spark.sessionState.conf
@@ -73,8 +75,8 @@ private[commands] object LocatedReplace extends PredicateHelper {
       // A DV-capable table can still contain only ordinary files. The transaction checks every file
       // for a vector before using physical row counts for a whole-key rewrite.
       (useVectors(head, spark) || (wholeKeys && (compactCopy || !DeletionVectorUtils.deletionVectorsWritable(head)))) &&
-      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).isEmpty &&
-      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).isEmpty &&
+      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID) == marker.map(_.appId) &&
+      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION) == marker.map(_.version) &&
       CDCReader.isCDCEnabledOnTable(head.metadata, spark) &&
       simpleProtocol(head) &&
       head.metadata.partitionColumns.isEmpty && !stored.columns.exists(c => names.exists(_.equalsIgnoreCase(c))) &&
@@ -190,6 +192,42 @@ private[commands] object LocatedReplace extends PredicateHelper {
     }
   }
 
+  // MERGE would shuffle the entire insert stream against the target even though only delete keys can match.
+  def mixed(path: String, keys: DataFrame, deletes: Long, additions: Long, version: Option[Long])(
+      insert: DataFrame => DataFrame
+  ): Boolean = {
+    if (
+      additions < 100000L || deletes > MaxRows || deletes >= additions ||
+      !keys.schema.forall(f => CdfNetChangeGrouping.lossless(f.dataType))
+    ) return false
+    val spark = keys.sparkSession
+    val conf  = spark.sessionState.conf
+    val marker = for {
+      id <- conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID)
+      v  <- conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION)
+    } yield SetTransaction(id, v, Some(System.currentTimeMillis()))
+    val token = marker.getOrElse(return false)
+    val log   = DeltaLog.forTable(spark, new Path(path))
+    val head  = log.update()
+    if (
+      version.exists(_ != head.version) || head.transactions.get(token.appId).exists(_ >= token.version) ||
+      !useVectors(head, spark) || head.metadata.schema.map(f => f.name -> f.dataType) != keys.schema
+        .map(f => f.name -> f.dataType)
+    ) return false
+    val all     = locate(read(spark, path, head), head, deletes, allowDistributed = true, marker = marker)
+    var written = false
+    all.foreach { stored =>
+      WindowRankOne.withStagedChanges(UnionRepairKeys.restrict(stored, keys)) { removed =>
+        val incoming = insert(rows(removed))
+        val bytes    = BigInt(additions) * EstimationUtils.getSizePerRow(incoming.queryExecution.analyzed.output)
+        written = RefreshProfile.timeActiveStep("located_mixed_write") {
+          commit(log, head, removed, incoming, WriteSizing.writers(spark, bytes), marker = marker).isDefined
+        }
+      }
+    }
+    written
+  }
+
   /** Commits, on top of `head`, the removal of the `removed` located rows and the insertion of `rows`. Returns the
     * number of files that lost rows, or None, with nothing written, if a bounded replacement cannot be proven.
     */
@@ -199,7 +237,8 @@ private[commands] object LocatedReplace extends PredicateHelper {
       removed: DataFrame,
       rows: DataFrame,
       writers: Int,
-      deleteKeys: Option[DataFrame] = None
+      deleteKeys: Option[DataFrame] = None,
+      marker: Option[SetTransaction] = None
   ): Option[Int] = {
     val spark = rows.sparkSession
     val touched = log.withNewTransaction(None) { txn =>
@@ -207,6 +246,7 @@ private[commands] object LocatedReplace extends PredicateHelper {
         txn.snapshot.version == head.version && txn.metadata.id == head.metadata.id,
         "The target changed after its rows were located"
       )
+      marker.foreach(m => require(txn.txnVersion(m.appId) < m.version, "Mixed write transaction already committed"))
       // For a short log use the same verified file list as the pinned row scan.
       // The transaction still tracks every file, including its deletion vector.
       val files =
@@ -278,7 +318,7 @@ private[commands] object LocatedReplace extends PredicateHelper {
             Seq(DeltaOperations.MergePredicate(None, "insert")),
             Nil
           )
-          txn.commitIfNeeded(result.actions ++ written, operation)
+          txn.commitIfNeeded(result.actions ++ written ++ marker, operation)
           result.count
         }
       }
