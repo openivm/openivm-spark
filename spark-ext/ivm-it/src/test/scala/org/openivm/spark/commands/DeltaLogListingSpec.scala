@@ -3,7 +3,14 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode, StatementSnapshots}
+import org.openivm.spark.common.{
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  RefreshTypeCode,
+  StatementSnapshots,
+  WorkloadFactsRegistry
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.{Instant, ZoneOffset}
@@ -182,6 +189,28 @@ class DeltaLogListingSpec extends IvmParitySpecBase("delta-log-listing") with Cd
     // One look, then the change feed, whose checks read the commits the statement already loaded.
     refreshed() shouldBe Seq.fill(feeds.size)(4)
     assertMvCorrect("dll_totals", totals)
+  }
+
+  it("takes a view's table and facts from what the view reads, not from a table in the view's own folder") {
+    sql("CREATE TABLE dll_read (id INT) USING DELTA")
+    sql("CREATE VIEW dll_view AS SELECT id FROM dll_read")
+    sql("CREATE VIEW dll_constant AS SELECT 1 AS id")
+    val folder = new java.io.File(warehouseDir, "dll_folder").toURI
+    spark.sql(
+      s"CREATE TABLE dll_other (id INT) USING DELTA LOCATION '$folder' " +
+        "TBLPROPERTIES ('spark.openivm.unique_key' = 'id')"
+    )
+    // A managed lakehouse keeps every entry of a schema in a folder of its own, a view too.
+    val catalog = spark.sharedState.externalCatalog
+    Seq("dll_view", "dll_constant").map(catalog.getTable("default", _)).foreach { view =>
+      catalog.alterTable(view.copy(storage = view.storage.copy(locationUri = Some(folder))))
+    }
+    val name = "default.dll_view"
+    val read = DeltaTableVersion.deltaLogOption(spark, "default.dll_read").map(_.dataPath)
+    DeltaTableVersion.deltaLogOption(spark, name).map(_.dataPath) shouldBe read
+    DeltaTableVersion.deltaLogOptions(spark, Seq(name)).get(name).map(_.dataPath) shouldBe read
+    WorkloadFactsRegistry.forRefresh().discover(spark, Seq(name)).uniqueKeys shouldBe empty
+    DeltaTableVersion.latestOption(spark, "default.dll_constant") shouldBe None
   }
 
   it("looks for commits again once a statement takes a lock") {
