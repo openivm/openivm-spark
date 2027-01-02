@@ -15564,8 +15564,6 @@ case class RefreshMaterializedViewCommand(
         case None => ()
       }
 
-      // Prove the key directly on the query before compiling a separate
-      // affected-row program for each occurrence of each UNION input.
       lazy val textPartitions = {
         val head = refreshStartHeads.head(meta.location)
         head.metadata.partitionSchema.fields.collect { case f if f.dataType == StringType => f.name }.toSet
@@ -15585,19 +15583,25 @@ case class RefreshMaterializedViewCommand(
           unlockedInputs.map { case (source, id) => bindInput(source, id) },
           lockedInputs,
           keyRows,
-          eligibleKeys = Some(textPartitions)
+          partitionGroups = textPartitions
         )
         repair match {
           case Right((keys, current)) if UnionRepairKeys.matches(keys, current, spark.table(target).schema) =>
-            // One stored key can cover both the NULL and empty-string groups. Replace both as a bag.
-            return applyBoundedCdf(cdfChangeBatches, "stored_partition_groups") {
-              val changed = NetProjection.storedPartitions(keys, keys.columns.toSet).distinct()
-              val rows    = NetProjection.storedPartitions(current, textPartitions)
-              WindowActiveKeys.replaceKeys(target, changed, UnionRepairKeys.restrict(rows, changed))
+            val partitions = keys.columns.toSet.intersect(textPartitions)
+            val stored     = NetProjection.storedPartitions(keys, partitions)
+            if (!stored.filter(partitions.map(k => stored(quoteCol(k)).isNull).reduce(_ || _)).isEmpty) {
+              // Replace both logical groups at a colliding key, retaining every other changed key in the same cut.
+              return applyBoundedCdf(cdfChangeBatches, "stored_partition_groups") {
+                val changed = stored.distinct()
+                val rows    = NetProjection.storedPartitions(current, textPartitions)
+                WindowActiveKeys.replaceKeys(target, changed, UnionRepairKeys.restrict(rows, changed))
+              }
             }
-          case _ => return executeFull("stored_partition_groups_unproven")
+          case _ => ()
         }
       }
+      // Prove the key directly on the query before compiling a separate
+      // affected-row program for each occurrence of each UNION input.
       lazy val compiledUnion = groupRepairEnabled && AppendOnlyProjection.hasUnionAll(meta.querySql) &&
         wrapperResets.isEmpty && meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
       // Only fully locked feeds may supply a repair without direct source pins.

@@ -253,6 +253,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       bindCalendar: Option[LogicalPlan => LogicalPlan] = None,
       calendarDomain: Option[CalendarDomain] = None,
       eligibleKeys: Option[Set[String]] = None,
+      partitionGroups: Set[String] = Set.empty,
       useCurrentOwner: Boolean = false,
       allowTaggedOwners: Boolean = false,
       filterDistinctImages: Boolean = false,
@@ -699,7 +700,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         else u                                  -> u.output.filter(_.dataType == org.apache.spark.sql.types.DateType)
       case a: Aggregate
           if a.groupingExpressions.nonEmpty &&
-            ((!windowSlice && eligibleKeys.nonEmpty && sources.size == 1) ||
+            ((partitionGroups.nonEmpty && sources.size == 1) ||
               (upstream.isEmpty && root.exists(_.isInstanceOf[Window])) ||
               (joinedGroup && !root.exists(_.isInstanceOf[Union])) || plainUnion || projectedExtrema) =>
         a.child -> a.aggregateExpressions.filter(e => a.groupingExpressions.exists(_.semanticEquals(strip(e))))
@@ -722,6 +723,13 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         p.child -> p.projectList.filter(e => strip(e).isInstanceOf[Attribute] || (rankedFact && directField(e)))
       case _ => return Left("query_shape")
     }
+    if (partitionGroups.nonEmpty) root match {
+      case a: Aggregate
+          if candidates.exists(e => partitionGroups(e.name)) &&
+            a.groupingExpressions.forall(g => candidates.exists(e => g.semanticEquals(strip(e)))) =>
+        ()
+      case _ => return Left("partition_not_group_key")
+    }
     val allowed = eligibleKeys.fold(candidates)(keys => candidates.filter(e => keys(e.name)))
     val attempts = allowed.filter(e => CdfNetChangeGrouping.lossless(e.dataType)).flatMap { output =>
       scala.util.Try {
@@ -743,6 +751,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     }
     val simple = attempts.filterNot(_._2.exists(_.lookup.isDefined))
     val proofs = if (simple.nonEmpty) simple else attempts.take(1)
+    if (partitionGroups.nonEmpty && proofs.size != candidates.size) return Left("partial_group_key")
     // In a clocked repair, an input that traces every key column directly keeps its own groups when each other
     // changed input reaches the remaining columns through one lookup of its owners, as a dimension reaches a fact's
     // days: that lookup supplies every key column of the owners it matches.
