@@ -126,13 +126,17 @@ private[optimizer] object KeyTestTransfer extends PredicateHelper {
       case _           => false
     }
 
-  /** The hashes a key test holds, its literal set or its literal map of bits, and whether it rejects them. */
+  /** The hashes a key test holds, its literal set or its literal map of bits, and whether it rejects them. Spark tests
+    * a set of one hash by equality.
+    */
   def payload(e: Expression): Option[Any] =
     if (!isKeyTest(e)) None
     else
       e.collectFirst[Any] {
         case In(_, list) if list.nonEmpty && list.forall(_.foldable) => list.map(_.eval()).toSet
         case InSet(_, set)                                           => set
+        case EqualTo(_: XxHash64, hash: Literal)                     => Set(hash.value)
+        case EqualTo(hash: Literal, _: XxHash64)                     => Set(hash.value)
         case Literal(bytes: Array[Byte], BinaryType)                 => bytes.toSeq
       }.map(hashes => (e.isInstanceOf[Not], hashes))
 
