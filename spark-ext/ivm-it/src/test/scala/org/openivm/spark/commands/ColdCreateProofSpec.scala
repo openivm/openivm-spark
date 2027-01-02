@@ -25,7 +25,8 @@ private[commands] object ColdCreateProof {
       s"REFRESH POLICY INCREMENTAL STRICT AS ${query(root, skipping)}"
 
   def start(root: Path, epoch: Int, incrementalSync: Option[Boolean] = None): SparkSession = {
-    val spark = RetypeStopRestart.start(root, epoch, incrementalSync = incrementalSync)
+    val spark = RetypeStopRestart.start(root, epoch, incrementalSync = incrementalSync.orElse(Some(false)))
+    spark.conf.set("spark.openivm.lookupCache.enabled", "true")
     spark.sparkContext.setLogLevel("ERROR")
     spark.sparkContext.hadoopConfiguration.set("fs.file.impl", classOf[CreateProofPublicationLocalFs].getName)
     spark.sparkContext.hadoopConfiguration.setBoolean("fs.file.impl.disable.cache", true)
