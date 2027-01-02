@@ -806,7 +806,8 @@ object FeatureGate {
   val MaintainedDeltasEnabledKey: String = "spark.openivm.refresh.maintainedDeltas.enabled"
 
   /** A clock-window view whose load took CREATE less than this many milliseconds reads its inputs instead of the state
-    * it could keep of them: bringing the state to a refresh's input versions takes longer. Read from the session conf.
+    * it could keep of them: bringing the state to a refresh's input versions takes longer. It also recomputes the view
+    * without first reading the changes of an input that allows no narrower refresh. Read from the session conf.
     * Default 30000; 0 always keeps the state.
     */
   val MaintainedReadsMinLoadMsKey: String = "spark.openivm.clockWindow.maintainedReads.minLoadMs"
