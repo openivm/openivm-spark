@@ -754,6 +754,12 @@ dependencies are deduplicated. Missing, corrupt, or generation-mismatched
 dependency metadata aborts the operation before the requested upstream target
 is mutated.
 
+Concurrent rebuilds and drops may retire shared readers while admission waits.
+OpenIVM continues with the fresh subset when every remaining reader has the
+same generation. A failed optimistic inventory is retried once after active
+cascades finish. New or changed reader generations still refuse admission
+before any writer is stopped.
+
 Materialized children are identified by the resolved Delta path and table ID,
 not by a shared table name. A registered alias can use a different name or
 schema. OpenIVM checks the live binding against stored source snapshots, pins,

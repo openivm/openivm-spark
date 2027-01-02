@@ -23,6 +23,7 @@ import org.openivm.spark.commands.{
 }
 import org.openivm.spark.common.rocksdb.{OpenIvmStateBarrier, OpenIvmStateSync}
 import org.openivm.spark.common.{
+  FeatureGate,
   LifecycleDeadline,
   LifecycleDeadlineContext,
   LifecycleReadWriteLock,
@@ -37,6 +38,7 @@ import org.openivm.spark.common.{
 }
 import org.slf4j.LoggerFactory
 
+import java.io.FileNotFoundException
 import java.util.concurrent.{ConcurrentHashMap, ScheduledFuture}
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.{Collections, UUID, WeakHashMap}
@@ -76,20 +78,22 @@ object StreamingTableManager {
 
     def startAdmission(): LifecycleDeadline =
       admissionBudget.getOrElse {
-        val configured = lifecycleSettings
-        val started = LifecycleDeadline.start(
-          configured.lifecycleAdmissionTimeout,
-          nanoTime = () => admissionNanoTime(),
-          context = LifecycleDeadlineContext(
-            phase = "lifecycle_admission",
-            operationId = Some(operationId),
-            command = Some(command),
-            targetRelation = Some(targetRelation)
-          )
-        )
+        val started = planningAdmission()
         admissionBudget = Some(started)
         started
       }
+
+    def planningAdmission(): LifecycleDeadline =
+      LifecycleDeadline.start(
+        lifecycleSettings.lifecycleAdmissionTimeout,
+        nanoTime = () => admissionNanoTime(),
+        context = LifecycleDeadlineContext(
+          phase = "lifecycle_admission",
+          operationId = Some(operationId),
+          command = Some(command),
+          targetRelation = Some(targetRelation)
+        )
+      )
 
     def stopDeadline: LifecycleDeadline =
       stopBudget.getOrElse {
@@ -245,13 +249,11 @@ object StreamingTableManager {
     DeltaInputPlan.validate(spark, expectedScope, approval)
     val inputs            = if (expectedScope.isDefined) preparedInputs.map(_.forApprovedDispatch) else preparedInputs
     val dependencySources = resolveManagedDependencySources(spark, definition)
-    val rebuildAdmission = prepareRebuildAdmission(
-      spark,
-      spec,
-      runtime,
-      definition,
-      expandsViews
-    ).orElse(StreamingTableMetadata.pendingResetIntent(spark, identity, plannedPath).map(_.descendants))
+    def planRebuild() =
+      prepareRebuildAdmission(spark, spec, runtime, definition, expandsViews)
+        .orElse(StreamingTableMetadata.pendingResetIntent(spark, identity, plannedPath).map(_.descendants))
+    val rebuildAdmission =
+      if (runtime.onQueryChange == "rebuild") afterCascades(spark, insight)(planRebuild()) else planRebuild()
     val descendants = rebuildAdmission.getOrElse(Seq.empty)
     val lockKeys = StreamingTableRegistry.provisionalKey(identity, plannedPath) +:
       descendants
@@ -260,8 +262,9 @@ object StreamingTableManager {
     // A stream only reads its managed upstreams, so streams over one upstream share its guard while each waits for
     // its own synchronous publication; the upstream's own CREATE, rebuild or DROP still excludes them (#531).
     val sourceLockKeys = dependencySources.map(source => StreamingTableRegistry.lifecycleLockKey(source.parentIdentity))
-    val readLockKeys   = dependencySources.map(_.parentIdentity)
-    val writeLockKeys  = identity +: descendants.map(_.identity)
+    val readLockKeys = dependencySources.map(_.parentIdentity) ++
+      (if (rebuildAdmission.isDefined) Seq(cascadeKey(spark)) else Nil)
+    val writeLockKeys     = identity +: descendants.map(_.identity)
     val admissionDeadline = insight.startAdmission()
 
     RefreshMutex.withLocks(readLockKeys, writeLockKeys, admissionDeadline) {
@@ -749,10 +752,13 @@ object StreamingTableManager {
       )
     }
 
-    val drop        = planned.get
-    val target      = drop.target
-    val manifest    = drop.manifest
-    val plan        = resolveCascadePlan(spark, dropNode(drop), forDrop = true, new MaterializedCascadeSources(spark))
+    val drop     = planned.get
+    val target   = drop.target
+    val manifest = drop.manifest
+    val plan = afterCascades(spark, insight) {
+      resolveCascadePlan(spark, dropNode(drop), forDrop = true, new MaterializedCascadeSources(spark))
+    }
+    CommandConcurrencyInjection.sampleStage.value.foreach(_("streaming_drop_plan"))
     val descendants = plan.descendants
     insight.selectBranch(org.openivm.spark.insights.OpenIvmInsightsContract.BranchCode.S8)
     StreamingInsightEvents.branch(
@@ -785,7 +791,7 @@ object StreamingTableManager {
     val (onCatalogRemoved, publishDrop) = OpenIvmStateSync.prepareDropBackup(spark)
     val result =
       try
-        RefreshMutex.withLocks(materializedLockKeys, admissionDeadline) {
+        RefreshMutex.withLocks(Seq(cascadeKey(spark)), materializedLockKeys, admissionDeadline) {
           StreamingTableRegistry.withTargetLocks(spark, streamingLockKeys, admissionDeadline) {
             if (StreamingDropRecovery.resolve(spark, name) != planned)
               StreamingTableErrors.invalid(s"Target ${target.sqlIdentifier} changed during DROP admission")
@@ -795,10 +801,11 @@ object StreamingTableManager {
               forDrop = true,
               new MaterializedCascadeSources(spark, plan.observed)
             )
-            if (verifiedPlan != plan)
+            if (verifiedPlan.root != plan.root || !admittedDescendants(plan.descendants, verifiedPlan.descendants))
               StreamingTableErrors.invalid(
                 s"Downstream dependencies for ${target.sqlIdentifier} changed during DROP admission"
               )
+            val descendants = verifiedPlan.descendants
             val registryKey = StreamingTableRegistry.targetKey(target)
             val before      = statusFor(spark, target, manifest, forcedStatus = None)
             insight.observe(before)
@@ -814,8 +821,8 @@ object StreamingTableManager {
                   spark,
                   dropNode(drop),
                   forDrop = true,
-                  new MaterializedCascadeSources(spark, plan.observed)
-                ) != plan
+                  new MaterializedCascadeSources(spark, verifiedPlan.observed)
+                ) != verifiedPlan
               )
                 StreamingTableErrors.invalid(
                   s"Target or dependencies of ${target.sqlIdentifier} changed after stopping"
@@ -831,8 +838,8 @@ object StreamingTableManager {
                 ),
                 deadline = insight.stopDeadline,
                 insightOperation = org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Streaming,
-                root = Some(plan.root),
-                parentsByIdentity = plan.parentsByIdentity,
+                root = Some(verifiedPlan.root),
+                parentsByIdentity = verifiedPlan.parentsByIdentity,
                 onCatalogRemoved = onCatalogRemoved
               )
               val stopped = before.copy(status = "stopped", isActive = false)
@@ -1481,6 +1488,24 @@ object StreamingTableManager {
       .foreach(path => StreamingTableMetadata.validateNoSourceTargetOverlap(spark, definition.sourcePaths, Some(path)))
   }
 
+  private def admittedDescendants(
+      admitted: Seq[StreamingTableCascadeTarget],
+      verified: Seq[StreamingTableCascadeTarget]
+  ): Boolean = {
+    val generations = admitted.map(t => t.identity -> t.copy(causedBy = None)).toMap
+    verified.forall(t => generations.get(t.identity).contains(t.copy(causedBy = None)))
+  }
+
+  private def cascadeKey(spark: SparkSession): String = s"drop-cascade:${FeatureGate.stateWarehouse(spark)}"
+
+  private def afterCascades[A](spark: SparkSession, insight: InsightOperation)(plan: => A): A =
+    try plan
+    catch {
+      case _: org.apache.spark.sql.AnalysisException | _: FileNotFoundException =>
+        CommandConcurrencyInjection.sampleStage.value.foreach(_("cascade_retry"))
+        RefreshMutex.withLock(cascadeKey(spark), insight.planningAdmission())(plan)
+    }
+
   private def rebuild(
       spark: SparkSession,
       frame: DataFrame,
@@ -1512,7 +1537,7 @@ object StreamingTableManager {
       if (StreamingTableMetadata.pendingResetIntent(spark, child.identity, Some(child.dataPath)).nonEmpty)
         StreamingTableErrors.invalid(s"Complete or drop the pending rebuild of '${child.identity}' first")
     }
-    if (!rebuildAdmission.contains(descendants))
+    if (!rebuildAdmission.exists(admittedDescendants(_, descendants)))
       StreamingTableErrors.invalid(
         s"Downstream dependencies for ${target.sqlIdentifier} changed during rebuild admission; resubmit CREATE"
       )
