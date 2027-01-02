@@ -615,9 +615,10 @@ private[commands] object CreateRecoveryProof {
       node.path("table").asText() != target.metadata.id || node.path("version").asLong(-1L) != target.version
     )
       return false
-    val properties = node.path("properties").fields().asScala.map(e => e.getKey -> e.getValue.asText()).toMap
-    val namespace  = node.path("namespace").elements().asScala.map(_.asText()).toVector
-    val view       = MaterializedViewReplacement.SavedView(name, node.path("text").asText(), properties, namespace)
+    val propertiesNode = node.path("properties")
+    val properties     = propertiesNode.fieldNames().asScala.map(key => key -> propertiesNode.get(key).asText()).toMap
+    val namespace      = node.path("namespace").elements().asScala.map(_.asText()).toVector
+    val view           = MaterializedViewReplacement.SavedView(name, node.path("text").asText(), properties, namespace)
     ownsGeneration(spark, name, location, target) &&
     MaterializedViewReplacement.matchesCreateWrapper(spark, name, data, location, view, desc, recovering = true)
   }
