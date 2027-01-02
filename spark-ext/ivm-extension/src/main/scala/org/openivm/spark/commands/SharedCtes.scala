@@ -36,6 +36,7 @@ import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.storage.StorageLevel
+import org.openivm.spark.optimizer.BroadcastBoundedSides
 
 import scala.collection.mutable
 import scala.util.control.NonFatal
@@ -211,7 +212,10 @@ private[spark] object SharedCtes extends PredicateHelper {
     val frame = StreamingDatasetAccess.ofRows(spark, if (defs.isEmpty) query else WithCTE(query, defs))
     val rows  = frame.queryExecution.toRdd.map(_.copy()).persist(StorageLevel.MEMORY_AND_DISK)
     staged += rows
-    val budget              = spark.sessionState.conf.autoBroadcastJoinThreshold
+    val conf      = spark.sessionState.conf
+    val automatic = conf.autoBroadcastJoinThreshold
+    // Bounded refreshes retain their measured budget while plan-time broadcasts are disabled.
+    val budget              = if (automatic > 0L) automatic else BroadcastBoundedSides.budget(conf)
     val (size, bytes, held) = WindowPartitionKeys.stagedKeys(rows, budget, keepKeys = true, localRoom = budget)
     val relation =
       if (bytes < budget && size == held.size)
