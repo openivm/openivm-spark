@@ -115,46 +115,55 @@ class GenerateWindowInputCdfSpec extends IvmParitySpecBase("generate-window-inpu
   }
 
   it("appends rank winners from disjoint input files without treating a digest as its source tuple") {
-    val view = "gwi_cut_mv"
-    sql("CREATE TABLE gwi_cut_l (sku STRING, zones STRING, day STRING, seen INT) USING DELTA")
-    sql("CREATE TABLE gwi_cut_r (sku STRING, day STRING, v INT) USING DELTA")
-    sql("""INSERT INTO gwi_cut_l SELECT concat('item', id), 'x,y', 'old', cast(id as int) FROM range(2000)""")
-    sql("""INSERT INTO gwi_cut_r SELECT concat('item', id), 'old', cast(id as int) FROM range(2000)""")
-    sql("INSERT INTO gwi_cut_l VALUES ('a', 'x', 'b||late', 1)")
-    val body = """WITH z AS (SELECT sku, zone, day, seen FROM gwi_cut_l
-                 | LATERAL VIEW EXPLODE(SPLIT(zones, ',')) e AS zone),
-                 | q AS (SELECT *, row_number() OVER (PARTITION BY sku, day ORDER BY v DESC) AS n FROM gwi_cut_r),
-                 | joined AS (SELECT sha2(concat_ws('||', z.sku, z.zone, z.day), 256) AS k,
-                 | z.sku, z.zone, z.day, z.seen, q.v FROM z LEFT JOIN q
-                 | ON z.sku=q.sku AND z.day=q.day AND q.n=1),
-                 | ranked AS (SELECT *, row_number() OVER (PARTITION BY k ORDER BY seen DESC, struct(*)) AS n
-                 | FROM joined) SELECT k, sku, zone, day, seen, v FROM ranked WHERE n=1 SORT BY day""".stripMargin
-    sql(
-      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-        s"REFRESH POLICY INCREMENTAL STRICT AS $body"
-    )
-    def check(): Unit = {
-      refresh(view)
-      assertMvCorrect(view, body)
-    }
-    def appends: Int = RefreshProfileCatalog
-      .scanAll(spark)
-      .count(r =>
-        r.viewName.endsWith(view) && r.stepName == "window_execution_scope" &&
-          r.detail.contains("scope=disjoint_input_slice")
+    val stats = "spark.databricks.delta.stats.collect"
+    val previous = spark.conf.getOption(stats)
+    spark.conf.set(stats, "true")
+    try {
+      val view = "gwi_cut_mv"
+      sql("CREATE TABLE gwi_cut_l (sku STRING, zones STRING, day STRING, seen INT) USING DELTA TBLPROPERTIES ('delta.dataSkippingNumIndexedCols'='4')")
+      sql("CREATE TABLE gwi_cut_r (sku STRING, day STRING, v INT) USING DELTA TBLPROPERTIES ('delta.dataSkippingNumIndexedCols'='3')")
+      sql("""INSERT INTO gwi_cut_l SELECT concat('item', id), 'x,y', 'old', cast(id as int) FROM range(2000)""")
+      sql("""INSERT INTO gwi_cut_r SELECT concat('item', id), 'old', cast(id as int) FROM range(2000)""")
+      sql("INSERT INTO gwi_cut_l VALUES ('a', 'x', 'b||late', 1)")
+      val body = """WITH z AS (SELECT sku, zone, day, seen FROM gwi_cut_l
+                   | LATERAL VIEW EXPLODE(SPLIT(zones, ',')) e AS zone),
+                   | q AS (SELECT *, row_number() OVER (PARTITION BY sku, day ORDER BY v DESC) AS n FROM gwi_cut_r),
+                   | joined AS (SELECT sha2(concat_ws('||', z.sku, z.zone, z.day), 256) AS k,
+                   | z.sku, z.zone, z.day, z.seen, q.v FROM z LEFT JOIN q
+                   | ON z.sku=q.sku AND z.day=q.day AND q.n=1),
+                   | ranked AS (SELECT *, row_number() OVER (PARTITION BY k ORDER BY seen DESC, struct(*)) AS n
+                   | FROM joined) SELECT k, sku, zone, day, seen, v FROM ranked WHERE n=1 SORT BY day""".stripMargin
+      sql(
+        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS $body"
       )
-    sql("INSERT INTO gwi_cut_l VALUES ('fresh','x,x,y','new',1), ('fresh','x','new',2), (NULL,'y','new',3)")
-    sql("INSERT INTO gwi_cut_r VALUES ('fresh','new',5), ('fresh','new',6), (NULL,'new',9)")
-    check()
-    appends shouldBe 1
-    sql("INSERT INTO gwi_cut_l VALUES ('a','x||b','late',7)")
-    sql("INSERT INTO gwi_cut_r VALUES ('a','late',42)")
-    check()
-    appends shouldBe 1
-    sql("UPDATE gwi_cut_l SET day=NULL WHERE seen=7")
-    sql("DELETE FROM gwi_cut_r WHERE v=6 AND day='new'")
-    check()
-    appends shouldBe 1
+      def check(): Unit = {
+        refresh(view)
+        assertMvCorrect(view, body)
+      }
+      def appends: Int = RefreshProfileCatalog
+        .scanAll(spark)
+        .count(r =>
+          r.viewName.endsWith(view) && r.stepName == "window_execution_scope" &&
+            r.detail.contains("scope=disjoint_input_slice")
+        )
+      sql("INSERT INTO gwi_cut_l VALUES ('fresh','x,x,y','new',1), ('fresh','x','new',2), (NULL,'y','new',3)")
+      sql("INSERT INTO gwi_cut_r VALUES ('fresh','new',5), ('fresh','new',6), (NULL,'new',9)")
+      check()
+      appends shouldBe 1
+      sql("INSERT INTO gwi_cut_l VALUES ('a','x||b','late',7)")
+      sql("INSERT INTO gwi_cut_r VALUES ('a','late',42)")
+      check()
+      appends shouldBe 1
+      sql("INSERT INTO gwi_cut_l VALUES ('item1','x','old',3000)")
+      sql("INSERT INTO gwi_cut_r VALUES ('item1','old',4000)")
+      check()
+      appends shouldBe 1
+      sql("UPDATE gwi_cut_l SET day=NULL WHERE seen=7")
+      sql("DELETE FROM gwi_cut_r WHERE v=6 AND day='new'")
+      check()
+      appends shouldBe 1
+    } finally previous.fold(spark.conf.unset(stats))(v => spark.conf.set(stats, v))
   }
 
   it("keeps the latest row per exploded value, with and without a key the input row carries") {
