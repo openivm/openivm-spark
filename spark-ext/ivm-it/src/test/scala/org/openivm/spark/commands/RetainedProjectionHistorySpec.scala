@@ -20,6 +20,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 abstract class RetainedProjectionHistoryBase(slug: String) extends IvmParitySpecBase(slug) with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.sql.session.timeZone"                            -> "UTC",
+    "spark.databricks.delta.snapshotPartitions"             -> "2",
     "spark.databricks.delta.retentionDurationCheck.enabled" -> "false",
     FeatureGate.DeltaAutoCompactKey                         -> "false",
     FeatureGate.StateSyncAsyncEnabledKey                    -> "false"

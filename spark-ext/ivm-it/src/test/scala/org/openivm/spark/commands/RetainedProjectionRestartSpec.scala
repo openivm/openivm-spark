@@ -9,6 +9,7 @@ import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 
 private[commands] object RetainedProjectionRestartDriver {
   def run(spark: SparkSession, prefix: String, phase: String): Unit = {
+    spark.conf.set("spark.databricks.delta.snapshotPartitions", "2")
     val source  = s"${prefix}_source"
     val ledger  = s"${prefix}_ledger"
     val parent  = s"${prefix}_parent"
