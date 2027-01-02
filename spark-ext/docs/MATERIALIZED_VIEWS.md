@@ -1511,8 +1511,11 @@ UNION arms use the same exact-text path even when they share one source.
 The existing deterministic-expression, result-type and historical-state
 proofs still apply; unsupported shapes keep their existing refusal or
 recovery decisions rather than bypassing those proofs. Change images and
-their intercept cascades retain the original bytes. Retained appends keep
-their existing decoder.
+their intercept cascades retain the original bytes. Existing retained copies
+keep their decoder. When a projection containing text cannot use snapshot
+compensation (for example, it reads a map), a new CDF copy records a
+byte-exact scan proof. Appends and history replay use the same decoder;
+older engines refuse that proof rather than mixing decoded and raw text.
 
 Single-source CDF windows partitioned by `STRING` also use the original
 bytes to identify changed partitions. Clocked event windows and ranked
