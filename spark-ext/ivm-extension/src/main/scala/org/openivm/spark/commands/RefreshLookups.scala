@@ -4,6 +4,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.common.{
+  DeltaSourcePolicy,
   DeltaTableVersion,
   MvCatalog,
   MvMetadata,
@@ -45,7 +46,8 @@ private[commands] object RefreshLookups {
 
   /** Before planning: a query of each relation a refresh in session `spark` reads, which asks for the user's rights to
     * it as every refresh does, and, for each source, a listing of its commits since the version the view last read. The
-    * query of a view over one source asks for that source alone, so nothing is gained by asking first.
+    * query of a view over one source asks for that source alone, so nothing is gained by asking first. A view that
+    * declares how it reads its inputs lists their commits only once it has planned.
     */
   def planning(
       spark: SparkSession,
@@ -55,11 +57,12 @@ private[commands] object RefreshLookups {
   ): Unit = ahead(spark) {
     val sources = view.sourceTables.distinct
     if (sources.size > 1 && StatementRelations.lookAhead(spark, sources :+ sqlIdent(name))) StatementSnapshots.admit()
-    cursors.foreach { case (source, cursor) =>
-      DeltaTableVersion
-        .deltaLogOption(spark, source)
-        .foreach(StatementSnapshots.lookAhead(_, cursor))
-    }
+    if (!view.properties.contains(DeltaSourcePolicy.Property))
+      cursors.foreach { case (source, cursor) =>
+        DeltaTableVersion
+          .deltaLogOption(spark, source)
+          .foreach(StatementSnapshots.lookAhead(_, cursor))
+      }
   }
 
   // A refresh that cannot look ahead looks as one without the cache does.
