@@ -245,10 +245,11 @@ private[spark] object SharedCtes extends PredicateHelper {
     val frame = StreamingDatasetAccess.ofRows(spark, if (defs.isEmpty) query else WithCTE(query, defs))
     val rows  = frame.queryExecution.toRdd.map(_.copy()).persist(StorageLevel.MEMORY_AND_DISK)
     staged += rows
-    val bytes = rows.map(WindowRankOne.rowBytes).fold(0L)(_ + _)
+    val budget              = spark.sessionState.conf.autoBroadcastJoinThreshold
+    val (size, bytes, held) = WindowPartitionKeys.stagedKeys(rows, budget, keepKeys = true, localRoom = budget)
     val relation =
-      if (bytes <= spark.sessionState.conf.autoBroadcastJoinThreshold)
-        LocalRelation(kept.map(i => output(i).newInstance()), rows.collect().toSeq)
+      if (bytes < budget && size == held.size)
+        LocalRelation(kept.map(i => output(i).newInstance()), held)
       else StreamingDatasetAccess.fromInternalRows(spark, rows, frame.schema).queryExecution.analyzed
     val columns = kept.zip(relation.output).toMap
     Project(

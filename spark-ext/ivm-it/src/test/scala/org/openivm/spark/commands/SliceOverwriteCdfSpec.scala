@@ -216,6 +216,25 @@ class SliceOverwriteCdfSpec extends IvmParitySpecBase("slice-overwrite-cdf") wit
     sameBag(spark.table("sonn_t"), spark.sql(query))
     spark.table("sonn_t").where("what = 'groups'").head().getLong(1) shouldBe 3L
   }
+  it("keeps repeated zero-width groups distributed above the local row budget") {
+    val rows = spark.sql(
+      """WITH g AS (SELECT id FROM range(2048) GROUP BY id)
+        |SELECT COUNT(*) AS n FROM g UNION ALL SELECT COUNT(*) AS n FROM g""".stripMargin
+    )
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.autoBroadcastJoinThreshold" -> "1024")) {
+      SharedCtes.withShared(rows) { shared =>
+        val leaves = shared.queryExecution.analyzed.collectLeaves()
+        withClue("a zero-width group stage must not collect all its rows on the driver") {
+          leaves.exists {
+            case r: LogicalRDD => r.output.isEmpty
+            case _             => false
+          } shouldBe true
+        }
+        sameBag(shared, spark.sql("SELECT 2048L AS n UNION ALL SELECT 2048L AS n"))
+      }
+    }
+  }
+
   it("reads each partition a shared CTE's readers select once, not once per reader") {
     spark.sql(
       "CREATE TABLE sok_src USING DELTA PARTITIONED BY (d) AS " +
