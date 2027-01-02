@@ -154,6 +154,52 @@ class BoundedLeftJoinFactSpec extends IvmParitySpecBase("bounded-fact") with Cdf
     }
   }
 
+  it("pins a preserved fact across an unsigned CDF overwrite that sets adaptive sizing") {
+    val src = "bfd_adaptive_facts"
+    sql(s"CREATE TABLE $src (id INT, item STRING) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql(s"INSERT INTO $src VALUES (1,'a'),(1,'a'),(9,NULL)")
+    sql("CREATE TABLE bfd_adaptive_labels USING DELTA AS SELECT * FROM VALUES ('a',1),('b',2) AS t(item,k)")
+    sql("CREATE MATERIALIZED VIEW bfd_adaptive_lookup REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM bfd_adaptive_labels")
+    val view = "bfd_adaptive_join"
+    val body = s"SELECT f.id,f.item,l.k FROM $src f LEFT JOIN bfd_adaptive_lookup l ON f.item=l.item"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
+    val source = s"default.$src"
+    val meta   = MvCatalog.lookupStored(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    val log    = DeltaTableVersion.registeredDeltaLogOption(spark, source).get
+    val txn    = log.startTransaction(None, None)
+    val start  = txn.snapshot.version
+    val size   = org.openivm.spark.common.DeltaSourceChanges.AdaptiveFileSize
+    txn.updateMetadata(txn.metadata.copy(configuration = txn.metadata.configuration.updated(size, "128m")))
+    val after = "SELECT * FROM VALUES (2,'b'), (2,'b'), (7,NULL) AS t(id,item)"
+    val end = txn.commit(
+      PublishedTable.replace(txn, sql(after)),
+      org.apache.spark.sql.delta.DeltaOperations.Write(org.apache.spark.sql.SaveMode.Overwrite)
+    )
+    val pin = BoundedLeftJoinFact.capture(
+      spark,
+      meta,
+      MvCommandHelper.metaName(meta.name),
+      source,
+      MvCommandHelper.deltaPhysicalIdentity(spark, source).get,
+      Some(CdfChangeBatch(source, start, end)),
+      Some(BatchVerdict.Mutating),
+      bindSnapshotFiles = true
+    )
+    val changes = pin.changes.get.select("id", "item", "_change_type")
+    val images = sql("""SELECT * FROM VALUES (1,'a','delete'),(1,'a','delete'),(9,NULL,'delete'),
+      (2,'b','insert'),(2,'b','insert'),(7,NULL,'insert') AS t(id,item,_change_type)""")
+    changes.exceptAll(images).count() shouldBe 0L
+    images.exceptAll(changes).count() shouldBe 0L
+    val bound = pin.bind(spark.table(source).queryExecution.analyzed, _ => Some(source))
+    val rows  = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, bound)
+    sql(s"INSERT INTO $src VALUES (8,'b')")
+    rows.exceptAll(sql(after)).count() shouldBe 0L
+    sql(after).exceptAll(rows).count() shouldBe 0L
+    sql("INSERT INTO bfd_adaptive_labels VALUES ('b',3)")
+    Seq("bfd_adaptive_lookup", view).foreach(refreshMv)
+    assertMvCorrect(view, body)
+  }
+
   it("refuses to pin a direct fact across a read column dropped and added again") {
     val mapped = "'delta.columnMapping.mode'='name', 'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5'"
     sql(s"CREATE TABLE bfx_sales (id INT, item STRING) USING DELTA TBLPROPERTIES ($mapped)")
