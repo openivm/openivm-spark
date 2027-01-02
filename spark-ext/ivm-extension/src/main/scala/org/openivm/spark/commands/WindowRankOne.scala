@@ -365,18 +365,21 @@ private[commands] object WindowRankOne {
       case Some(bytes) => ShuffleSizing.withSized(rows.sparkSession, bytes)(body)
       case None        => body
     }
+    // Rows that depend on a floating-point sum are kept as first computed, so every read returns them or fails. Spark
+    // computes other rows again where a block is lost, and they come out the same (#842).
+    val detach = StableGrouping.varies(rows)
     val staged = sized {
-      WideConstraints
-        .planning(rows)(rows.queryExecution.toRdd)
-        .map(_.copy())
-        .persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+      val data = WideConstraints.planning(rows)(rows.queryExecution.toRdd).map(_.copy())
+      if (detach) DetachedRows.mark(data)
+      else DetachedRows.repeats(data.persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK))
     }
     try {
       val held = StreamingDatasetAccess.fromInternalRows(rows.sparkSession, staged, rows.schema)
-      if (keyBudget <= 0L) use(held)
+      if (keyBudget <= 0L && !detach) use(held)
       else {
         val (count, bytes) = sized(WindowPartitionKeys.stagedSize(staged, keyBudget))
-        use(WindowPartitionKeys.measuredKeys(held, count, bytes, keyBudget))
+        if (detach) DetachedRows.verify(staged)
+        use(if (keyBudget <= 0L) held else WindowPartitionKeys.measuredKeys(held, count, bytes, keyBudget))
       }
     } finally staged.unpersist()
   }
