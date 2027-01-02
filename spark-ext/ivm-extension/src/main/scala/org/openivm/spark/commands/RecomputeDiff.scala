@@ -197,8 +197,7 @@ private[commands] object RecomputeDiff {
       val input = col(quote(f.name))
       (if (floating.contains(f)) first(input) else input).as(s"openivm_diff_value_$i")
     }
-    StableGrouping
-      .distributed(signed, schema.fieldNames.toSeq)
+    signed
       .groupBy(keys: _*)
       .agg(counts.head, counts.tail ++ values: _*)
       .where(col(NewRows) =!= col(OldRows))

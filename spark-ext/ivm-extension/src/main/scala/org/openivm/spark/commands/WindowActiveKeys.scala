@@ -847,7 +847,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       .map(CdfNetChangeGrouping.key)
     // A single partition for two already staged, small images avoids shuffling both the
     // signed rows and the surviving keys. Spark still compares the complete multiset.
-    val input = if (compact) signed.coalesce(1) else StableGrouping.distributed(signed, fields.map(_.name))
+    val input = if (compact) signed.coalesce(1) else signed
     input
       .groupBy(keyCols ++ valueCols: _*)
       .agg(sum(col(sign)).as(net))
