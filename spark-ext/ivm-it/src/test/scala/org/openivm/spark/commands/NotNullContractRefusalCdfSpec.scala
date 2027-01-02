@@ -1,7 +1,82 @@
 package org.openivm.spark.commands
 
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.SparkSessionExtensions
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.plans.logical.{AppendData, LogicalPlan}
+import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan, UnaryExecNode}
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.util.LongAccumulator
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import scala.jdk.CollectionConverters._
+
+private[commands] object DeclaredInsertPreparation {
+  val calls   = new AtomicInteger()
+  val scans   = new ConcurrentHashMap[String, LongAccumulator]()
+  val counted = TreeNodeTag[Boolean]("declared-create-counted")
+}
+
+private[commands] case class DeclaredCreateScan(child: SparkPlan, count: LongAccumulator) extends UnaryExecNode {
+  override def output             = child.output
+  override def outputPartitioning = child.outputPartitioning
+  override def outputOrdering     = child.outputOrdering
+  override protected def doExecute(): RDD[InternalRow] = {
+    val seen = count
+    child
+      .execute()
+      .mapPartitions(_.map { row =>
+        seen.add(1L)
+        row
+      })
+  }
+  override protected def withNewChildInternal(next: SparkPlan): SparkPlan = copy(child = next)
+}
+
+class DeclaredInsertPreparation extends (SparkSessionExtensions => Unit) {
+  override def apply(extensions: SparkSessionExtensions): Unit = {
+    extensions.injectPostHocResolutionRule { session =>
+      new Rule[LogicalPlan] {
+        override def apply(plan: LogicalPlan): LogicalPlan = {
+          plan.foreach {
+            case append: AppendData if append.table.toString.contains("nnc_once_mv") =>
+              if (DeclaredInsertPreparation.calls.getAndIncrement() == 0) {
+                // Fabric prepares the input shuffles, then plans the actual INSERT independently.
+                StreamingDatasetAccess.ofRows(session, append.query).queryExecution.toRdd
+              }
+            case _ =>
+          }
+          plan
+        }
+      }
+    }
+    extensions.injectQueryStagePrepRule { session =>
+      new Rule[SparkPlan] {
+        override def apply(plan: SparkPlan): SparkPlan =
+          plan.transformUp {
+            case scan: FileSourceScanExec if !scan.getTagValue(DeclaredInsertPreparation.counted).contains(true) =>
+              scan.relation.location.rootPaths.find(p => Set("nnc_once_left", "nnc_once_right")(p.getName)) match {
+                case Some(path) =>
+                  scan.setTagValue(DeclaredInsertPreparation.counted, true)
+                  val count = DeclaredInsertPreparation.scans.computeIfAbsent(
+                    path.getName,
+                    name => session.sparkContext.longAccumulator(name)
+                  )
+                  DeclaredCreateScan(scan, count)
+                case None => scan
+              }
+          }
+      }
+    }
+  }
+}
 
 /** A refresh whose rows leave a column of `openivm.contract.notNullColumns` NULL publishes nothing and fails with
   * Delta's NOT NULL violation, which names the column (#469). Delta 3.2 reports that violation inside a partial
@@ -10,6 +85,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class NotNullContractRefusalCdfSpec extends IvmParitySpecBase("not-null-contract-refusal") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    "spark.sql.extensions" -> ("io.delta.sql.DeltaSparkSessionExtension,org.openivm.spark.OpenIvmSparkExtensions," +
+      classOf[DeclaredInsertPreparation].getName),
     // Delta's default, which the test JVMs turn off: a partial overwrite checks each row it writes.
     "spark.databricks.delta.replaceWhere.constraintCheck.enabled" -> "true"
   )
@@ -84,6 +161,31 @@ class NotNullContractRefusalCdfSpec extends IvmParitySpecBase("not-null-contract
     Seq("a", "b").foreach(s => refreshMv(s"${prefix}_$s"))
     refreshMv(view)
     assertMvCorrect(view, query)
+  }
+
+  it("reads joined sources once when a declared INSERT prepares its input before the writer plans it again") {
+    sql(
+      "CREATE TABLE nnc_once_left USING DELTA AS SELECT CAST(id AS STRING) AS item_id, id % 200 AS k FROM range(1000)"
+    )
+    sql("CREATE TABLE nnc_once_right USING DELTA AS SELECT id AS k, id * 2 AS v FROM range(200)")
+    val query =
+      "SELECT l.item_id, r.v FROM nnc_once_left l LEFT JOIN nnc_once_right r ON l.k = r.k"
+    DeclaredInsertPreparation.calls.set(0)
+    DeclaredInsertPreparation.scans.clear()
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map("spark.sql.adaptive.enabled" -> "true", "spark.sql.autoBroadcastJoinThreshold" -> "-1")
+    ) {
+      create("nnc_once_mv", query)
+      OpenIvmCostCountBus.drain(spark.sparkContext)
+    }
+    DeclaredInsertPreparation.calls.get() should be > 0
+    val reads = DeclaredInsertPreparation.scans.asScala.map { case (name, count) => name -> count.value }.toMap
+    reads shouldBe Map("nnc_once_left" -> 1000L, "nnc_once_right" -> 200L)
+    assertMvCorrect("nnc_once_mv", query)
+    sql("INSERT INTO nnc_once_left VALUES ('1001', 1)")
+    refreshMv("nnc_once_mv")
+    assertMvCorrect("nnc_once_mv", query)
   }
 
   it("names the NULL column of a UNION over materialized views, and publishes nothing until the row is removed") {
