@@ -130,6 +130,22 @@ class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-disco
     }
   }
 
+  Seq(false, true).foreach { parquet =>
+    it(s"creates over its own backing folder without Delta history (contains Parquet: $parquet)") {
+      val view     = s"mcd_backed_$parquet"
+      val src      = s"mcd_backed_src_$parquet"
+      val location = new Path(s"$warehouseDir/Tables/${view}__ivm_data")
+      if (parquet) sql("SELECT 99 AS k").write.parquet(location.toString)
+      else location.getFileSystem(spark.sessionState.newHadoopConf()).mkdirs(location) shouldBe true
+      sql(s"CREATE TABLE $src (k INT, v INT) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1, 4), (1, 6), (2, 7)")
+      val body = s"SELECT k, AVG(v) AS mean FROM $src GROUP BY k"
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+      spark.catalog.tableExists(s"${view}__ivm_data") shouldBe true
+      assertMvCorrect(view, body)
+    }
+  }
+
   it("refuses an occupied opaque destination before the staged data write") {
     val view = "mcd_opaque"
     val src  = "mcd_opaque_src"

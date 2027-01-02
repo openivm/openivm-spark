@@ -3025,7 +3025,9 @@ is under `Files`; for an absent external destination it is under the work root.
 A stop before promotion leaves no partial table at the public name. Repeat CREATE to
 load a fresh input cut. A stop after promotion uses the existing committed-load checks.
 This does not authorize recovery of historical unlogged Parquet: if a previous
-attempt left files but its Delta history is missing, CREATE still refuses.
+attempt of a view stored directly under its public name left files but its Delta
+history is missing, CREATE still refuses. A separate backing folder without Delta
+history is OpenIVM's own: CREATE clears it and loads there.
 
 For an unregistered direct CDF table with required columns and only empty Delta log
 directories, repeat `CREATE MATERIALIZED VIEW IF NOT EXISTS`. CREATE verifies the
