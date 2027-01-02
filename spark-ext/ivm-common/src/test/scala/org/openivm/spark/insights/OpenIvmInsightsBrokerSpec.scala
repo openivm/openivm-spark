@@ -603,6 +603,41 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
       }
     }
 
+    it("does not credit a queued job to a later generation after END times out") {
+      val sc     = spark.sparkContext
+      val resume = new CountDownLatch(1)
+      val stalled = new SparkListener {
+        override def onJobEnd(event: SparkListenerJobEnd): Unit = {
+          resume.await(30, TimeUnit.SECONDS)
+          ()
+        }
+      }
+      def terminal() = {
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+        def page  = OpenIvmInsightsBroker.page(spark, "late-reuse", 0L, 100)
+        while (!page.status.terminal && System.nanoTime() < until) Thread.sleep(20)
+        val result = page
+        result.status.terminal shouldBe true
+        result
+      }
+      sc.addSparkListener(stalled)
+      try {
+        begin("late-reuse")
+        (1 to 2).foreach(_ => sc.parallelize(Seq(1), 1).count() shouldBe 1L)
+        OpenIvmInsightsBroker.end(spark, "late-reuse", succeeded = true)
+        terminal()
+        OpenIvmInsightsBroker.release(spark, "late-reuse")
+        begin("late-reuse")
+        resume.countDown()
+        OpenIvmInsightsBroker.end(spark, "late-reuse", succeeded = true)
+        val event = terminal().events.find(_.code == OpenIvmInsightsContract.Code.RegularSparkCompleted).get
+        mapper.readTree(event.detailsJson.get).path(DetailField.Metrics).isMissingNode shouldBe true
+      } finally {
+        resume.countDown()
+        sc.removeSparkListener(stalled)
+      }
+    }
+
     it("emits R3 with safe failure identity and no exception-message leakage") {
       val requestId = "regular-spark-failure"
       val secret    = "secret-r3-message"
