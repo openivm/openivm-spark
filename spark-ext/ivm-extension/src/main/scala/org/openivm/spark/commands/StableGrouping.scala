@@ -36,16 +36,24 @@ private[commands] object StableGrouping {
     * of floating-point values, or on staged rows that may (#842).
     */
   def varies(rows: DataFrame): Boolean =
-    varying(InlineCTE(alwaysInline = true)(rows.queryExecution.analyzed), DetachedRows.fixed).nonEmpty
+    varying(
+      InlineCTE(alwaysInline = true)(rows.queryExecution.analyzed),
+      DetachedRows.fixed,
+      DetachedRows.varying
+    ).nonEmpty
 
   // The attributes that depend on a sum of floating-point values. Staged rows no longer tell how they were computed,
   // unless they are `fixed`.
-  private def varying(plan: LogicalPlan, fixed: RDD[_] => Boolean = _ => false): Set[ExprId] = {
+  private def varying(
+      plan: LogicalPlan,
+      fixed: RDD[_] => Boolean = _ => false,
+      varied: RDD[_] => Boolean = _ => false
+  ): Set[ExprId] = {
     val found = mutable.Set.empty[ExprId]
     def moves(e: Expression): Boolean = e.exists {
       case a: AggregateExpression if RepairLimit.addsFloats(a.aggregateFunction) => true
       case s: SubqueryExpression =>
-        val inner = varying(s.plan, fixed)
+        val inner = varying(s.plan, fixed, varied)
         s.plan.output.exists(a => inner(a.exprId))
       case a: Attribute => found(a.exprId)
       case _            => false
@@ -53,7 +61,7 @@ private[commands] object StableGrouping {
     plan.foreachUp { node =>
       node match {
         case staged: LogicalRDD if !fixed(staged.rdd) =>
-          found ++= staged.output.filter(a => RepairLimit.floating(a.dataType)).map(_.exprId)
+          found ++= staged.output.filter(a => varied(staged.rdd) || RepairLimit.floating(a.dataType)).map(_.exprId)
         case union: Union =>
           found ++= union.output.indices
             .filter(i => union.children.exists(child => found(child.output(i).exprId)))
