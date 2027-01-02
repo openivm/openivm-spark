@@ -231,6 +231,11 @@ private[commands] object RepairLimit {
   // Comparing more stored rows than this can take longer than a repair, and spill more than the executors hold.
   val MaxComparedBytes: Long = 64L * 1024 * 1024 * 1024
 
+  private val StoresView = """(?i)\bCREATE\s+TABLE\s+[^\s;]*openivm_current_""".r.unanchored
+
+  /** Whether the compiled `program` stores the whole new view to find its changes, as for a DISTINCT below a join. */
+  def computesView(program: String): Boolean = StoresView.findFirstIn(program).nonEmpty
+
   /** The expected costs of a view to compute whole instead of looking for the keys to repair. A `compiled` program
     * often only appends its changes, so a computation follows only one that took longer.
     */

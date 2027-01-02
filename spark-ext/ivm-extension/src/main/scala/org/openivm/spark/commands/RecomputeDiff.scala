@@ -363,9 +363,16 @@ private[commands] object RecomputeDiff {
               WriteSizing.mergeConf(spark, spark.read.format("delta").load(location), sourceBytes)
             ) {
               if (
-                targetScope.nonEmpty || !LocatedReplace.mixed(location, shrunk.drop(Delete), deleted, count, None)(_ =>
-                  appended
-                )
+                targetScope.nonEmpty || !LocatedReplace.mixed(
+                  location,
+                  shrunk.drop(Delete),
+                  deleted,
+                  count,
+                  None,
+                  Some(total(2) -> count),
+                  // Computed again after the loss of an executor, other sums can round differently, and as many.
+                  repeatable = !mayBeRounding(cached, schema)
+                )(_ => appended)
               )
                 TempViewSql
                   .execute(
