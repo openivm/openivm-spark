@@ -6,11 +6,7 @@ import org.apache.spark.sql.catalyst.expressions.{And, GreaterThan, Literal, Ran
 import org.apache.spark.sql.catalyst.plans.physical.UnknownPartitioning
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
-import org.apache.spark.sql.execution.joins.{
-  BalancedJoinInputExec,
-  BroadcastNestedLoopJoinExec,
-  CartesianProductExec
-}
+import org.apache.spark.sql.execution.joins.{BalancedJoinInputExec, BroadcastNestedLoopJoinExec, CartesianProductExec}
 import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common.FeatureGate
@@ -28,7 +24,7 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
     "spark.sql.files.maxPartitionBytes"             -> "131072",
     "spark.sql.files.openCostInBytes"               -> "0",
     "spark.databricks.delta.stats.collect"          -> "true",
-    FeatureGate.TextScanGuardEnabledKey            -> "false"
+    FeatureGate.TextScanGuardEnabledKey             -> "false"
   )
 
   private val rowCount = 1310720L
@@ -39,10 +35,12 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
 
   override def beforeAll(): Unit = {
     super.beforeAll()
-    val source = spark.range(0L, rowCount, 1L, 1).selectExpr(
-      "CAST(CASE WHEN id % 16 < 2 THEN NULL ELSE id DIV 2 END AS INT) AS k",
-      "CAST(CASE WHEN id % 32 < 4 THEN NULL ELSE (id DIV 2) % 7 END AS INT) AS payload"
-    )
+    val source = spark
+      .range(0L, rowCount, 1L, 1)
+      .selectExpr(
+        "CAST(CASE WHEN id % 16 < 2 THEN NULL ELSE id DIV 2 END AS INT) AS k",
+        "CAST(CASE WHEN id % 32 < 4 THEN NULL ELSE (id DIV 2) % 7 END AS INT) AS payload"
+      )
     // A single large row group makes nominal file splits a poor measure of runnable work.
     source.write.format("delta").option("parquet.block.size", "134217728").saveAsTable(skewed)
     source.write.format("delta").option("parquet.block.size", "1048576").saveAsTable(balanced)
@@ -66,7 +64,7 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
   private def nodes(plan: SparkPlan): Seq[SparkPlan] = plan +: (plan match {
     case adaptive: AdaptiveSparkPlanExec => nodes(adaptive.executedPlan)
     case stage: QueryStageExec           => nodes(stage.plan)
-    case other                          => other.children.flatMap(nodes)
+    case other                           => other.children.flatMap(nodes)
   })
 
   private def wrappers(plan: SparkPlan): Seq[BalancedJoinInputExec] =
@@ -97,19 +95,24 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
   private def materialized[A](rows: DataFrame)(body: (DataFrame, Seq[Long], SparkPlan) => A): A = {
     // Cache the RDD, not the logical query: Spark's shared SQL cache would let the owned query reuse the baseline.
     val schema = rows.schema
-    val rdd = rows.queryExecution.toRdd.mapPartitions { input =>
-      val toRow = CatalystTypeConverters.createToScalaConverter(schema)
-      input.map(row => toRow(row).asInstanceOf[Row])
-    }.persist(StorageLevel.MEMORY_AND_DISK)
+    val rdd = rows.queryExecution.toRdd
+      .mapPartitions { input =>
+        val toRow = CatalystTypeConverters.createToScalaConverter(schema)
+        input.map(row => toRow(row).asInstanceOf[Row])
+      }
+      .persist(StorageLevel.MEMORY_AND_DISK)
     try {
-      val counts = rdd.mapPartitions { input =>
-        var count = 0L
-        while (input.hasNext) {
-          input.next()
-          count += 1L
+      val counts = rdd
+        .mapPartitions { input =>
+          var count = 0L
+          while (input.hasNext) {
+            input.next()
+            count += 1L
+          }
+          Iterator.single(count)
         }
-        Iterator.single(count)
-      }.collect().toSeq
+        .collect()
+        .toSeq
       body(spark.createDataFrame(rdd, schema), counts, rows.queryExecution.executedPlan)
     } finally rdd.unpersist(blocking = true)
   }
@@ -206,7 +209,7 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
   it("keeps user-session, feature-disabled and nondeterministic joins on native unbalanced inputs") {
     Seq(
       Map(FeatureGate.TextScanGuardScopeKey -> "false"),
-      Map(FeatureGate.EnabledKey -> "false")
+      Map(FeatureGate.EnabledKey            -> "false")
     ).foreach { settings =>
       withClue(s"$settings: ") {
         check(cartesian(), settings) { (_, before, after, plan) =>

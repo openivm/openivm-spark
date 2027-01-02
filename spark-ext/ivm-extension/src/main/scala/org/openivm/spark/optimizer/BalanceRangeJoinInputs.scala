@@ -16,31 +16,27 @@ import org.apache.spark.sql.execution.{
   WholeStageCodegenExec
 }
 import org.apache.spark.sql.execution.exchange.{EnsureRequirements, ValidateRequirements}
-import org.apache.spark.sql.execution.joins.{
-  BalancedJoinInputExec,
-  BroadcastNestedLoopJoinExec,
-  CartesianProductExec
-}
+import org.apache.spark.sql.execution.joins.{BalancedJoinInputExec, BroadcastNestedLoopJoinExec, CartesianProductExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.openivm.spark.common.FeatureGate
 
 /** Balance a large, concentrated scan only inside the engine's own batch statements. */
 final class BalanceRangeJoinInputs(session: SparkSession) extends Rule[SparkPlan] {
   private def scan(plan: SparkPlan): Option[FileSourceScanExec] = plan match {
-    case file: FileSourceScanExec                         => Some(file)
+    case file: FileSourceScanExec                                => Some(file)
     case p: ProjectExec if p.expressions.forall(_.deterministic) => scan(p.child)
-    case f: FilterExec if f.condition.deterministic        => scan(f.child)
-    case c: ColumnarToRowExec                             => scan(c.child)
-    case a: InputAdapter                                 => scan(a.child)
-    case w: WholeStageCodegenExec                         => scan(w.child)
-    case _                                               => None
+    case f: FilterExec if f.condition.deterministic              => scan(f.child)
+    case c: ColumnarToRowExec                                    => scan(c.child)
+    case a: InputAdapter                                         => scan(a.child)
+    case w: WholeStageCodegenExec                                => scan(w.child)
+    case _                                                       => None
   }
 
   private def candidate(plan: SparkPlan, cores: Int): Boolean =
     scan(plan).exists { scan =>
       scan.relation.location match {
         case index: TahoeFileIndex =>
-          val files = index.matchingFiles(scan.partitionFilters, scan.dataFilters)
+          val files  = index.matchingFiles(scan.partitionFilters, scan.dataFilters)
           val counts = files.map(_.numLogicalRecords)
           if (counts.isEmpty || counts.exists(_.isEmpty)) false
           else {
@@ -55,13 +51,13 @@ final class BalanceRangeJoinInputs(session: SparkSession) extends Rule[SparkPlan
   private def single(plan: SparkPlan): Boolean =
     plan.outputPartitioning.numPartitions == 1 || (plan match {
       case local: LocalTableScanExec => local.rows.size <= 1
-      case p: ProjectExec           => single(p.child)
-      case f: FilterExec            => single(f.child)
+      case p: ProjectExec            => single(p.child)
+      case f: FilterExec             => single(f.child)
       case j: BroadcastNestedLoopJoinExec =>
         (j.joinType, j.buildSide) match {
           case (_: InnerLike, BuildRight) => single(j.left)
           case (_: InnerLike, BuildLeft)  => single(j.right)
-          case _                         => false
+          case _                          => false
         }
       case _ => false
     })
@@ -85,8 +81,8 @@ final class BalanceRangeJoinInputs(session: SparkSession) extends Rule[SparkPlan
       case join: BroadcastNestedLoopJoinExec
           if join.getClass == classOf[BroadcastNestedLoopJoinExec] && join.condition.forall(_.deterministic) =>
         (join.joinType, join.buildSide) match {
-          case (_: InnerLike, BuildRight) | (LeftOuter, BuildRight) | (LeftSemi, BuildRight) |
-              (LeftAnti, BuildRight) | (_: ExistenceJoin, BuildRight) =>
+          case (_: InnerLike, BuildRight) | (LeftOuter, BuildRight) | (LeftSemi, BuildRight) | (LeftAnti, BuildRight) |
+              (_: ExistenceJoin, BuildRight) =>
             join.copy(left = balanced(join.left))
           case (_: InnerLike, BuildLeft) | (RightOuter, BuildLeft) =>
             join.copy(right = balanced(join.right))

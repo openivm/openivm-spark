@@ -10,9 +10,9 @@ import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 
 /** Split rows, not file ranges: a large Parquet row group can leave most file-split tasks empty. */
 case class BalancedJoinInputExec(child: SparkPlan, maxPartitions: Int) extends UnaryExecNode {
-  override def output: Seq[Attribute] = child.output
+  override def output: Seq[Attribute]           = child.output
   override def outputPartitioning: Partitioning = UnknownPartitioning(0)
-  override def outputOrdering: Seq[SortOrder] = Nil
+  override def outputOrdering: Seq[SortOrder]   = Nil
   override lazy val metrics: Map[String, SQLMetric] = Map(
     "profiledRows"       -> SQLMetrics.createMetric(sparkContext, "input rows measured"),
     "largestPartition"   -> SQLMetrics.createMetric(sparkContext, "largest measured input partition"),
