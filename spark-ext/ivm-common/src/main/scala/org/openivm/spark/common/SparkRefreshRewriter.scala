@@ -3781,7 +3781,12 @@ object SparkRefreshRewriter {
     val code = sql.toCharArray
     var i    = 0
     while (i < sql.length) {
-      val end = opaqueSqlTokenEnd(sql, i)
+      val literal = i + NativeSparkLiteralMarker.length
+      val marked = literal < sql.length && sql.charAt(literal) == '\'' &&
+        sql.startsWith(NativeSparkLiteralMarker, i)
+      val end =
+        if (marked) skipDelimited(sql, literal, '\'', backslashEscapes = true)
+        else opaqueSqlTokenEnd(sql, i)
       if (end < 0) i += 1
       else {
         val close = if (end - 1 > i && sql.charAt(end - 1) == sql.charAt(i)) end - 1 else end
@@ -6534,14 +6539,20 @@ object SparkRefreshRewriter {
     ("(?is)\\bEXISTS\\s*\\(\\s*SELECT\\s+1\\s+FROM\\s+openivm_affected\\s+WHERE\\s+" +
       "_k\\s*<=>\\s*openivm_left_key\\s+OR\\s+_k\\s*<=>\\s*openivm_right_key\\s*\\)").r
 
-  private[common] def splitFullOuterKeyProbe(stmt: String): String =
-    FullOuterKeyProbe.replaceAllIn(
+  private[common] def splitFullOuterKeyProbe(stmt: String): String = {
+    if (FullOuterKeyProbe.findFirstIn(stmt).isEmpty) return stmt
+    val code = sqlCodeMask(stmt)
+    FullOuterKeyProbe.replaceSomeIn(
       stmt,
-      java.util.regex.Matcher.quoteReplacement(
-        "(EXISTS (SELECT 1 FROM openivm_affected WHERE _k <=> openivm_left_key) OR " +
-          "EXISTS (SELECT 1 FROM openivm_affected WHERE _k <=> openivm_right_key))"
-      )
+      m =>
+        if (code.regionMatches(m.start, stmt, m.start, m.end - m.start))
+          Some(
+            "(EXISTS (SELECT 1 FROM openivm_affected WHERE _k <=> openivm_left_key) OR " +
+              "EXISTS (SELECT 1 FROM openivm_affected WHERE _k <=> openivm_right_key))"
+          )
+        else None
     )
+  }
 
   /** Rewrites a recompute-INSERT MERGE whose source body filters via
     * `WHERE EXISTS (SELECT 1 FROM <ref> _d WHERE _d.<col> IS NOT DISTINCT FROM

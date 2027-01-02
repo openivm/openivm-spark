@@ -8,7 +8,7 @@ import org.apache.spark.sql.delta.actions.{Action, AddCDCFile}
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{col, lit, min, row_number, struct}
+import org.apache.spark.sql.functions.{col, lit, min, row_number, struct, sum, when}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.openivm.spark.analyzer.WindowChangeFiles
@@ -102,19 +102,25 @@ private[commands] object PublishedChanges {
     }
     val head        = txn.snapshot
     lazy val stored = padStored(txn, LocatedReplace.read(spark, head.deltaLog.dataPath.toString, head))
-    val signed =
-      if (previous < 0L || meta.backingViewSuffix.nonEmpty || !CDCReader.isCDCEnabledOnTable(source.metadata, spark))
-        difference(rows, stored)
-      else {
-        val feed    = CollectedChangeFeed.read(spark, meta.location, previous + 1L, source, byteExact = true)
-        val visible = meta.properties.get("_ivm_having_pred").fold(feed)(p => feed.where(p))
-        MvProjectionSource
-          .project(visible, schema, Seq("_change_type"), PublicOutputNames.of(meta.properties))
-          .withColumn(SignColumn, NetProjection.changeWeight)
-          .drop("_change_type")
+    if (previous < 0L || meta.backingViewSuffix.nonEmpty || !CDCReader.isCDCEnabledOnTable(source.metadata, spark))
+      reconcile(spark, txn, schema, stored, difference(rows, stored), explicitCdf = false, exactFeed = exactFeed)
+    else {
+      val feed    = CollectedChangeFeed.read(spark, meta.location, previous + 1L, source, byteExact = true)
+      val visible = meta.properties.get("_ivm_having_pred").fold(feed)(p => feed.where(p))
+      val signed = MvProjectionSource
+        .project(visible, schema, Seq("_change_type"), PublicOutputNames.of(meta.properties))
+        .withColumn(SignColumn, NetProjection.changeWeight)
+        .drop("_change_type")
+      try reconcile(spark, txn, schema, stored, signed, explicitCdf = false, exactFeed = exactFeed)
+      catch {
+        // Older publishers could normalize malformed UTF-8. Reconcile the actual stored copies at this cut.
+        case _: MissingPublishedCopies =>
+          reconcile(spark, txn, schema, stored, difference(rows, stored), explicitCdf = false, exactFeed = true)
       }
-    reconcile(spark, txn, schema, stored, signed, explicitCdf = false, exactFeed = exactFeed)
+    }
   }
+
+  private final class MissingPublishedCopies extends IllegalArgumentException("Published row multiplicity changed")
 
   private def reconcile(
       spark: SparkSession,
@@ -130,7 +136,8 @@ private[commands] object PublishedChanges {
       if (explicitCdf) txn.writeFiles(data) else PublishedTable.write(txn, data)
     val net = NetProjection.cacheWithAdaptivePartitioning(NetProjection.consolidated(signed))
     try {
-      val stats = net.agg(min(col(SignColumn))).head()
+      val sign  = col(SignColumn)
+      val stats = net.agg(min(sign), sum(when(sign < 0, -sign))).head()
       if (stats.isNullAt(0)) Nil
       else if (stats.getLong(0) > 0) write(NetProjection.expand(net))
       else {
@@ -161,19 +168,13 @@ private[commands] object PublishedChanges {
         def dataActions: Seq[Action] = {
           val (retired, replacement) = if (vectors) {
             val (actions, deleted, _) = LocatedReplace.retire(spark, head.deltaLog, txn, files, selected)
-            require(
-              deleted == removed.agg(org.apache.spark.sql.functions.sum("copies")).head().getLong(0),
-              "Published row multiplicity changed"
-            )
+            if (deleted != stats.getLong(1)) throw new MissingPublishedCopies
             actions -> NetProjection.expand(net.filter(col(SignColumn) > 0))
           } else {
             // Without deletion vectors, rewrite only files holding the requested copies, not the whole table.
-            val paths = selected
-              .select(File)
-              .distinct()
-              .collect()
-              .map(r => new Path(java.net.URI.create(r.getString(0))).toUri.getPath)
-              .toSet
+            val counts = selected.groupBy(col(File)).count().collect()
+            if (counts.iterator.map(_.getLong(1)).sum != stats.getLong(1)) throw new MissingPublishedCopies
+            val paths = counts.iterator.map(r => new Path(java.net.URI.create(r.getString(0))).toUri.getPath).toSet
             val touched = files.filter(f =>
               paths(new Path(head.deltaLog.dataPath, new Path(java.net.URI.create(f.path))).toUri.getPath)
             )
@@ -198,7 +199,6 @@ private[commands] object PublishedChanges {
         }
         if (!explicitCdf) dataActions
         else {
-          val sign    = col(SignColumn)
           val inserts = NetProjection.expand(net.filter(sign > 0)).withColumn("_change_type", lit("insert"))
           val deletes = NetProjection
             .expand(net.filter(sign < 0).withColumn(SignColumn, -sign))
