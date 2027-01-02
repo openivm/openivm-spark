@@ -4549,6 +4549,10 @@ enabled and the session has no explicit auto-compaction override. Sessions
 with a OneLake default filesystem or warehouse keep their native counter
 management; the refresh candidate-size ceiling still applies.
 
+CREATE and REFRESH use the application-level
+`spark.sql.adaptive.coalescePartitions.enabled` value (default `true`) in their
+private sessions, without inheriting temporary caller changes during a write.
+
 On cluster and local masters, projection appends and staged window replacements
 use estimated or measured bytes to limit the number of writers. The target is
 `spark.databricks.delta.autoCompact.maxFileSize`. This does not require Spark
