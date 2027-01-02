@@ -9,10 +9,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   */
 class RemoteCallBudgetSpec extends IvmParitySpecBase("remote-call-budget") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
-    RemoteCallCounts.conf ++ Map(
-      FeatureGate.ProfileRefreshKey        -> "true",
-      FeatureGate.StateSyncAsyncEnabledKey -> "false"
-    )
+    RemoteCallBudgetFixture.conf
 
   /** The steps before a refresh reads its inputs. */
   private val Admission = Set(
@@ -24,11 +21,6 @@ class RemoteCallBudgetSpec extends IvmParitySpecBase("remote-call-budget") with 
     "upstream_publication_check"
   )
 
-  private def calls(steps: Map[String, (Int, Int)], group: Set[String]): (Int, Int) =
-    steps.collect { case (step, counts) if group(step) => counts }.foldLeft((0, 0)) { case ((l, p), (a, b)) =>
-      (l + a, p + b)
-    }
-
   it("makes a bounded number of lookups and plans at the start of a refresh with nothing to do") {
     FabricLakehouseCatalog.schema(spark, "rcb")
     sql("CREATE TABLE rcb.rcb_src (k INT, v BIGINT) USING DELTA")
@@ -37,7 +29,7 @@ class RemoteCallBudgetSpec extends IvmParitySpecBase("remote-call-budget") with 
     sql("REFRESH MATERIALIZED VIEW rcb.rcb_mv")
     val (_, events)      = RemoteCallCounts.during(sql("REFRESH MATERIALIZED VIEW rcb.rcb_mv"))
     val steps            = RemoteCallCounts.bySteps(events, RefreshProfileCatalog.scanAll(spark), "rcb_mv")
-    val (lookups, plans) = calls(steps, Admission)
+    val (lookups, plans) = RemoteCallBudgetFixture.calls(steps, Admission)
     val threads          = events.groupBy(_.thread).map { case (t, es) => s"$t=${es.size}" }.mkString(", ")
     withClue(
       s"admission lookups=$lookups plans=$plans; by step ${steps.toSeq.sortBy(_._1).mkString(", ")}; " +
@@ -47,6 +39,11 @@ class RemoteCallBudgetSpec extends IvmParitySpecBase("remote-call-budget") with 
       plans should be <= 5
     }
   }
+}
+
+class PublicationRemoteCallBudgetSpec extends IvmParitySpecBase("publication-remote-call-budget") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] =
+    RemoteCallBudgetFixture.conf
 
   it("bounds the post-query calls of an unchanged source-free publication") {
     val session = spark.newSession()
@@ -68,7 +65,7 @@ class RemoteCallBudgetSpec extends IvmParitySpecBase("remote-call-budget") with 
     val afterQuery =
       Set("gc_prepare", "state_backup", "state_backup_enqueue", "gc_collect", "after_query_span", "(end)") ++
         steps.keySet.filter(_.startsWith("publish"))
-    val (lookups, plans) = calls(steps, afterQuery)
+    val (lookups, plans) = RemoteCallBudgetFixture.calls(steps, afterQuery)
     withClue(s"publication lookups=$lookups plans=$plans; by step ${steps.toSeq.sortBy(_._1).mkString(", ")}; ") {
       lookups should be > 0
       lookups should be <= 5
@@ -79,4 +76,17 @@ class RemoteCallBudgetSpec extends IvmParitySpecBase("remote-call-budget") with 
     actual.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(actual).count() shouldBe 0L
   }
+}
+
+private object RemoteCallBudgetFixture {
+  val conf: Map[String, String] =
+    RemoteCallCounts.conf ++ Map(
+      FeatureGate.ProfileRefreshKey        -> "true",
+      FeatureGate.StateSyncAsyncEnabledKey -> "false"
+    )
+
+  def calls(steps: Map[String, (Int, Int)], group: Set[String]): (Int, Int) =
+    steps.collect { case (step, counts) if group(step) => counts }.foldLeft((0, 0)) { case ((l, p), (a, b)) =>
+      (l + a, p + b)
+    }
 }
