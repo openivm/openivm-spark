@@ -64,7 +64,23 @@ private[commands] object UnpublishedRefreshDriver {
       change: String = "append"
   ) {
     def args: Seq[String] =
-      Seq[Any](prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate, limited, logInput, change)
+      Seq[Any](
+        prefix,
+        mode,
+        cut,
+        policy,
+        sync,
+        scenario,
+        catalog,
+        seal,
+        window,
+        lease,
+        full,
+        aggregate,
+        limited,
+        logInput,
+        change
+      )
         .map(_.toString)
   }
 
@@ -304,7 +320,7 @@ private[commands] object UnpublishedRefreshDriver {
         case "update"    => sql(s"UPDATE $labels SET label = 'y' WHERE label = 'x'")
         case "delete"    => sql(s"DELETE FROM $labels WHERE label = 'x'")
         case "overwrite" => sql(s"INSERT OVERWRITE TABLE $labels VALUES (1, 'reset'), (2, 'new')")
-        case other      => throw new IllegalArgumentException(s"Unknown source change: $other")
+        case other       => throw new IllegalArgumentException(s"Unknown source change: $other")
       }
       if (c.sync) OpenIvmStateSync.backupNow(spark)
       def stop(): Unit                  = Runtime.getRuntime.halt(73)
@@ -592,7 +608,23 @@ abstract class UnpublishedRefreshCrashBase extends AnyFunSpec with Matchers {
       change: String = "append"
   ): Unit = {
     val c = UnpublishedRefreshDriver
-      .Case(prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate, limited, logInput, change)
+      .Case(
+        prefix,
+        mode,
+        cut,
+        policy,
+        sync,
+        scenario,
+        catalog,
+        seal,
+        window,
+        lease,
+        full,
+        aggregate,
+        limited,
+        logInput,
+        change
+      )
     val root = Paths.get("target").toAbsolutePath.resolve(s"$prefix-${UUID.randomUUID().toString.take(8)}")
     Files.createDirectories(root)
     for ((phase, exit) <- Seq("crash" -> 73, "recover" -> 0)) {
