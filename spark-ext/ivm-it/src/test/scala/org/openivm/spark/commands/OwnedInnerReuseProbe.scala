@@ -123,11 +123,12 @@ class OwnedInnerReuseProbe extends IvmParitySpecBase("owned-inner-reuse-probe") 
     val captured = cut.initialRows(spark, analyzed)
     initial.exceptAll(captured).count() shouldBe 0L
     captured.exceptAll(initial).count() shouldBe 0L
-    val result   = refreshChild(meta)
-    val actual   = spark.read.format("delta").option("versionAsOf", result.meta.lastVersion).load(meta.location)
-    val expected = spark.sql(text)
+    refreshMv(name.table)
+    val refreshed = MvCatalog.lookup(spark, name).get
+    val actual    = spark.read.format("delta").option("versionAsOf", refreshed.lastVersion).load(meta.location)
+    val expected  = spark.sql(text)
     actual.select("k", "lo", "hi").exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(actual.select("k", "lo", "hi")).count() shouldBe 0L
-    result.meta.lastVersion should be > meta.lastVersion
+    refreshed.lastVersion should be > meta.lastVersion
   }
 }

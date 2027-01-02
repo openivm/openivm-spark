@@ -5106,7 +5106,9 @@ case class CreateMaterializedViewCommand(
     refreshExisting: Option[Boolean] = None,
     authoredQueryText: Option[String] = None,
     windowOrder: Option[StrictWindowBinding] = None,
-    private[commands] val ownedInputCut: Option[CdfCreateSnapshots.Captured] = None
+    private[commands] val ownedInputCut: Option[CdfCreateSnapshots.Captured] = None,
+    private[commands] val ownedOwner: Option[OwnedInnerView.Owner] = None,
+    private[commands] val ownedBinding: Option[OwnedInnerView.Binding] = None
 ) extends LeafRunnableCommand {
 
   override val output: Seq[Attribute] =
@@ -5144,9 +5146,15 @@ case class CreateMaterializedViewCommand(
       }
 
   private def statement(spark: SparkSession): Seq[Row] = {
+    require(ownedOwner.isEmpty || ownedBinding.isEmpty, "An owned child cannot also own a child")
+    require(
+      (ownedOwner.isEmpty && ownedBinding.isEmpty) || ownedInputCut.nonEmpty,
+      "Owned CREATE requires a captured input cut"
+    )
     ownedInputCut.foreach { cut =>
       require(
-        name.table.endsWith("__ivm_data") && refreshPolicy == RefreshPolicy.IncrementalStrict &&
+        (name.table.endsWith("__ivm_data") || ownedBinding.nonEmpty) &&
+          refreshPolicy == RefreshPolicy.IncrementalStrict &&
           !ifNotExists && !orReplace && replacing.isEmpty && refreshExisting.isEmpty &&
           sourceOptions.isEmpty && !inputDefaults && cut.readsOnlySnapshots && cut.sources.forall(_.tracked),
         "Owned child CREATE requires a fresh internal STRICT target and exact captured inputs"
@@ -5217,6 +5225,7 @@ case class CreateMaterializedViewCommand(
         normalized.startsWith(MvMetadata.WatermarkKeyPrefix) ||
         normalized == MvCommandHelper.CreateRecoveryWatermarksMarker || normalized.startsWith("_ivm_replace_") ||
         normalized == MaterializedViewReplacement.AuthoredQueryKey ||
+        normalized == OwnedInnerView.Property || normalized == OwnedInnerView.OwnerProperty ||
         normalized == BoundRestatement.Property || ReaderReplacement.reserved(normalized) ||
         normalized == MaterializedViewReplacement.InputBindings || normalized == MvCommandHelper.InterceptLoadKey
       },
@@ -7448,11 +7457,14 @@ case class CreateMaterializedViewCommand(
       .filter(_ => recoveredLoad.isEmpty || recordedAuthored.nonEmpty)
       .map(MaterializedViewReplacement.AuthoredQueryKey -> _)
       .toMap
+    val ownedProperties = ownedOwner.toSeq.flatMap(_.properties).toMap ++ ownedBinding.toSeq.flatMap(_.properties)
+    val featureLevel =
+      if (ownedProperties.nonEmpty) OwnedInnerView.FeatureLevel else MaterializedViewLifecycle.FeatureLevel
     val allProps =
       authored ++ MvCreationNamespace.properties(
         spark
       ) ++ userProps ++ baseProps ++ countProp ++ havingProp ++ backingViewProp ++
-        windowOrderProperties ++
+        windowOrderProperties ++ ownedProperties ++
         clusterColsProp ++ cascadeDeltaProps ++
         queryShapeProps ++ classificationProps ++ timeTravelPinProps ++ pinIdentityProps ++ compiledProps ++
         watermarkProps ++ mvDependencyMapProps ++ groupedWindowPlan.toSeq.flatMap(_.properties) ++
@@ -7477,7 +7489,7 @@ case class CreateMaterializedViewCommand(
       location = dataLocation,
       createdAt = now,
       properties = allProps ++ StreamingDependencyWitness.sourceProperties(managedParents) +
-        (MaterializedViewLifecycle.FeatureLevelKey -> MaterializedViewLifecycle.FeatureLevel.toString)
+        (MaterializedViewLifecycle.FeatureLevelKey -> featureLevel.toString)
     )
     // The keys this definition proves, for the views that will read this one: they read the record instead of
     // proving the keys again from this definition and from those of the views it reads.
@@ -7543,7 +7555,9 @@ case class CreateMaterializedViewCommand(
     val requiredDataTableProps =
       authoredDigest.map(MaterializedViewReplacement.AuthoredQueryKey -> _).toMap ++ Map(
         CreateCommitReceipt.TokenKey -> createWriteToken
-      ) ++ wrapperGeneration ++ proofRequired ++
+      ) ++ ownedProperties ++
+        (if (ownedProperties.nonEmpty) Map(MaterializedViewLifecycle.FeatureLevelKey -> featureLevel.toString)
+         else Map.empty[String, String]) ++ wrapperGeneration ++ proofRequired ++
         windowOrderRecoveryProperties ++
         FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)).filterNot { case (key, _) =>
           key != "delta.enableChangeDataFeed" && namedProps.contains(key.toLowerCase(java.util.Locale.ROOT))
@@ -24533,10 +24547,11 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
 
   def requireFeatureLevel(meta: MvMetadata): Unit =
     meta.properties.get(FeatureLevelKey).foreach { recorded =>
-      if (!scala.util.Try(recorded.toInt).toOption.exists(level => level >= 0 && level <= FeatureLevel))
+      val supported = math.max(FeatureLevel, OwnedInnerView.FeatureLevel)
+      if (!scala.util.Try(recorded.toInt).toOption.exists(level => level >= 0 && level <= supported))
         throw new IllegalStateException(
           s"Materialized view ${MvCommandHelper.sqlIdent(meta.name)} requires OpenIVM feature level $recorded " +
-            s"(this JAR supports $FeatureLevel). Use the newer OpenIVM JAR, or DROP and CREATE the view."
+            s"(this JAR supports $supported). Use the newer OpenIVM JAR, or DROP and CREATE the view."
         )
     }
 

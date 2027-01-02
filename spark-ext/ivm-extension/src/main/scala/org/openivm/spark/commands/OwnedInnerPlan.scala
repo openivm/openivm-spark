@@ -30,7 +30,8 @@ private[commands] trait OwnedInnerPlan {
   final def createChild(
       spark: SparkSession,
       child: TableIdentifier,
-      cut: CdfCreateSnapshots.Captured
+      cut: CdfCreateSnapshots.Captured,
+      owner: Option[OwnedInnerView.Owner] = None
   ): MvMetadata = {
     require(cut.sources.contains(source), "Owned inner plan does not belong to the captured cut")
     val childCut = cut.snapshotsFor(Set(source.name))
@@ -43,7 +44,8 @@ private[commands] trait OwnedInnerPlan {
       originalQueryText = innerSql,
       refreshPolicy = RefreshPolicy.IncrementalStrict,
       inputDefaults = false,
-      ownedInputCut = Some(childCut)
+      ownedInputCut = Some(childCut),
+      ownedOwner = owner
     ).run(spark)
     MvCatalog.lookup(spark, child).getOrElse {
       throw new IllegalStateException("Owned inner CREATE did not publish its child metadata")
