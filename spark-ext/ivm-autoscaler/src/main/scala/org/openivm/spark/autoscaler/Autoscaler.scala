@@ -54,6 +54,7 @@ private[autoscaler] final class Autoscaler private (context: SparkContext, setti
   private final class State(val limits: ExecutorLimits, executorCores: Int, taskCores: Int) {
     val slots: Int    = (executorCores / taskCores).max(1)
     val bounds: Range = Range(settings.minimum, settings.maximum).within(Range(0, limits.configured.maximum))
+    val fixed: Range  = Range(limits.configured.minimum, settings.maximum).within(Range(0, limits.configured.maximum))
     val policy        = new AllocationPolicy(slots, bounds, limits.configured.minimum, settings)
     val log = new RunLog(
       context.applicationId,
@@ -116,11 +117,17 @@ private[autoscaler] final class Autoscaler private (context: SparkContext, setti
         case None =>
           end("the executor limits of this application can't change while it runs")
           None
+        case Some(limits) if settings.limitOnly && !limits.maximumMoves =>
+          end("the maximum of this application can't change while it runs")
+          None
         case Some(limits) =>
           val ready = new State(limits, cores, conf.getInt("spark.task.cpus", 1).max(1))
           logWarning(
-            s"OpenIVM's autoscaler moves Spark's executor limits between ${ready.bounds.minimum} and " +
-              s"${ready.bounds.maximum}${if (limits.maximumMoves) "" else " (only the minimum)"}. " +
+            (if (settings.limitOnly)
+               s"OpenIVM's autoscaler holds Spark at ${ready.fixed.maximum} executors at most, nothing else. "
+             else
+               s"OpenIVM's autoscaler moves Spark's executor limits between ${ready.bounds.minimum} and " +
+                 s"${ready.bounds.maximum}${if (limits.maximumMoves) "" else " (only the minimum)"}. ") +
               s"Run records: ${settings.history.getOrElse("none, so nothing is predicted")}."
           )
           Some(ready)
@@ -132,6 +139,16 @@ private[autoscaler] final class Autoscaler private (context: SparkContext, setti
     val nowMs = startedMs + at
     if (settings.failAfter.exists(_.toMillis <= at)) throw new IllegalStateException("failure requested by a test")
     ExecutorLimits.unseenEvents(context) match {
+      case _ if settings.limitOnly => // Holds, whatever the listener sees.
+        s.limits.set(s.fixed)
+        s.log.add(
+          at,
+          listener.demand(nowMs, settings.tasksPerSecond),
+          listener.startedJobs,
+          s.fixed,
+          s.limits.target,
+          0.0
+        )
       case None                                 => end("Spark dropped events it counts tasks by")
       case Some(unseen) if unseen > LaggingFrom => s.limits.set(s.limits.configured) // Blind until it has caught up.
       case Some(_) if !s.limits.oneProfile      => end("a job brought its own resource profile")
@@ -139,12 +156,11 @@ private[autoscaler] final class Autoscaler private (context: SparkContext, setti
         val now  = listener.demand(nowMs, settings.tasksPerSecond)
         val jobs = listener.startedJobs
         forecast.observe(at, jobs, now.cores)
-        val soon   = forecast.needed(at, settings.ahead, settings.lasting)
-        val again  = forecast.needed(at, settings.comeback, settings.step)
+        val next   = forecast.foreseen(at)
         val target = s.limits.target
-        val range  = s.policy.decide(at, now, soon, again, target)
+        val range  = s.policy.decide(at, now, next, target)
         s.limits.set(range)
-        s.log.add(at, now, jobs, range, target, soon.getOrElse(0.0))
+        s.log.add(at, now, jobs, range, target, next.fold(0.0)(_.soon))
         if (settings.deltaStates && at / 1000L % StatesEvery == 0L && now.executors > range.minimum.max(target))
           unprotectStates(s, nowMs)
         if (now.idleCached > 0 && at / 1000L % HoldersEvery == 0L) {
@@ -179,7 +195,10 @@ private[autoscaler] final class Autoscaler private (context: SparkContext, setti
     } catch { case NonFatal(error) => logInfo("OpenIVM's autoscaler couldn't reach its run records", error) }
   }
 
-  private def lookForStop(): Unit = history.foreach { records =>
+  // Its own, so that it doesn't wait for a connection the other one can't open.
+  private val stopHistory = settings.history.map(new RunHistory(_, context.hadoopConfiguration))
+
+  private def lookForStop(): Unit = stopHistory.foreach { records =>
     val found =
       try records.stopRequested()
       catch { case NonFatal(_) => false }

@@ -97,15 +97,22 @@ private[autoscaler] final class Forecast(earlier: Seq[RunRecord], settings: Sett
     while (accuracy.headOption.exists(_._1 <= atMs - TrustMs)) accuracy.dequeue()
   }
 
-  /** Task slots needed within `ahead` from `atMs` for at least as long as `lasting`. None where no earlier run says. */
-  def needed(atMs: Long, ahead: FiniteDuration, lasting: FiniteDuration): Option[Double] = synchronized {
+  /** What is needed from `atMs` on. None where no earlier run says. */
+  def foreseen(atMs: Long): Option[Foreseen] = synchronized {
     basis.filter(run => atMs <= UnmarkedMs || seen.exists { case (step, _) => run.marks.contains(step) }).map { run =>
-      val from  = position(run, atMs)
-      val first = (from / run.stepMs).toInt
-      val levels =
-        run.slots.slice(first, ((from + ahead.toMillis) / run.stepMs).toInt + 1).sorted(Ordering[Int].reverse)
-      val steps = (lasting.toMillis / run.stepMs).toInt.max(1)
-      if (levels.size < steps) 0.0 else levels(steps - 1) * trust
+      val from = position(run, atMs)
+      val sure = trust
+      // Needed for at least as long as `lasting`: a shorter need isn't worth an order.
+      def level(until: Long, lasting: FiniteDuration) = {
+        val slots = run.slots.slice((from / run.stepMs).toInt, (until / run.stepMs).toInt + 1)
+        val steps = (lasting.toMillis / run.stepMs).toInt.max(1)
+        if (slots.size < steps) 0.0 else slots.sorted(Ordering[Int].reverse)(steps - 1) * sure
+      }
+      Foreseen(
+        level(from + settings.ahead.toMillis, settings.lasting),
+        level(from + settings.comeback.toMillis, settings.step),
+        level(run.slots.size * run.stepMs, settings.step)
+      )
     }
   }
 

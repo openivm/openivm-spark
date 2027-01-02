@@ -24,9 +24,8 @@ class ForecastSpec extends AnyFunSpec with Matchers {
     marks = Map("first" -> Mark(0L, 0), "small" -> Mark(300000L, 10), "large" -> Mark(600000L, 20))
   )
 
-  private def ms(minute: Double): Long = (minute * 60000).toLong
-  private def soon(f: Forecast, minute: Double): Double =
-    f.needed(ms(minute), settings.ahead, settings.lasting).getOrElse(-1.0)
+  private def ms(minute: Double): Long                  = (minute * 60000).toLong
+  private def soon(f: Forecast, minute: Double): Double = f.foreseen(ms(minute)).fold(-1.0)(_.soon)
 
   private val Nothing = -1.0
 
@@ -47,6 +46,17 @@ class ForecastSpec extends AnyFunSpec with Matchers {
     soon(forecast, 8) shouldBe 1000.0
     forecast.observe(ms(20), 41, 10)
     soon(forecast, 20) shouldBe 0.0
+  }
+
+  it("sees what is needed again, and what at all until the end") {
+    val late     = run.copy(slots = IndexedSeq.fill(115)(10) ++ IndexedSeq.fill(5)(1000))
+    val forecast = reaching(small = 5, late)
+    forecast.observe(ms(6), 13, 10)
+    forecast.foreseen(ms(6)) shouldBe Some(Foreseen(soon = 10, again = 10, rest = 1000))
+    forecast.observe(ms(10), 21, 10)
+    forecast.foreseen(ms(10)) shouldBe Some(Foreseen(soon = 10, again = 1000, rest = 1000))
+    forecast.observe(ms(21), 41, 10)
+    forecast.foreseen(ms(21)).map(_.rest) shouldBe Some(0.0)
   }
 
   it("follows a run that is faster or slower than the recorded one") {

@@ -141,6 +141,23 @@ class AutoscalerSpec extends AnyFunSpec with Matchers with Eventually {
     }
   }
 
+  it("holds a fixed maximum and leaves the configured one to its readers") {
+    application(
+      "spark.openivm.autoscaler.enabled"      -> "true",
+      "spark.openivm.autoscaler.limitOnly"    -> "true",
+      "spark.openivm.autoscaler.maxExecutors" -> "2"
+    ) { spark =>
+      val job = new Thread(() => sleep(spark, tasks = 48, seconds = 2))
+      job.start()
+      eventually(executors(spark) shouldBe 2)
+      Thread.sleep(8000L)
+      executors(spark) shouldBe 2
+      spark.sparkContext.getConf.get("spark.dynamicAllocation.maxExecutors") shouldBe "4"
+      job.join()
+      eventually(executors(spark) shouldBe 1)
+    }
+  }
+
   it("orders executors before the application has run anything") {
     application() { spark =>
       ExecutorLimits.of(spark.sparkContext).get.set(Range(4, 4))

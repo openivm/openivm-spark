@@ -27,25 +27,24 @@ private[autoscaler] final class AllocationPolicy(slots: Int, bounds: Range, mini
   private var leftMs  = Option.empty[Long]
   private var unmetMs = Option.empty[Long]
 
-  /** @param soon   task slots needed until an executor ordered now could be there
-    * @param again  task slots needed until an executor that leaves now could be back
-    * @param target the executors Spark has on order or holds
-    *
-    * Both are None where no earlier run says: then Spark grows as it does by itself.
+  /** @param foreseen what the same pipeline needed next, None where no earlier run says: then Spark grows as it does by
+    *                 itself
+    * @param target   the executors Spark has on order or holds
     */
-  def decide(atMs: Long, now: Demand, soon: Option[Double], again: Option[Double], target: Int): Range = {
+  def decide(atMs: Long, now: Demand, foreseen: Option[Foreseen], target: Int): Range = {
     val have = now.executors.toDouble * slots
     // The executors that are there finish small work before new ones come.
     val worthwhile = now.coreSeconds > have * settings.arrival.toSeconds
     val wanted     = recent.add(atMs, if (worthwhile) now.cores else math.min(now.cores, have))
     val before     = earlier.add(atMs, now.cores)
-    val believe    = believed(atMs, now, (soon ++ again).foldLeft(0.0)(_ max _))
-    val kept       = executors((again.filter(_ => believe) ++ Seq(before)).max).min(now.executors)
-    val least      = if (again.isEmpty) minimum else 0
-    val low        = executors(soon.filter(_ => believe).getOrElse(0.0)).max(kept).max(least)
-    val high       = if (again.isEmpty) bounds.maximum else executors(wanted).max(low)
+    val ahead      = foreseen.filter(next => believed(atMs, now, next.soon.max(next.again)))
+    // What was needed once is often needed again, but not where the earlier run was past its last large step.
+    val kept = executors(ahead.fold(before)(next => next.again.max(before.min(next.rest * Unlike)))).min(now.executors)
+    val low  = executors(ahead.fold(0.0)(_.soon)).max(kept)
+    val high = if (foreseen.isEmpty) bounds.maximum else executors(wanted).max(low)
     current = Range(steady(current.minimum, low), steady(current.maximum, high)).within(bounds)
-    served(atMs, current, now.executors, target)
+    val range = served(atMs, current, now.executors, target)
+    if (foreseen.isEmpty) Range(current.minimum.max(minimum), bounds.maximum).within(bounds) else range
   }
 
   /** A prediction that hasn't come true for so long that executors would have left by themselves isn't used again until one
@@ -97,7 +96,18 @@ private[autoscaler] final class AllocationPolicy(slots: Int, bounds: Range, mini
   }
 }
 
+/** What an earlier run of the pipeline needed after it had got this far, in task slots.
+  *
+  * @param soon  until an executor ordered now could be there
+  * @param again until an executor that leaves now could be back
+  * @param rest  at any time until its end
+  */
+private[autoscaler] final case class Foreseen(soon: Double, again: Double, rest: Double)
+
 private object AllocationPolicy {
+
+  /** How many times more a run can still need than the earlier one did from here on. */
+  private val Unlike = 4
 
   /** More executors than there were at that time are on order. */
   private final case class Order(atMs: Long, executors: Int, patience: FiniteDuration)
