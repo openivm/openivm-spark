@@ -15,6 +15,9 @@ import scala.util.control.NonFatal
 
 private[commands] final case class CreateCommitReceipt(tableId: String, commits: Vector[String]) {
 
+  // The comma-separated SHA-256 hashes keep the existing single-commit intent encoding.
+  def publicationIdentity: String = commits.mkString(",")
+
   // Delta may synchronously cluster a CTAS before it returns. Only carry the load's proof through a complete
   // sequence of OPTIMIZE commits that preserve rows, metadata and protocol. A missing proof costs a check at refresh.
   def ctasRowsIntact(spark: SparkSession, path: String, version: Long): Boolean =

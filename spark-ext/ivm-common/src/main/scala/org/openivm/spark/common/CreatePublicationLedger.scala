@@ -22,13 +22,13 @@ private[spark] object CreatePublicationLedger {
 
   private def marker(location: String): Path = new Path(location, Marker)
 
-  private def intent(name: TableIdentifier, location: String, id: String, v0: String): Array[Byte] =
+  private def intent(name: TableIdentifier, location: String, id: String, commitChain: String): Array[Byte] =
     RocksDBCodec.compositeKey(
-      Seq("create-v1", RocksDbMvCatalogBackend.serializeName(name), location, id, v0).map(RocksDBCodec.utf8)
+      Seq("create-v1", RocksDbMvCatalogBackend.serializeName(name), location, id, commitChain).map(RocksDBCodec.utf8)
     )
 
-  def pending(spark: SparkSession, name: TableIdentifier, location: String, id: String, v0: String): Boolean = {
-    val expected = intent(name, location, id, v0)
+  def pending(spark: SparkSession, name: TableIdentifier, location: String, id: String, commitChain: String): Boolean = {
+    val expected = intent(name, location, id, commitChain)
     !FeatureGate.deltaCatalogEnabled(spark) &&
     OpenIvmRocksDBRegistry
       .read(spark, dbPath(spark), Set(Cf), cacheKey = None) { reader =>
@@ -49,8 +49,8 @@ private[spark] object CreatePublicationLedger {
       try out.write(RocksDBCodec.utf8(targetId))
       finally out.close()
     } else {
-      val value = first.fold(RocksDBCodec.utf8(location)) { case (name, v0) =>
-        val expected = intent(name, location, targetId, v0)
+      val value = first.fold(RocksDBCodec.utf8(location)) { case (name, commitChain) =>
+        val expected = intent(name, location, targetId, commitChain)
         RocksDbMvCatalogBackend.preparePublication(spark, name, expected)
         expected
       }
@@ -95,13 +95,13 @@ private[spark] object CreatePublicationLedger {
       name: TableIdentifier,
       location: String,
       targetId: String,
-      firstCommit: Option[String] = None
+      commitChain: Option[String] = None
   ): Unit =
-    firstCommit.filter(pending(spark, name, location, targetId, _)) match {
-      case Some(v0) =>
+    commitChain.filter(pending(spark, name, location, targetId, _)) match {
+      case Some(chain) =>
         // A pre-registration shard deliberately fails lookupReadOnly. Only this exact pair proves rollback is safe.
         forget(spark, location, targetId)
-        RocksDbMvCatalogBackend.withdrawPublication(spark, name, intent(name, location, targetId, v0))
+        RocksDbMvCatalogBackend.withdrawPublication(spark, name, intent(name, location, targetId, chain))
       case None =>
         if (
           !MvCatalog
