@@ -1,6 +1,5 @@
 package org.openivm.spark.commands
 
-import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{Alias, SubqueryExpression}
@@ -24,27 +23,20 @@ private[commands] object OwnedInnerAggregate {
       val inner: Aggregate,
       original: LogicalPlan,
       unbound: LogicalPlan,
-      sources: Seq[String],
       sql: String,
       start: Int,
       end: Int,
       includesSelect: Boolean,
       occurrences: Vector[Aggregate]
-  ) {
-    def childProperties: Map[String, String] = {
-      val required = inner.output.filterNot(_.nullable).map(_.name).toArray
-      if (required.isEmpty) Map.empty
-      else Map(MvColumnContract.Property -> new ObjectMapper().writeValueAsString(required))
-    }
-
+  ) extends OwnedInnerPlan {
     def outerSql(child: TableIdentifier): String = {
       val columns    = inner.output.map(a => "`" + a.name.replace("`", "``") + "`").mkString(", ")
       val projection = s"$columns FROM ${MvCommandHelper.sqlIdent(child)}"
       sql.substring(0, start) + (if (includesSelect) "SELECT " else "") + projection + sql.substring(end)
     }
 
-    def admitsOuter(spark: SparkSession, child: TableIdentifier): Boolean = {
-      val preview = unbound.transformDown {
+    def outerPlan(child: TableIdentifier): LogicalPlan =
+      unbound.transformDown {
         case aggregate: Aggregate if occurrences.exists { candidate =>
               candidate.origin.startIndex == aggregate.origin.startIndex &&
               candidate.origin.stopIndex == aggregate.origin.stopIndex
@@ -61,16 +53,6 @@ private[commands] object OwnedInnerAggregate {
             input
           )
       }
-      ClockedCdf
-        .prepare(
-          spark,
-          outerSql(child),
-          preview,
-          sources.filterNot(_ == source.name) :+ MvCommandHelper.metaName(child),
-          sourceLocal = true
-        )
-        .nonEmpty
-    }
 
     def bind(spark: SparkSession, rows: DataFrame): DataFrame = {
       val stored =
@@ -191,7 +173,6 @@ private[commands] object OwnedInnerAggregate {
       inner,
       original,
       unbound,
-      cut.sources.map(_.name),
       sql,
       start,
       stop + 1,

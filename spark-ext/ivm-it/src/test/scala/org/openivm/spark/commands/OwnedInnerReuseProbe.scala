@@ -15,11 +15,12 @@ class OwnedInnerReuseProbe extends IvmParitySpecBase("owned-inner-reuse-probe") 
     sql("INSERT INTO oir_plan_dim VALUES (1), (1), (2)")
     val text = """WITH daily AS (
       |SELECT k, MIN(v) AS lo, MAX(v) AS hi FROM oir_plan_src GROUP BY k)
-      |SELECT d.k, SUM(d.hi) AS total FROM daily d JOIN oir_plan_dim r ON d.k = r.k GROUP BY d.k""".stripMargin
+      |SELECT d.k, SUM(d.hi) AS total FROM daily d JOIN oir_plan_dim r ON d.k = r.k
+      |JOIN oir_plan_src s ON d.k = s.k GROUP BY d.k""".stripMargin
     val analyzed                 = spark.sql(text).queryExecution.analyzed
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(analyzed)
     val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, analyzed)
-    val split                    = OwnedInnerAggregate.analyze(spark, text, analyzed, cut).get
+    val split: OwnedInnerPlan    = OwnedInnerAggregate.analyze(spark, text, analyzed, cut).get
     val child                    = TableIdentifier("oir_plan__ivm_data", Some("default"))
     spark.sessionState.catalog.tableExists(child) shouldBe false
     split.admitsOuter(spark, child) shouldBe true
