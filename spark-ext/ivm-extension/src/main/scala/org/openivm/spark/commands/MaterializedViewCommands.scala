@@ -14404,6 +14404,11 @@ case class RefreshMaterializedViewCommand(
               MvCommandHelper.fullRefreshReplaceWhereWriterLog(meta.location, fullRefreshSql)
             )
           )
+        lazy val fullRefreshTargetHead = DeltaTableVersion.requireSnapshot(spark, meta.location)
+        lazy val sourceOrder =
+          if (rebuild && sourcesRetyped && !meta.usesBackingDataTable)
+            DefinitionTypes.reordered(spark, fullRefreshRows.schema, fullRefreshTargetHead.metadata.schema)
+          else None
         // A recompute keeps the columns of a view's own table unless a backing table holds its rows, so a view whose
         // table no longer has the columns the recompute writes refuses before the journal or any write below. One that
         // a source retype rebuilds keeps their names and order, and takes the types its definition gives now (#476).
@@ -14413,10 +14418,12 @@ case class RefreshMaterializedViewCommand(
               spark,
               viewLabel,
               meta,
-              DeltaTableVersion.requireSnapshot(spark, meta.location),
-              fullRefreshRows.schema.fields.toSeq.map(field =>
-                field.name -> Some(field.dataType).filterNot(_ => sourcesRetyped)
-              )
+              fullRefreshTargetHead,
+              sourceOrder
+                .fold(fullRefreshRows.schema)(_ => fullRefreshTargetHead.metadata.schema)
+                .fields
+                .toSeq
+                .map(field => field.name -> Some(field.dataType).filterNot(_ => sourcesRetyped))
             )
             .foreach { refusal =>
               emitEnd("refresh_failed", meta.refreshTypeName, changeBatches.size)
@@ -14666,9 +14673,10 @@ case class RefreshMaterializedViewCommand(
           // After its sources' types change, every public column, a derived one included, takes the type a CREATE of
           // the definition over them gives it, which the rebuilt table must store. A definition that no longer outputs
           // the view's columns refuses here, before anything is written (#491).
-          val definitionSchema =
+          val definitionSchema = sourceOrder.getOrElse {
             if (sourcesRetyped) DefinitionTypes.published(spark, viewLabel, meta.querySql, publicSchema)
             else publicSchema
+          }
           if (sourcesRetyped && meta.properties.contains(PublishedTable.Table))
             PublishedTable.schemaMatches(name, publicSchema, definitionSchema)
           // HAVING and Top-K change the public view's filter or limit together with the backing rows. A rebuild that
@@ -14767,8 +14775,11 @@ case class RefreshMaterializedViewCommand(
                               profile.appendStep("full_refresh_distinct_count_predicates", "", 0L)
                             val grouped = GroupedIntegerCount(distinct)
                             if (grouped ne distinct) profile.appendStep("full_refresh_grouped_integer_count", "", 0L)
-                            val df = FixedDurationAdd(grouped)
-                            if (df ne grouped) profile.appendStep("full_refresh_fixed_duration", "", 0L)
+                            val timed = FixedDurationAdd(grouped)
+                            if (timed ne grouped) profile.appendStep("full_refresh_fixed_duration", "", 0L)
+                            val df = sourceOrder.fold(timed) { schema =>
+                              timed.select(schema.fieldNames.toSeq.map(name => col(s"`${name.replace("`", "``")}`")): _*)
+                            }
                             // Before anything is written: a view's own table, which no public view casts, stores each
                             // column at the type its definition gives, as a CREATE does (#491).
                             if (sourcesRetyped && !meta.usesBackingDataTable)

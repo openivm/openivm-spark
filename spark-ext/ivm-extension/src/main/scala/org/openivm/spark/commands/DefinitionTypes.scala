@@ -20,6 +20,22 @@ private[commands] object DefinitionTypes {
   /** The error class of a refresh that refuses to store or publish a column at another type than its definition's. */
   val ErrorClass = "MATERIALIZED_VIEW_COLUMN_TYPE_CHANGE_REFUSED"
 
+  def reordered(spark: SparkSession, computed: StructType, stored: StructType): Option[StructType] = {
+    val resolver = spark.sessionState.conf.resolver
+    val matches  = computed.fields.map { output =>
+      stored.fields.filter(field => resolver(output.name, field.name)) match {
+        case Array(field) if DataType.equalsIgnoreNullability(output.dataType, field.dataType) => Some(field)
+        case _                                                                               => None
+      }
+    }
+    val ordered = matches.flatten
+    if (
+      ordered.length == computed.length && ordered.length == stored.length && ordered.distinct.length == stored.length &&
+      ordered.map(_.name).toSeq != stored.fieldNames.toSeq
+    ) Some(StructType(ordered))
+    else None
+  }
+
   /** `public`, the public columns of `view`, each at the type its definition `querySql`, analyzed over the sources'
     * current columns, gives the column at its position.
     */
