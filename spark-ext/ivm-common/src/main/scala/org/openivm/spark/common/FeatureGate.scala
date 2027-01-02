@@ -1136,6 +1136,17 @@ object FeatureGate {
         }
     }
 
+  /** Keep what a driver already read of Delta tables and that cannot change, and read several files at a time (default
+    * `false`). Each statement still asks the storage and the catalog what is current. See [[LookupCache]].
+    */
+  val LookupCacheEnabledKey: String = "spark.openivm.lookupCache.enabled"
+
+  /** Reads a driver makes at the same time for [[LookupCache]]. */
+  private[spark] val LookupCacheThreads: Int = 16
+
+  def lookupCacheEnabled(spark: SparkSession): Boolean =
+    sessionConf(spark, LookupCacheEnabledKey).exists(_.trim.equalsIgnoreCase("true"))
+
   /** The entries of [[DeltaInputsSkipChangeCommitsDatabasesKey]], in order and without blanks or repeats. */
   def deltaInputsSkipChangeCommitsDatabases(spark: SparkSession): Seq[String] =
     spark.conf

@@ -118,7 +118,7 @@ import org.apache.spark.sql.types.{
   YearMonthIntervalType
 }
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
-import org.openivm.spark.common.{MvCatalog, MvMetadata, MvProjectionSource}
+import org.openivm.spark.common.{MvCatalog, MvMetadata, MvProjectionSource, StatementSnapshots}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -1230,7 +1230,7 @@ private[commands] final class UniqueKeys(
   // session can resolve to either.
   private def definition(meta: MvMetadata): Option[LogicalPlan] =
     memo.analyzed
-      .getOrElseUpdate(meta.querySql, Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption)
+      .getOrElseUpdate(meta.querySql, Try(StatementSnapshots.analysis(spark, meta.querySql)).toOption)
       .filter { plan =>
         val recorded = meta.sourceTables.map(_.toLowerCase(java.util.Locale.ROOT)).toSet
         recorded.isEmpty || !sharedBareName(meta) && Try(MvCommandHelper.collectSourceSchemas(plan)._1).toOption.exists(

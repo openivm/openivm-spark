@@ -32,7 +32,9 @@ import org.openivm.spark.common.{
   LakehouseRoots,
   MvCatalog,
   MvMetadata,
-  PublicOutputNames
+  PublicOutputNames,
+  StatementRelations,
+  StatementSnapshots
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.streaming.StreamingTableMetadata.{normalizePath, validateDestinationLayout}
@@ -52,7 +54,7 @@ private[commands] object PublishedTable {
   private val Prefix         = "_ivm_publish_"
   private val Destination    = Prefix + "id"
   private val OrderedBacking = Prefix + "ordered_backing"
-  private val Location       = Prefix + "path"
+  private[commands] val Location       = Prefix + "path"
   private val Prior          = Prefix + "prior"
   private val InitialCut     = Prefix + "initial_cut"
   private val EmptyStart     = Prefix + "initially_empty"
@@ -109,7 +111,7 @@ private[commands] object PublishedTable {
     if (!retired && !initialReplacement && (!props.contains(Takeover) || props.contains(Prior))) return false
 
     val log      = logFor(spark, target)
-    val head     = log.update()
+    val head     = StatementSnapshots.head(log)
     val attached = head.metadata.configuration.get(Owner).contains(generation(meta))
     if (!retired) {
       require(normalizePath(spark, log.dataPath) == props(Location), "Published table moved")
@@ -134,7 +136,7 @@ private[commands] object PublishedTable {
     meta.properties.contains(Table) && !meta.properties.contains(ReplaceRows) &&
       replaces(next) && !changesDestination(meta, next - ReplaceRows)
 
-  private def sibling(spark: SparkSession, meta: MvMetadata): TableIdentifier =
+  private[commands] def sibling(spark: SparkSession, meta: MvMetadata): TableIdentifier =
     MvCatalog.qualifiedName(spark, meta.name).copy(table = meta.properties(Table))
 
   private def generation(meta: MvMetadata): String = meta.properties(MvMetadata.TargetDeltaTableIdKey)
@@ -282,7 +284,7 @@ private[commands] object PublishedTable {
     )
     require(
       !meta.sourceTables.exists(source =>
-        DeltaTableVersion.deltaLogOption(spark, source).exists(_.update().metadata.id == id)
+        DeltaTableVersion.deltaLogOption(spark, source).exists(StatementSnapshots.head(_).metadata.id == id)
       ),
       "Cannot publish into a source of the view"
     )
@@ -448,9 +450,12 @@ private[commands] object PublishedTable {
     strict(spark)
     val log = logFor(spark, sibling(spark, meta))
     require(normalizePath(spark, log.dataPath) == meta.properties(Location), "Published table moved")
-    val head = log.update()
+    val head = StatementSnapshots.head(log)
     if (replaces(meta.properties)) replaceable(spark, meta, head) else verify(meta, head)
-    schemaMatches(sibling(spark, meta), spark.table(sqlIdent(meta.name)).schema, head.metadata.schema)
+    val schema =
+      if (StatementSnapshots.remembers) StatementRelations.analysis(spark, sqlIdent(meta.name)).schema
+      else spark.table(sqlIdent(meta.name)).schema
+    schemaMatches(sibling(spark, meta), schema, head.metadata.schema)
   }
 
   def publish(
@@ -468,10 +473,12 @@ private[commands] object PublishedTable {
       .getOrElse(throw new IllegalStateException(s"Missing publisher registration for $name"))
     if (FeatureGate.stateSyncAsyncEnabled(spark)) OpenIvmStateSync.backupNow(spark)
     RefreshMutex.withLocks(mvLockKeys(spark, name, Some(found))) {
+      StatementSnapshots.settle()
       var meta = MvCatalog
         .lookupForRelation(spark, name)
         .filter(_ == found)
         .getOrElse(throw new IllegalStateException(s"Publisher $name was replaced"))
+      RefreshLookups.publishing(spark, name, meta)
       val enabling = declaration.exists(cmd => cmd.ifNotExists && enablesReplacement(meta, cmd.properties))
       declaration.filter(_.ifNotExists).foreach { cmd =>
         val original = if (enabling) cmd.copy(properties = cmd.properties - ReplaceRows) else cmd
@@ -486,7 +493,7 @@ private[commands] object PublishedTable {
       val target     = sibling(spark, meta)
       val path       = props(Location)
       val log        = DeltaLog.forTable(spark, new Path(path))
-      val head       = log.update()
+      val head       = StatementSnapshots.head(log)
       val owner      = generation(meta)
       val state      = head.metadata.configuration
       val fresh      = head.version < 0L
@@ -499,7 +506,7 @@ private[commands] object PublishedTable {
         (head.metadata.id != props(Destination) || !attached ||
           !receipt.exists(v => DeltaInputRefresh.provesMaintenance(log, v, head)))
       val first  = !attached && props.get(Prior).isEmpty && props.contains(Takeover)
-      val source = DeltaLog.forTable(spark, new Path(meta.location)).update()
+      val source = StatementSnapshots.head(DeltaLog.forTable(spark, new Path(meta.location)))
       MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, meta, source)
       val acknowledged = MvStateLag.readVersion(meta, source)
       val registered =
@@ -510,7 +517,10 @@ private[commands] object PublishedTable {
             normalizePath(spark, new Path(table.location)) == normalizePath(spark, source.deltaLog.dataPath)
         )
         .map(table => source.deltaLog.createRelation(Nil, Some(source), Some(table)).schema)
-        .getOrElse(spark.table(sqlIdent(name)).schema)
+        .getOrElse {
+          if (StatementSnapshots.remembers) StatementRelations.analysis(spark, sqlIdent(name)).schema
+          else spark.table(sqlIdent(name)).schema
+        }
       val reclaim       = creating && retake && !attached && props.contains(InitialCut)
       val schemaChange  = reclaim && !DataType.equalsIgnoreNullability(schema, head.metadata.schema)
       val rewriteSchema = schemaChange && needsRewrite(schema, head.metadata.schema)
@@ -654,6 +664,7 @@ private[commands] object PublishedTable {
           else if (!attached || rebuild) replace(txn, rows)
           else PublishedChanges.actions(spark, meta, source, previous, txn, schema, rows)
         OpenIvmStateSync.checkWriter(spark)
+        StatementSnapshots.renew()
         if (!fresh)
           validateCatalogRegistration(
             spark,
@@ -684,6 +695,7 @@ private[commands] object PublishedTable {
           }
           replaceable(spark, meta, head, retired)
         }
+        StatementSnapshots.written()
         val version = RefreshProfile.timeObservedActiveStep("publish_commit") {
           txn.commit(actions, DeltaOperations.Write(SaveMode.Overwrite, Some(txn.metadata.partitionColumns)))
         }

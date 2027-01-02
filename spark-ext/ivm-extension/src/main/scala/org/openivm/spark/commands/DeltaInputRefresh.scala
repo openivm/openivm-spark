@@ -24,6 +24,7 @@ import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.analyzer.{DeltaWriteTransactions, SourceChangeLedger}
 import org.openivm.spark.common._
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
+import org.openivm.spark.common.DeltaCommits._
 
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
@@ -175,7 +176,7 @@ private[commands] object DeltaInputRefresh extends Logging {
   def continuous(log: DeltaLog, recorded: Long, head: Snapshot): Boolean =
     provesMaintenance(log, recorded, head) || recorded >= 0L &&
       DeltaCommitClassifier.unchangedSuffixStart(log, recorded, head.version).exists { restored =>
-        restored > recorded && compatibleTarget(log.getSnapshotAt(recorded), head) &&
+        restored > recorded && compatibleTarget(StatementSnapshots.version(log, recorded), head) &&
         provesMaintenance(log, restored, head)
       }
 
@@ -185,15 +186,15 @@ private[commands] object DeltaInputRefresh extends Logging {
     else
       scala.util
         .Try {
-          val base = log.getSnapshotAt(recorded)
+          val base = StatementSnapshots.version(log, recorded)
           val version = (recorded + 1L to head.version)
             .find(end => !provesTargetInterval(log, recorded, end, None, Some(base)))
             .getOrElse(head.version)
-          val (at, actions) = log.getChanges(version, failOnDataLoss = true).next()
+          val (at, actions) = log.commits(version, failOnDataLoss = true).next()
           require(at == version)
           val operation = actions.collectFirst { case info: CommitInfo => info.operation }.getOrElse("unknown")
           val changes = actions.collectFirst { case m: Metadata => m }.toSeq.flatMap { m =>
-            DeltaSourceChanges.readContractChanges(log.getSnapshotAt(version - 1L).metadata, m)
+            DeltaSourceChanges.readContractChanges(StatementSnapshots.version(log, version - 1L).metadata, m)
           }
           val detail = if (changes.isEmpty) "" else changes.mkString(": ", ", ", "")
           s"version $version of its Delta table ($operation$detail)"
@@ -303,7 +304,7 @@ private[commands] object DeltaInputRefresh extends Logging {
       .Try {
         val log = after.deltaLog
         val commits = log
-          .getChanges(verified.version + 1L, failOnDataLoss = true)
+          .commits(verified.version + 1L, failOnDataLoss = true)
           .takeWhile(_._1 <= after.version)
           .map { case (version, actions) => version -> actions.toVector }
           .toVector
@@ -320,7 +321,7 @@ private[commands] object DeltaInputRefresh extends Logging {
           .map { case (version, actions) =>
             val operation = actions.collectFirst { case info: CommitInfo => info.operation }.getOrElse("unknown")
             val metadata  = actions.collectFirst { case m: Metadata => m }
-            val changes = metadata.toSeq.flatMap(metadataChanges(log.getSnapshotAt(version - 1L).metadata, _)) ++
+            val changes = metadata.toSeq.flatMap(metadataChanges(StatementSnapshots.version(log, version - 1L).metadata, _)) ++
               actions.collectFirst { case _: Protocol => "a protocol change" }
             val by     = if (own(actions)) "this refresh's " else ""
             val detail = if (changes.isEmpty) "" else changes.mkString(": ", ", ", "")
@@ -481,7 +482,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         .map(_.rowIdHighWaterMark)
         .getOrElse(RowId.MISSING_HIGH_WATER_MARK)
     }
-    val commits   = log.getChanges(start + 1L, failOnDataLoss = true)
+    val commits   = log.commits(start + 1L, failOnDataLoss = true)
     var cursor    = start
     var remaining = expected
     var previous  = baseline.map(_.metadata)
@@ -509,7 +510,7 @@ private[commands] object DeltaInputRefresh extends Logging {
             )
           case None =>
             actions.size == 2 && metadata.size == 1 && previous
-              .orElse(scala.util.Try(log.getSnapshotAt(cursor).metadata).toOption)
+              .orElse(scala.util.Try(StatementSnapshots.version(log, cursor).metadata).toOption)
               .exists(DeltaSourceChanges.neutralTargetMetadata(_, metadata.head))
         }
         protocol = upgrades.headOption.orElse(protocol)
@@ -524,7 +525,7 @@ private[commands] object DeltaInputRefresh extends Logging {
             case file: RemoveFile  => !file.dataChange
             case _: DomainMetadata => highWaterMark.nonEmpty
             case m: Metadata if op != "REORG" =>
-              DeltaSourceChanges.neutralMetadata(previous.getOrElse(log.getSnapshotAt(cursor).metadata), m)
+              DeltaSourceChanges.neutralMetadata(previous.getOrElse(StatementSnapshots.version(log, cursor).metadata), m)
             case _ => false
           }
       val valid = operations match {
@@ -535,7 +536,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         case Vector(op) if DeltaCommitClassifier.isOptimize(op) && rewrite(op) => true
         case Vector("VACUUM START") | Vector("VACUUM END")                     => actions.size == 1
         case _ if seal                                                         => true
-        case Vector(_) if documentsOnly(previous.getOrElse(log.getSnapshotAt(cursor).metadata), actions) => true
+        case Vector(_) if documentsOnly(previous.getOrElse(StatementSnapshots.version(log, cursor).metadata), actions) => true
         // ALTER TABLE ... ADD CONSTRAINT, DROP CONSTRAINT and protocol upgrades commit metadata alone too.
         case Vector(_) if actions.forall {
               case _: CommitInfo | _: Metadata | _: Protocol => true
@@ -553,7 +554,7 @@ private[commands] object DeltaInputRefresh extends Logging {
             case _: CommitInfo | _: SetTransaction | _: AddCDCFile | _: AddFile | _: RemoveFile => true
             case _: DomainMetadata => highWaterMark.nonEmpty
             case m: Metadata =>
-              DeltaSourceChanges.neutralMetadata(previous.getOrElse(log.getSnapshotAt(cursor).metadata), m)
+              DeltaSourceChanges.neutralMetadata(previous.getOrElse(StatementSnapshots.version(log, cursor).metadata), m)
             case _ => false
           }
       }
@@ -604,7 +605,7 @@ private[commands] object DeltaInputRefresh extends Logging {
     scala.util
       .Try {
         head.deltaLog
-          .getChanges(meta.lastVersion + 1L, failOnDataLoss = true)
+          .commits(meta.lastVersion + 1L, failOnDataLoss = true)
           .takeWhile(_._1 <= head.version)
           .map(_._2)
           .toVector
@@ -708,7 +709,7 @@ private[commands] object DeltaInputRefresh extends Logging {
       scala.util
         .Try(
           target
-            .getChanges(meta.lastVersion + 1L, failOnDataLoss = true)
+            .commits(meta.lastVersion + 1L, failOnDataLoss = true)
             .takeWhile(_._1 <= base)
             .map(_._2)
             .toVector
@@ -1015,7 +1016,7 @@ private[commands] object DeltaInputRefresh extends Logging {
 
   /** An unresolved column can be a renamed input or an incompatible whole-table replacement. */
   def analyzed(spark: SparkSession, meta: MvMetadata): LogicalPlan =
-    try spark.sql(meta.querySql).queryExecution.analyzed
+    try StatementSnapshots.analysis(spark, meta.querySql)
     catch {
       case unresolved: AnalysisException =>
         throw inputChange(spark, meta, unresolved, diagnoseRead = true).getOrElse(unresolved)
@@ -1103,11 +1104,11 @@ private[commands] object DeltaInputRefresh extends Logging {
         val head = StatementSnapshots.latest(log)
         if (start < 0 || start >= head.version || head.metadata.id != id) None
         else {
-          val base = log.getSnapshotAt(start).metadata
+          val base = StatementSnapshots.version(log, start).metadata
           if (base.id != id) None
           else
             log
-              .getChanges(start + 1L, failOnDataLoss = true)
+              .commits(start + 1L, failOnDataLoss = true)
               .takeWhile(_._1 <= head.version)
               .flatMap { case (version, actions) => actions.collect { case m: Metadata => version -> m } }
               .takeWhile(_._2.id == id)

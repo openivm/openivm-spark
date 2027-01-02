@@ -1,8 +1,10 @@
 package org.openivm.spark.common
 
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.hadoop.fs.FileStatus
+import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, CTESubstitution, TimeTravelSpec, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{Command, InsertIntoStatement, LogicalPlan, View}
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
@@ -35,7 +37,7 @@ import scala.util.Try
 object StatementSnapshots {
   private type Relations = mutable.Map[(Seq[String], Option[TimeTravelSpec]), LogicalPlan]
 
-  private final class Scope(var since: Long, val scansLatest: Boolean) {
+  private final class Scope(var since: Long, val scansLatest: Boolean, val remembers: Boolean) {
     val plans           = mutable.ArrayBuffer.empty[(SparkSession, String, LogicalPlan)]
     val versions        = mutable.Map.empty[(String, Long), Snapshot]
     val relations       = mutable.ArrayBuffer.empty[(SparkSession, Relations)]
@@ -44,7 +46,23 @@ object StatementSnapshots {
     // Per session, the analyses [[StatementRelations]] keeps. It checks each against the catalog before every use, so
     // they outlast a lock.
     val registrations = mutable.Map.empty[SparkSession, mutable.Map[TableIdentifier, LogicalPlan]]
+    // With the [[LookupCache]]: the Datasets made of those analyses, the versions being loaded ahead of their use, the
+    // ID the log's table had when each version was, and how often the cache answered.
+    val frames = new java.util.IdentityHashMap[LogicalPlan, DataFrame]()
+    val ahead  = mutable.Map.empty[(String, Long), LookupCache.Lookup[Snapshot]]
+    val tables = mutable.Map.empty[(String, Long), String]
+    val counts = mutable.Map.empty[String, Long]
+    var admitted = false
+    // While `settled` (see [[settle]]): the catalog entries read and, by log, the listed commits from a version on.
+    val entries = mutable.Map.empty[(AnyRef, TableIdentifier), CatalogTable]
+    val commits = mutable.Map.empty[String, Listing]
+    var settled = false
+    // The sessions whose `relations` the catalog still has as they were resolved, since the last [[renew]].
+    val current = mutable.Set.empty[SparkSession]
   }
+
+  /** The commit files from `start` on of the log of table `tableId`. */
+  private final case class Listing(start: Long, tableId: String, files: LookupCache.Lookup[Vector[(Long, FileStatus)]])
 
   private val scope = new ThreadLocal[Scope]
 
@@ -60,10 +78,13 @@ object StatementSnapshots {
   /** Whether the statement running on this thread plans a scan of each input's latest snapshot. */
   def scansLatest: Boolean = Option(scope.get).exists(_.scansLatest)
 
+  /** Whether the statement running on this thread uses the [[LookupCache]]. */
+  private[spark] def remembers: Boolean = Option(scope.get).exists(_.remembers)
+
   private def statement[T](scansLatest: Boolean)(body: => T): T =
     if (scope.get != null) body
     else {
-      scope.set(new Scope(System.currentTimeMillis(), scansLatest))
+      scope.set(new Scope(System.currentTimeMillis(), scansLatest, LookupCache.enabled))
       try body
       finally scope.remove()
     }
@@ -82,6 +103,146 @@ object StatementSnapshots {
     current.plans.clear()
     current.relations.clear()
     current.cdfMetadataFrom.clear()
+    current.commits.clear()
+    written()
+  }
+
+  /** From here to its first write, or its next lock, a statement that uses the [[LookupCache]] looks at each catalog
+    * entry and each log once between two [[renew]]s. Every check after that looks again.
+    */
+  def settle(): Unit = Option(scope.get).filter(_.remembers).foreach(_.settled = true)
+
+  /** The statement checks here whether what it read still holds, as it does before it writes: a settled statement looks
+    * at every catalog entry and every log again.
+    */
+  def renew(): Unit = settled.foreach { current =>
+    current.since = System.currentTimeMillis() + 1L
+    current.entries.clear()
+    current.plans.clear()
+    current.current.clear()
+  }
+
+  /** A query of each relation the statement reads succeeded, so a later look at a plan over them needs no query: a
+    * managed service asks for the user's rights to the tables of each query it analyzes, a remote call.
+    */
+  private[spark] def admit(): Unit = Option(scope.get).filter(_.remembers).foreach(_.admitted = true)
+
+  /** Whether the statement running on this thread may analyze a plan without a query (see [[admit]]). */
+  private[spark] def admitted: Boolean = Option(scope.get).exists(_.admitted)
+
+  /** Ends what [[settle]] began: the statement writes. */
+  def written(): Unit = Option(scope.get).foreach { current =>
+    current.settled = false
+    current.entries.clear()
+  }
+
+  private def settled: Option[Scope] = Option(scope.get).filter(_.settled)
+
+  /** Adds `n` to what the statement says it took from the [[LookupCache]] (see [[counts]]). */
+  private[common] def count(kind: String, n: Long = 1L): Unit =
+    Option(scope.get).foreach(current => current.counts(kind) = current.counts.getOrElse(kind, 0L) + n)
+
+  /** How often the statement running on this thread used the [[LookupCache]], by kind. Empty without it. */
+  private[spark] def counts: Map[String, Long] =
+    Option(scope.get).filter(_.remembers).fold(Map.empty[String, Long])(_.counts.toMap)
+
+  /** The session catalog's entry for `id`, which `read` looks up, read once while the statement is settled. */
+  private[common] def entry(spark: SparkSession, id: TableIdentifier)(read: => CatalogTable): CatalogTable =
+    knownEntry(spark, id).getOrElse {
+      val table = read
+      rememberEntry(spark, id, table)
+      table
+    }
+
+  private[common] def knownEntry(spark: SparkSession, id: TableIdentifier): Option[CatalogTable] =
+    settled.flatMap(_.entries.get(entryKey(spark, id))).map { table => count("entries_kept"); table }
+
+  /** Whether the session catalog has an entry for `id`. A settled statement reads it, as a later look at it needs it. */
+  private[common] def hasEntry(spark: SparkSession, id: TableIdentifier): Boolean =
+    settled.isDefined && Try(SessionCatalogLookup.getTableMetadata(spark, id)).isSuccess
+
+  private[common] def rememberEntry(spark: SparkSession, id: TableIdentifier, table: CatalogTable): Unit =
+    settled.foreach(_.entries.update(entryKey(spark, id), table))
+
+  private def entryKey(spark: SparkSession, id: TableIdentifier): (AnyRef, TableIdentifier) = {
+    def part(name: String) =
+      if (spark.sessionState.conf.caseSensitiveAnalysis) name else name.toLowerCase(java.util.Locale.ROOT)
+    val database = id.database.getOrElse(spark.sessionState.catalog.getCurrentDatabase)
+    val catalog  = id.catalog.filterNot(_.equalsIgnoreCase("spark_catalog"))
+    SparkSessionAccess.lineage(spark) -> TableIdentifier(part(id.table), Some(part(database)), catalog.map(part))
+  }
+
+  /** `log`'s latest snapshot for a check that lists the log again each time, or again since `asked`, unless the
+    * statement is settled.
+    */
+  private[spark] def head(log: DeltaLog, asked: Option[Long] = None): Snapshot =
+    if (settled.isDefined) latest(log) else log.update(checkIfUpdatedSinceTs = asked)
+
+  /** The commit files of `log` from version `start` on, as `log.getChangeLogFiles` lists them, listed once while the
+    * statement is settled. A reader that stops at a version `through` shares a listing made since the last lock that
+    * has every commit up to there, also later: they no longer change.
+    */
+  private[common] def commitFiles(
+      log: DeltaLog,
+      start: Long,
+      failOnDataLoss: Boolean,
+      through: Option[Long] = None
+  ): Iterator[(Long, FileStatus)] = {
+    def live                                            = log.getChangeLogFiles(start, failOnDataLoss = failOnDataLoss)
+    def consecutive(files: Vector[(Long, FileStatus)]) = files.indices.forall(i => files(i)._1 == start + i)
+    // A listing stands for the log of its own table only, up to a commit it has: `through`, or the latest one.
+    def kept(current: Scope): Option[Vector[(Long, FileStatus)]] =
+      for {
+        listing <- current.commits.get(log.dataPath.toString).filter(_.start <= start)
+        head     = latest(log)
+        end      = through.getOrElse(head.version)
+        files   <- listing.files.answer().map(_.dropWhile(_._1 < start))
+        if listing.tableId == head.metadata.id && consecutive(files) && files.size >= end - start + 1L
+      } yield {
+        count("listings_kept")
+        files
+      }
+    def listed(current: Scope): Option[Vector[(Long, FileStatus)]] =
+      settled.flatMap(_ => list(current, log, start).files.answer())
+    Option(scope.get)
+      .filter(_.remembers)
+      .flatMap(current => kept(current).orElse(listed(current)))
+      // Delta's own listing reports the commit that is missing.
+      .filter(files => !failOnDataLoss || consecutive(files))
+      .fold(live)(_.iterator)
+  }
+
+  private def list(current: Scope, log: DeltaLog, start: Long): Listing = {
+    val files   = LookupCache.start(SparkSession.active)(log.getChangeLogFiles(start).toVector)
+    val listing = Listing(start, latest(log).metadata.id, files)
+    current.commits(log.dataPath.toString) = listing
+    listing
+  }
+
+  /** Lists the logs of `logs` at the same time that [[latest]] would list one after the other. */
+  private[spark] def lookAt(logs: Iterable[DeltaLog]): Unit =
+    Option(scope.get).filter(_ => remembers && logs.size > 1).foreach { current =>
+      while (System.currentTimeMillis() < current.since) Thread.onSpinWait()
+      logs.toSeq.distinct
+        .map(log => LookupCache.start(SparkSession.active)(log.update(checkIfUpdatedSinceTs = Some(current.since))))
+        .foreach(_.answer())
+    }
+
+  /** Looks at what a statement that uses the [[LookupCache]] is about to ask of `log`, a source it last read at
+    * `cursor`, without waiting for it: the commits after `cursor` and the snapshots at `versions`.
+    */
+  private[spark] def lookAhead(log: DeltaLog, cursor: Long, versions: Seq[Long]): Unit = settled.foreach { current =>
+    val head = latest(log).version
+    if (cursor >= 0L && head > cursor) {
+      list(current, log, cursor + 1L)
+      versions.filter(version => version >= 0L && version < head).distinct.foreach { version =>
+        val key = (log.dataPath.toString, version)
+        if (!current.versions.contains(key) && !current.ahead.contains(key)) {
+          current.tables(key) = latest(log).metadata.id
+          current.ahead(key) = LookupCache.start(SparkSession.active)(log.getSnapshotAt(version))
+        }
+      }
+    }
   }
 
   /** The analyses of relations the running statement keeps for `spark`, or None outside a statement. */
@@ -107,6 +268,10 @@ object StatementSnapshots {
     snapshot
   }
 
+  /** `log.getSnapshotAt(version)`, which a statement that uses the [[LookupCache]] loads once (see [[at]]). */
+  private[spark] def version(log: DeltaLog, version: Long): Snapshot =
+    if (remembers) at(log, version) else log.getSnapshotAt(version)
+
   /** `log`'s snapshot at `version`, loaded once per statement. A committed version never changes, so every step of a
     * statement that reads it, before or after a lock, shares one snapshot and one replay of its log. Without Delta
     * checksums each replay is a Spark job. Outside a statement every read loads the version again.
@@ -115,7 +280,18 @@ object StatementSnapshots {
     Option(scope.get).fold(log.getSnapshotAt(version)) { current =>
       val loaded = log.unsafeVolatileSnapshot
       if (loaded.version == version) loaded
-      else current.versions.getOrElseUpdate((log.dataPath.toString, version), log.getSnapshotAt(version))
+      else {
+        val key = (log.dataPath.toString, version)
+        // What failed ahead of its use is looked up again, and fails, here.
+        current.ahead.remove(key).flatMap(_.answer()).foreach(current.versions.update(key, _))
+        if (current.remembers) {
+          // Another table can be at the path by now, with a version of the same number.
+          val table = latest(log).metadata.id
+          if (!current.tables.get(key).contains(table)) current.versions.remove(key)
+          current.tables(key) = table
+        }
+        current.versions.getOrElseUpdate(key, log.getSnapshotAt(version))
+      }
     }
 
   /** Called with each log [[latest]] read, after the read. Tests stage a concurrent writer there, at the point where a
@@ -127,7 +303,7 @@ object StatementSnapshots {
   def analyzed(spark: SparkSession, sql: String): LogicalPlan =
     Option(scope.get).fold(spark.sql(sql).queryExecution.analyzed) { current =>
       current.plans.collectFirst { case (session, text, plan) if (session eq spark) && text == sql => plan }.getOrElse {
-        val plan = rows(current, spark, spark.sessionState.sqlParser.parsePlan(sql)).queryExecution.analyzed
+        val plan = this.plan(spark, sql)
         current.plans += ((spark, sql, plan))
         plan
       }
@@ -136,6 +312,71 @@ object StatementSnapshots {
   /** `spark.sql(sql)`, a new analysis that reads each table the statement already resolved as it resolved it. */
   def frame(spark: SparkSession, sql: String): DataFrame =
     Option(scope.get).fold(spark.sql(sql))(rows(_, spark, spark.sessionState.sqlParser.parsePlan(sql)))
+
+  /** `spark.sql(sql).queryExecution.analyzed`, which a statement makes without a query once its relations are
+    * [[admitted]], and a settled one shares with its other reads of `sql`'s tables.
+    */
+  def analysis(spark: SparkSession, sql: String): LogicalPlan = {
+    def query = spark.sql(sql).queryExecution.analyzed
+    if (!admitted) query
+    else if (settled.isDefined) plan(spark, sql)
+    else
+      try SparkSessionAccess.analyze(spark, spark.sessionState.sqlParser.parsePlan(sql))
+      catch { case _: AnalysisException | _: LinkageError => query }
+  }
+
+  /** The analyzed plan of [[frame]], for a reader of the plan itself. */
+  def plan(spark: SparkSession, sql: String): LogicalPlan = {
+    def query = frame(spark, sql).queryExecution.analyzed
+    Option(scope.get).filter(_.admitted).fold(query) { current =>
+      try SparkSessionAccess.analyze(spark, bound(current, spark, spark.sessionState.sqlParser.parsePlan(sql)))
+      catch { case _: AnalysisException | _: LinkageError => query }
+    }
+  }
+
+  /** The Dataset of `plan`, an analysis the statement keeps. */
+  private[common] def frameOf(spark: SparkSession, plan: LogicalPlan): DataFrame =
+    Option(scope.get).filter(_.remembers).fold(StreamingDatasetAccess.ofRows(spark, plan)) { current =>
+      Option(current.frames.get(plan)).filter(_.sparkSession eq spark).getOrElse {
+        rememberFrame(plan, StreamingDatasetAccess.ofRows(spark, plan))
+      }
+    }
+
+  /** Keeps `frame`, a Dataset of `plan`, for [[frameOf]]. */
+  private[common] def rememberFrame(plan: LogicalPlan, frame: DataFrame): DataFrame = {
+    Option(scope.get).filter(_.remembers).foreach(_.frames.put(plan, frame))
+    frame
+  }
+
+  /** `StreamingDatasetAccess.ofRows(spark, plan)` of each of `plans`. With the [[LookupCache]] they are made at the same
+    * time: a managed service can look up the rights to a Dataset's tables when one is made.
+    */
+  private[spark] def framesOf(spark: SparkSession, plans: Seq[LogicalPlan]): Seq[DataFrame] =
+    if (!remembers || plans.size < 2) plans.map(StreamingDatasetAccess.ofRows(spark, _))
+    else plans.map(plan => LookupCache.start(spark)(StreamingDatasetAccess.ofRows(spark, plan))).map(_.await())
+
+  /** Starts a query of each of the relations `names` on its own reader thread. The result waits for them and has the
+    * analyses of those that did not fail; the statement's later reads of their tables share them.
+    */
+  private[common] def analyses(spark: SparkSession, names: Seq[String]): () => Seq[(String, LogicalPlan)] =
+    settled.fold(() => Seq.empty[(String, LogicalPlan)]) { current =>
+      val started = names.map { name =>
+        name -> LookupCache.start(spark) {
+          val relation    = UnresolvedRelation(spark.sessionState.sqlParser.parseMultipartIdentifier(name))
+          val (plan, own) = resolveAlone(spark, relation)
+          StreamingDatasetAccess.ofRows(spark, plan) -> own
+        }
+      }
+      () =>
+        started.flatMap { case (name, query) =>
+          query.answer().map { case (rows, own) =>
+            val plan = rows.queryExecution.analyzed
+            relationsOf(current, spark) ++= own
+            rememberFrame(plan, rows)
+            name -> plan
+          }
+        }
+    }
 
   /** `spark.table(name)`, read as the statement already resolved it. */
   def table(spark: SparkSession, name: String): DataFrame =
@@ -150,18 +391,48 @@ object StatementSnapshots {
       rows(current, spark, table, again = true)
     }
 
-  private def rows(current: Scope, spark: SparkSession, parsed: LogicalPlan, again: Boolean = false): DataFrame = {
+  private def rows(current: Scope, spark: SparkSession, parsed: LogicalPlan, again: Boolean = false): DataFrame =
+    StreamingDatasetAccess.ofRows(spark, bound(current, spark, parsed, again))
+
+  // `parsed` with its tables resolved as the statement resolved them, or as it is when it resolves them itself.
+  private def bound(
+      current: Scope,
+      spark: SparkSession,
+      parsed: LogicalPlan,
+      again: Boolean = false
+  ): LogicalPlan = {
+    val substituted = CTESubstitution(parsed)
+    if (shared(substituted)) resolve(spark, substituted, relationsOf(current, spark), again) else parsed
+  }
+
+  private def relationsOf(current: Scope, spark: SparkSession): Relations = {
     val relations = current.relations.collectFirst { case (session, known) if session eq spark => known }.getOrElse {
       val known: Relations = mutable.Map.empty
       current.relations += ((spark, known))
       known
     }
-    val substituted = CTESubstitution(parsed)
-    StreamingDatasetAccess.ofRows(
-      spark,
-      if (shared(substituted)) resolve(spark, substituted, relations, again) else parsed
-    )
+    if (current.settled && current.current.add(spark)) dropChanged(spark, relations)
+    relations
   }
+
+  // Forgets each relation that the catalog no longer has as it was resolved.
+  private def dropChanged(spark: SparkSession, relations: Relations): Unit = {
+    val entries = relations.toSeq.flatMap { case (key, relation) => entryOf(relation).map(key -> _) }
+    val live = DeltaTableVersion
+      .registrations(spark, entries.map(entry => TableIdentifier(entry._2.identifier.table, entry._2.identifier.database)))
+      .map(table => (table.identifier.database, table.identifier.table) -> StatementRelations.registration(table))
+      .toMap
+    entries.foreach { case (key, entry) =>
+      val now = live.get((entry.identifier.database, entry.identifier.table))
+      if (!now.contains(StatementRelations.registration(entry))) relations -= key
+    }
+  }
+
+  private def entryOf(relation: LogicalPlan): Option[CatalogTable] = relation.collectFirst {
+    case view: View if !view.isTempView => view.desc
+    case scan: DataSourceV2Relation if scan.table.isInstanceOf[DeltaTableV2] =>
+      scan.table.asInstanceOf[DeltaTableV2].catalogTable.orNull
+  }.flatMap(Option(_))
 
   // A write, a stream or a read with options, in the query or a CTE's body, resolves its tables itself.
   private def shared(substituted: LogicalPlan): Boolean =
@@ -199,18 +470,8 @@ object StatementSnapshots {
       again: Boolean
   ): LogicalPlan =
     SparkSessionAccess.withActiveSession(spark) {
-      val tables = spark.sessionState.analyzer.ResolveRelations
-      def resolved(plan: LogicalPlan): LogicalPlan =
-        tables(plan).transformAllExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
-          case subquery: SubqueryExpression => subquery.withNewPlan(resolved(subquery.plan))
-        }
       def attempt(known: Iterable[((Seq[String], Option[TimeTravelSpec]), LogicalPlan)]) =
-        AnalysisContext.withNewAnalysisContext {
-          val cache = AnalysisContext.get.relationCache
-          cache ++= known
-          val plan = resolved(substituted)
-          plan -> cache.toList.filterNot { case (_, relation) => withOptions(relation) }
-        }
+        resolveAlone(spark, substituted, known)
       // A view's body is checked as it resolves, so a table that stood in for one it reads with options can fail it.
       val shared =
         if (again) None
@@ -229,6 +490,25 @@ object StatementSnapshots {
           alone
       }
     }
+
+  // `substituted` with its tables resolved, each from `known` if it has it, and every table resolved so.
+  private def resolveAlone(
+      spark: SparkSession,
+      substituted: LogicalPlan,
+      known: Iterable[((Seq[String], Option[TimeTravelSpec]), LogicalPlan)] = Nil
+  ): (LogicalPlan, List[((Seq[String], Option[TimeTravelSpec]), LogicalPlan)]) = {
+    val tables = spark.sessionState.analyzer.ResolveRelations
+    def resolved(plan: LogicalPlan): LogicalPlan =
+      tables(plan).transformAllExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+        case subquery: SubqueryExpression => subquery.withNewPlan(resolved(subquery.plan))
+      }
+    AnalysisContext.withNewAnalysisContext {
+      val cache = AnalysisContext.get.relationCache
+      cache ++= known
+      val plan = resolved(substituted)
+      plan -> cache.toList.filterNot { case (_, relation) => withOptions(relation) }
+    }
+  }
 
   // Whether each Delta table of `relation` still has the snapshot it was resolved at as its log's latest load.
   private def unchanged(relation: LogicalPlan): Boolean = relation.collectLeaves().forall {

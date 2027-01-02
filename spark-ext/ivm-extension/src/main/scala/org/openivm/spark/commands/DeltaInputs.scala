@@ -86,7 +86,7 @@ private[commands] object DeltaInputs extends Logging {
       metadata.configuration.get("delta.enableChangeDataFeed").exists(_.trim.equalsIgnoreCase("true"))
     version > 0L && Try {
       val (at, actions) = log.getChanges(version, failOnDataLoss = true).next()
-      val before        = enabled(log.getSnapshotAt(version - 1L).metadata)
+      val before        = enabled(StatementSnapshots.version(log, version - 1L).metadata)
       at == version && actions.exists {
         case metadata: org.apache.spark.sql.delta.actions.Metadata => enabled(metadata) != before
         case _                                                     => false
@@ -872,7 +872,7 @@ private[commands] object DeltaInputs extends Logging {
       declarations.forall(d => !d.defaulted && d.policy.mode == DeltaSourcePolicy.Auto && !d.policy.skip) &&
       Try {
         val sql   = PublicOutputNames.plan(spark, queryText).fold(queryText)(_.physicalSql)
-        val query = spark.sql(sql).queryExecution.analyzed
+        val query = StatementSnapshots.analysis(spark, sql)
         requireLiveInputs(query)
         val inputs = occurrences(query).map(_._1).distinct
         val pinned = declarations.flatMap { declaration =>
@@ -1822,7 +1822,7 @@ private[commands] object DeltaInputs extends Logging {
         // A replacement must follow the recorded version. A different ID at a shorter head cannot connect to it.
         if (recorded != s.tableId) {
           val at = math.min(start, s.version)
-          val id = if (at == s.version) Some(s.tableId) else Try(log.getSnapshotAt(at).metadata.id).toOption
+          val id = if (at == s.version) Some(s.tableId) else Try(StatementSnapshots.version(log, at).metadata.id).toOption
           id.filterNot(_ == recorded).foreach { found =>
             val recreated = new DeltaSourceChanges.RecreatedTable(s.dataPath, at, recorded, found)
             throw view.fold(recreated)(m =>
@@ -2416,7 +2416,7 @@ private[commands] object DeltaInputs extends Logging {
         val log         = DeltaLog.forTable(spark, new Path(entry.path("path").asText()))
         val verifiedGap = Try(plan(verify = true)).failed.toOption.exists(CdfChangeAvailability.isChangeDataUnavailable)
         val baselineReadable =
-          Try(log.getSnapshotAt(start).metadata.id).toOption.contains(entry.path("table_id").asText())
+          Try(StatementSnapshots.version(log, start).metadata.id).toOption.contains(entry.path("table_id").asText())
         val commitsUnreadable =
           Try(log.getChanges(start + 1L, failOnDataLoss = true).map(_._1).toVector).failed.toOption
             .exists(CdfChangeAvailability.isChangeDataUnavailable)
@@ -2575,7 +2575,7 @@ private[commands] object DeltaInputs extends Logging {
         readable.foreach(_.verifyFeedFiles())
         val base = readable.flatMap(_.overwrites.lastOption).map(_.version) match {
           case Some(version) =>
-            DeltaSourceChanges.verifyFiles(log, log.getSnapshotAt(version).allFiles.collect().toSeq)
+            DeltaSourceChanges.verifyFiles(log, StatementSnapshots.version(log, version).allFiles.collect().toSeq)
             CdfCreateSnapshots.readSnapshot(spark, source.copy(version = version))
           case None => old.retained(spark, view).get._2()
         }
@@ -2635,7 +2635,7 @@ private[commands] object DeltaInputs extends Logging {
           .flatMap { source =>
             try {
               val log      = captured.verifiedLog(spark, source)
-              val snapshot = log.getSnapshotAt(source.version)
+              val snapshot = StatementSnapshots.version(log, source.version)
               require(
                 snapshot.version == source.version && snapshot.metadata.id == source.tableId,
                 s"Delta input ${source.name} changed identity at ${source.version}"
@@ -3083,7 +3083,7 @@ private[commands] object DeltaInputs extends Logging {
           prior.sources.filterNot(source => resume && old(source.name).rule.policy.skip).foreach { source =>
             try {
               val log      = logs(source.name)
-              val snapshot = log.getSnapshotAt(source.version)
+              val snapshot = StatementSnapshots.version(log, source.version)
               require(
                 snapshot.version == source.version && snapshot.metadata.id == source.tableId,
                 s"Delta input ${source.name} changed identity at ${source.version}"
@@ -3284,7 +3284,7 @@ private[commands] object DeltaInputs extends Logging {
     // The snapshot an exact input's view last read, while its log still holds it and every file it reads exists.
     def priorReadable(name: String, p: Point): Boolean =
       Try {
-        val snapshot = logs(name).getSnapshotAt(p.source.version)
+        val snapshot = StatementSnapshots.version(logs(name), p.source.version)
         snapshot.version == p.source.version && snapshot.metadata.id == p.source.tableId && {
           DeltaSourceChanges.verifyFiles(logs(name), snapshot.allFiles.collect().toSeq)
           true

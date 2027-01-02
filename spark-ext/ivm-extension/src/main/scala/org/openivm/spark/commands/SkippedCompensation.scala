@@ -34,6 +34,7 @@ import org.openivm.spark.common.{
   OpenIvmInputRebaselineRequiredException,
   RewriteLineage
 }
+import org.openivm.spark.common.DeltaCommits._
 
 import java.nio.charset.StandardCharsets
 import java.util.UUID
@@ -166,7 +167,7 @@ private[commands] object SkippedCompensation {
 
   // A commit after the generation's own that only rewrites its files, as OPTIMIZE does, keeps its rows.
   private def rowPreserving(log: DeltaLog, version: Long): Boolean =
-    log.getChanges(version, failOnDataLoss = true).take(1).toList match {
+    log.commits(version, failOnDataLoss = true).take(1).toList match {
       case (at, actions) :: Nil =>
         at == version && actions.forall {
           case add: org.apache.spark.sql.delta.actions.AddFile       => !add.dataChange

@@ -54,7 +54,7 @@ object DeltaTableVersion {
   ): Snapshot =
     OpenIvmMetrics.time(LookupMetric) {
       val log = known.getOrElse(deltaLogFor(spark, name))
-      if (statement) StatementSnapshots.latest(log) else log.update()
+      if (statement) StatementSnapshots.latest(log) else StatementSnapshots.head(log)
     }
 
   /**
@@ -318,8 +318,15 @@ object DeltaTableVersion {
       atLeast: Int = 1
   ): Seq[CatalogTable] =
     ids.groupBy(_.database).values.toSeq.filter(_.size >= atLeast).flatMap { batch =>
-      try spark.sessionState.catalog.getTablesByName(batch)
-      catch { case NonFatal(_) => Nil }
+      val known = batch.flatMap(id => StatementSnapshots.knownEntry(spark, id).map(id -> _)).toMap
+      val asked = batch.filterNot(known.contains)
+      val read =
+        if (asked.isEmpty) Nil
+        else
+          try spark.sessionState.catalog.getTablesByName(asked)
+          catch { case NonFatal(_) => return Nil }
+      read.foreach(table => StatementSnapshots.rememberEntry(spark, table.identifier, table))
+      known.values ++ read
     }
 
   private def looksLikePath(tableNameOrPath: String): Boolean =
