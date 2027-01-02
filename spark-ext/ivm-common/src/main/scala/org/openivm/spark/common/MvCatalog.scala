@@ -1832,16 +1832,35 @@ object MvCatalog {
     }.toSet
   }
 
+  // A key proof already has the exact Delta leaf the query reads. For a direct session-catalog table,
+  // its qualified entry, backing path and generation establish the legacy registration without reanalyzing its name.
+  private def matchesAnalyzedTable(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      relation: LogicalRelation
+  ): Boolean =
+    !meta.usesBackingDataTable && name.catalog
+      .getOrElse(spark.catalog.currentCatalog())
+      .equalsIgnoreCase("spark_catalog") &&
+      relation.catalogTable.exists(t => t.identifier == name && t.tableType != CatalogTableType.VIEW) &&
+      StatementRelations.fileIndex(relation).exists { index =>
+        meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(index.snapshotAtAnalysis.metadata.id) &&
+        sameBackingPath(spark, meta, index.deltaLog)
+      }
+
   private def resolveLookup(
       spark: SparkSession,
       name: TableIdentifier,
       read: TableIdentifier => Option[MvMetadata],
-      allowUnresolvedLegacy: Boolean
+      allowUnresolvedLegacy: Boolean,
+      analyzed: Option[LogicalRelation] = None
   ): Option[MvMetadata] = {
     val qualified = qualifiedName(spark, name)
     val found = read(qualified).orElse {
       val legacy = TableIdentifier(name.table)
       read(legacy).filter { meta =>
+        analyzed.exists(matchesAnalyzedTable(spark, qualified, meta, _)) ||
         legacyMatchesHeld(spark, qualified, meta).getOrElse(allowUnresolvedLegacy && name.database.isEmpty)
       }
     }
@@ -2102,9 +2121,13 @@ object MvCatalog {
     storedReader(spark)(name)
 
   /** Another view's metadata, read without taking or keeping its state store (see [[MvCatalogBackend]]). */
-  private[spark] def lookupPublished(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {
+  private[spark] def lookupPublished(
+      spark: SparkSession,
+      name: TableIdentifier,
+      analyzed: Option[LogicalRelation] = None
+  ): Option[MvMetadata] = {
     val selected = backend(spark)
-    resolveLookup(spark, name, selected.lookupPublished(spark, _), allowUnresolvedLegacy = false)
+    resolveLookup(spark, name, selected.lookupPublished(spark, _), allowUnresolvedLegacy = false, analyzed = analyzed)
   }
 
   /** [[lookupPublished]] by the name a reader's plan gives a view (see [[lookupRelation]]). Nothing here takes or keeps
@@ -2113,9 +2136,10 @@ object MvCatalog {
   private[spark] def lookupPublishedRelation(
       spark: SparkSession,
       name: TableIdentifier,
-      published: => Seq[MvMetadata]
+      published: => Seq[MvMetadata],
+      analyzed: Option[LogicalRelation] = None
   ): Option[MvMetadata] =
-    lookupRelation(spark, name, lookupPublished(spark, _), published)
+    lookupRelation(spark, name, id => lookupPublished(spark, id, analyzed), published)
 
   /** [[lookup]] by the name a reader's plan or recorded lineage gives a view (see [[lookupRelation]]). */
   private[spark] def lookupRelation(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
