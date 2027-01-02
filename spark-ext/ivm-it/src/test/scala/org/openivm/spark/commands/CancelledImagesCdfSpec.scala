@@ -152,6 +152,74 @@ class CancelledImagesCdfSpec extends IvmParitySpecBase("cancelled-images") with 
     assertMvCorrect("cimg5_v", query)
   }
 
+  it("nets a subscription lookup before nominating ranked owners at a mixed input cut") {
+    fact("cimg7")
+    dimension("cimg7_d")
+    val view = "cimg7_v"
+    val hash = "0123456789abcdef0123456789abcdef"
+    def query(events: String, dimension: String): String =
+      s"""WITH r AS (SELECT *, row_number() OVER (PARTITION BY id, version ORDER BY seen_at DESC, STRUCT(*)) AS rn
+         | FROM $events), d AS (SELECT id, k FROM $dimension WHERE k <> '-1')
+         | SELECT md5(concat(r.id, '-', cast(r.version AS STRING))) AS digest, r.id, r.version, r.payload, d.k
+         | FROM r LEFT JOIN d ON r.id = d.id WHERE r.rn = 1""".stripMargin
+    val body = query(
+      "default.cimg7_f WITH ('changeFeedMode'='log','skipChangeCommits'='true')",
+      "default.cimg7_d WITH ('changeFeedMode'='cdf')"
+    )
+    val expected = query("cimg7_f", "cimg7_d")
+    sql(
+      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $body"
+    )
+    def outcome =
+      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome")
+    observe("cimg7_d", 20)
+    sql("INSERT INTO cimg7_f VALUES ('new', 1, 'new:1', TIMESTAMP '2026-03-02 12:00:00', 'fresh')")
+    val writes = rewritten(view)(refreshMv(view))
+    assertMvCorrect(view, expected)
+    profiled(view, "digest_key_repair") should have size 1
+    writes shouldBe ((Versions, Versions + 1))
+    profiled(view, "change_images_netted") shouldBe Seq("inputs=1")
+
+    val before = mvDataVersion(view)
+    sql("UPDATE cimg7_d SET observed_at = NULL")
+    outcome shouldBe "cdf_net_zero_skip"
+    mvDataVersion(view) shouldBe before
+    outcome shouldBe "no_pending_deltas"
+
+    sql("INSERT INTO cimg7_d SELECT * FROM cimg7_d WHERE id = 'e1'")
+    sql("UPDATE cimg7_d SET k = '-1' WHERE id = 'e2'")
+    sql("DELETE FROM cimg7_d WHERE id = 'e3'")
+    refreshMv(view)
+    assertMvCorrect(view, expected)
+  }
+
+  it("nets the lookup of a projected membership subscription without losing its filter") {
+    fact("cimg8")
+    dimension("cimg8_d")
+    val view = "cimg8_v"
+    def query(events: String, lookup: String): String =
+      s"""SELECT f.id, CASE WHEN EXISTS (SELECT 1 FROM $lookup d WHERE d.id = f.id AND d.k <> '-1')
+         | THEN 1 ELSE 0 END AS hit FROM $events f""".stripMargin
+    val expected = """SELECT f.id, IF(d.id IS NULL, 0, 1) AS hit FROM cimg8_f f
+                     |LEFT JOIN (SELECT DISTINCT id FROM cimg8_d WHERE k <> '-1') d ON f.id = d.id""".stripMargin
+    create(
+      view,
+      query(
+        "default.cimg8_f WITH ('changeFeedMode'='log','skipChangeCommits'='true')",
+        "default.cimg8_d WITH ('changeFeedMode'='cdf')"
+      ),
+      Some(expected)
+    )
+    sql("UPDATE cimg8_d SET observed_at = NULL")
+    refreshMv(view)
+    profiled(view, "total_refresh").exists(_.contains("outcome=cdf_net_zero_skip")) shouldBe true
+    sql("UPDATE cimg8_d SET k = '-1' WHERE id = 'e1'")
+    refreshMv(view)
+    profiled(view, "membership_key_repair") should have size 1
+    assertMvCorrect(view, expected)
+  }
+
   it("repairs no group of a calendar flag view when a dimension updates a column the view does not read") {
     spark.sql(
       s"CREATE TABLE cimg6_f USING DELTA $Feed AS SELECT id, CAST(id % 8 AS INT) AS k1, CAST(id % 9 AS INT) AS k2, " +

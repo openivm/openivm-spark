@@ -189,6 +189,23 @@ class NetProjectionTerminalCdfSpec extends IvmParitySpecBase("terminal-projectio
     regular.select("id").collect().map(_.get(0)).toSeq should contain theSameElementsAs ids
   }
 
+  it("cancels identical collated bytes and NULLs but not spelling changes, signed zero or excess copies") {
+    val label = if (spark.version.startsWith("4.")) "label COLLATE UTF8_LCASE" else "label"
+    val feed = sql(
+      s"""SELECT tag, $label AS spelling, CAST(v AS DOUBLE) AS value, _change_type FROM VALUES
+         | (1, 'A', '1', 'delete'), (2, 'a', '1', 'insert'),
+         | (3, 'b', '-0.0', 'update_preimage'), (4, 'b', '0.0', 'update_postimage'),
+         | (5, NULL, NULL, 'delete'), (6, NULL, NULL, 'insert'),
+         | (7, 'c', '2', 'delete'), (8, 'c', '2', 'insert'),
+         | (9, 'd', '3', 'delete'), (10, 'd', '3', 'insert'), (11, 'd', '3', 'insert')
+         | AS changes(tag, label, v, _change_type)""".stripMargin
+    )
+    val reduced  = NetProjection.withoutCancelledImages(feed, Seq("spelling", "value")).select("tag")
+    val expected = feed.where("tag NOT BETWEEN 5 AND 8").select("tag")
+    reduced.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(reduced).count() shouldBe 0L
+  }
+
   it("reuses complete net probes and never uses a prefix of a large feed") {
     sql("CREATE TABLE probe_images(id BIGINT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     sql("INSERT INTO probe_images VALUES (1),(1),(NULL)")
