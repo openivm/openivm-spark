@@ -5,7 +5,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical.Aggregate
 import org.apache.spark.sql.functions.{coalesce, col, greatest, lit}
 import org.apache.spark.sql.types.StructType
-import org.openivm.spark.common.{DeltaTableVersion, MvMetadata, WindowStateCatalog, WindowStateJson}
+import org.openivm.spark.common.{DeltaTableVersion, MvMetadata, TempViewSql, WindowStateCatalog, WindowStateJson}
 
 /** Reuses the prototype's keyed JSON state store for the native suffix program.
   * Only tail-value seeds are cached; other state layouts keep native history
@@ -63,7 +63,7 @@ private[commands] object RunningWindowStateCache {
               val df = spark.sql(body.replace(affectedName, missingName))
               df.queryExecution.analyzed
               df
-            } finally spark.catalog.dropTempView(missingName)
+            } finally TempViewSql.dropPrivateView(spark, missingName)
           restored.unionByName(uncached)
         }
       state.createOrReplaceTempView(stateName)

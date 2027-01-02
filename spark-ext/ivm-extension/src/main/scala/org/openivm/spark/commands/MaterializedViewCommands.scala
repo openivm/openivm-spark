@@ -18286,7 +18286,7 @@ case class RefreshMaterializedViewCommand(
                       }
                   }
                 }
-              finally probe.foreach { case (name, _) => spark.catalog.dropTempView(name) }
+              finally probe.foreach { case (name, _) => TempViewSql.dropPrivateView(spark, name) }
               profile.appendStep("left_join_affected_keys", if (probe.isDefined) "scope=nested" else "", 0L)
               if (atomic.isDefined) profile.appendStep("left_join_keyed_replace", "cascade=cdf", 0L)
             } else if (recomputeDiff.isDefined) {
@@ -18370,8 +18370,8 @@ case class RefreshMaterializedViewCommand(
                     }
                   }
                 finally {
-                  spark.catalog.dropTempView(replacement)
-                  spark.catalog.dropTempView(probe)
+                  TempViewSql.dropPrivateView(spark, replacement)
+                  TempViewSql.dropPrivateView(spark, probe)
                 }
                 old.foreach { before =>
                   profile.timeStep("public_lookup_cascade") {
