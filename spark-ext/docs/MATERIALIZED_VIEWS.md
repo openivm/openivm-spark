@@ -3650,7 +3650,9 @@ With CDF change propagation, clocked queries without source tables also support
 `INCREMENTAL STRICT`: literal rows, `VALUES`, `UNION ALL` and `range()` use the same bound clock.
 A refresh at the same instant writes nothing; a later instant compares the
 new rows with the stored rows and publishes only their difference, including
-change-feed rows for dependent views. Other nondeterministic expressions,
+change-feed rows for dependent views. To preserve exact duplicate counts, a
+source-free `INCREMENTAL STRICT` clock requires an unpartitioned view with
+comparable scalar columns. Other nondeterministic expressions,
 such as `rand()` and `uuid()`, remain refused.
 
 ## Clock windows (`CLOCK_WINDOW_RECOMPUTE`)

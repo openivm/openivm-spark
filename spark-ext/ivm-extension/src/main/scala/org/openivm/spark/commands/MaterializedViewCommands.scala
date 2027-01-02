@@ -6010,6 +6010,11 @@ case class CreateMaterializedViewCommand(
       ) Some(ClockWindow.admit(spark, analyzed, qualNames, properties = properties))
       else None
     val clockWindow = clockWindowVerdict.flatMap(_.toOption)
+    if (refreshPolicy == RefreshPolicy.IncrementalStrict && qualNames.isEmpty && clocked.isDefined)
+      require(
+        partitionColumns.isEmpty && PublishedChanges.comparable(analyzed.schema),
+        "Cannot preserve exact source-free clock changes: use an unpartitioned view with comparable scalar columns"
+      )
     val compiled: CompiledRefresh = if (clocked.isDefined) {
       authoritativeClassification = clocked.map(_.classification)
       clocked.get.compiled

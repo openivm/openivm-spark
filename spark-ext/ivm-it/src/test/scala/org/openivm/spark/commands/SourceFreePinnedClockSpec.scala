@@ -118,6 +118,22 @@ class SourceFreePinnedClockSpec extends IvmParitySpecBase("source-free-pinned-cl
     checkFeed(name, before + 1L, original, "SELECT 7 AS k")
   }
 
+  Seq(("partition", "7 AS k, 1 AS p", "PARTITIONED BY (p)"), ("array", "array(7) AS k", "")).foreach {
+    case (kind, columns, layout) =>
+      it(s"refuses a source-free clock without exact changes for shrinking $kind duplicates") {
+        val name = s"sfpc_duplicate_$kind"
+        val at   = java.time.Instant.ofEpochMilli(spark.sparkContext.startTime).toString
+        val one  = s"SELECT $columns"
+        val two  = s"$one UNION ALL $one"
+        intercept[IllegalArgumentException] {
+          sql(
+            s"CREATE MATERIALIZED VIEW $name $layout REFRESH POLICY INCREMENTAL STRICT AS $two WHERE CURRENT_TIMESTAMP() = TIMESTAMP '$at'"
+          )
+        }.getMessage should include("exact source-free clock changes")
+        MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(name)) shouldBe None
+      }
+  }
+
   it("keeps a lone timestamp column pinned and publishes its exact change after a cold restart") {
     val name                     = "sfpc_clock_only"
     val query                    = "SELECT CURRENT_TIMESTAMP() AS ingestion_utc_time"
