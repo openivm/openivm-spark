@@ -59,10 +59,12 @@ private[commands] object UnpublishedRefreshDriver {
       lease: Boolean = true,
       full: Boolean = false,
       aggregate: Boolean = false,
-      limited: String = ""
+      limited: String = "",
+      logInput: String = "",
+      change: String = "append"
   ) {
     def args: Seq[String] =
-      Seq[Any](prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate, limited)
+      Seq[Any](prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate, limited, logInput, change)
         .map(_.toString)
   }
 
@@ -82,7 +84,9 @@ private[commands] object UnpublishedRefreshDriver {
       args(11).toBoolean,
       args(12).toBoolean,
       args(13).toBoolean,
-      args.lift(14).getOrElse("")
+      args.lift(14).getOrElse(""),
+      args.lift(15).getOrElse(""),
+      args.lift(16).getOrElse("append")
     )
     val result = root.resolve(s"$phase.result")
     try {
@@ -143,6 +147,7 @@ private[commands] object UnpublishedRefreshDriver {
   private final case class State(
       parentHead: Long,
       parentLast: Long,
+      parentCursor: String,
       childHead: Long,
       childLast: Long,
       childCursor: String,
@@ -154,10 +159,14 @@ private[commands] object UnpublishedRefreshDriver {
     private val labels = s"${c.prefix}_labels"
     private val parent = s"${c.prefix}_parent"
     private val child  = s"${c.prefix}_child"
-    private val body =
+    private def from(table: String): String =
+      if (c.logInput == "path")
+        s"delta.`${spark.sessionState.catalog.getTableMetadata(TableIdentifier(table)).location}`"
+      else table
+    private lazy val body =
       if (c.window) s"SELECT id, label, ROW_NUMBER() OVER (ORDER BY id, label) AS pos FROM $labels"
       else if (c.aggregate)
-        s"SELECT label AS g, COUNT(*) AS n, SUM(id) AS s, AVG(CAST(id AS DECIMAL(12,2))) AS m FROM $labels " +
+        s"SELECT label AS g, COUNT(*) AS n, SUM(id) AS s, AVG(CAST(id AS DECIMAL(12,2))) AS m FROM ${from(labels)} " +
           "GROUP BY label"
       else if (c.limited == "first")
         s"SELECT id, label, n FROM (SELECT f.id, d.label, COUNT(*) OVER (PARTITION BY f.id) AS n, ROW_NUMBER() OVER (" +
@@ -166,7 +175,7 @@ private[commands] object UnpublishedRefreshDriver {
         "SELECT DISTINCT id, label, n, total FROM (SELECT id, label, COUNT(*) OVER (PARTITION BY id, label) AS n, " +
           "SUM(id) OVER (PARTITION BY id, label ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) " +
           s"AS total FROM (SELECT id, 'item' AS label FROM $items UNION ALL SELECT id, label FROM $labels) AS members)"
-      else s"SELECT f.id, d.label FROM $items f LEFT JOIN $labels d ON f.id = d.id"
+      else s"SELECT f.id, d.label FROM ${from(items)} f LEFT JOIN ${from(labels)} d ON f.id = d.id"
     private val columns =
       if (c.window) "id, label, pos"
       else if (c.aggregate) "g, n, s, m"
@@ -204,7 +213,15 @@ private[commands] object UnpublishedRefreshDriver {
         m.sourceTables.map(source => s"$source@${CdfWatermarkCatalog.get(spark, name, source)}")).sorted.mkString(";")
     }
     private def state(): State =
-      State(head(parent), meta(parent).lastVersion, head(child), meta(child).lastVersion, cursor(child), pending(child))
+      State(
+        head(parent),
+        meta(parent).lastVersion,
+        cursor(parent),
+        head(child),
+        meta(child).lastVersion,
+        cursor(child),
+        pending(child)
+      )
 
     private def refresh(mv: String): Either[String, String] =
       Try(spark.sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$Hash' IF EXISTS").head()).toEither match {
@@ -260,12 +277,14 @@ private[commands] object UnpublishedRefreshDriver {
     }
 
     def crash(): Unit = {
-      val cdf = if (c.mode == "cdf") " TBLPROPERTIES ('delta.enableChangeDataFeed'='true')" else ""
+      val cdf =
+        if (c.mode == "cdf") s" TBLPROPERTIES ('delta.enableChangeDataFeed'='${c.logInput.isEmpty}')" else ""
       sql(s"CREATE TABLE $items (id INT) USING DELTA$cdf")
       sql(s"CREATE TABLE $labels (id INT, label STRING) USING DELTA$cdf")
       sql(s"INSERT INTO $items VALUES (1), (1), (2)")
       // A window that starts with rows deletes them before it inserts their new positions.
       if (c.window || c.aggregate) sql(s"INSERT INTO $labels VALUES (5, 'z')")
+      if (c.logInput.nonEmpty) sql(s"INSERT INTO $labels VALUES (2, 'x'), (2, 'w'), (1, 'v')")
       create(parent, body)
       create(child, reader(parent))
       if (c.limited.nonEmpty)
@@ -280,7 +299,13 @@ private[commands] object UnpublishedRefreshDriver {
                else Nil)
           )
         )
-      sql(s"INSERT INTO $labels VALUES (1, 'a')")
+      c.change match {
+        case "append"    => sql(s"INSERT INTO $labels VALUES (1, 'a')")
+        case "update"    => sql(s"UPDATE $labels SET label = 'y' WHERE label = 'x'")
+        case "delete"    => sql(s"DELETE FROM $labels WHERE label = 'x'")
+        case "overwrite" => sql(s"INSERT OVERWRITE TABLE $labels VALUES (1, 'reset'), (2, 'new')")
+        case other      => throw new IllegalArgumentException(s"Unknown source change: $other")
+      }
       if (c.sync) OpenIvmStateSync.backupNow(spark)
       def stop(): Unit                  = Runtime.getRuntime.halt(73)
       def run(): Either[String, String] = if (c.full) refreshFull(parent) else refresh(parent)
@@ -562,10 +587,12 @@ abstract class UnpublishedRefreshCrashBase extends AnyFunSpec with Matchers {
       lease: Boolean = true,
       full: Boolean = false,
       aggregate: Boolean = false,
-      limited: String = ""
+      limited: String = "",
+      logInput: String = "",
+      change: String = "append"
   ): Unit = {
     val c = UnpublishedRefreshDriver
-      .Case(prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate, limited)
+      .Case(prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate, limited, logInput, change)
     val root = Paths.get("target").toAbsolutePath.resolve(s"$prefix-${UUID.randomUUID().toString.take(8)}")
     Files.createDirectories(root)
     for ((phase, exit) <- Seq("crash" -> 73, "recover" -> 0)) {
@@ -636,6 +663,49 @@ class UnpublishedRefreshCdfRecoverySpec extends UnpublishedRefreshCrashBase {
 
   it("publishes a small view that was computed first and stopped after its commit") {
     crashAndRecover("cdf", "k1", "strict", sync = true, "retry", limited = "first")
+  }
+}
+
+class UnpublishedRefreshLogJoinSpec extends UnpublishedRefreshCrashBase {
+  protected val prefix = "urlj"
+
+  Seq("table", "path").foreach { input =>
+    it(s"publishes a STRICT join append from a $input source without change feed after losing local state") {
+      crashAndRecover("cdf", "k1", "strict", sync = true, "retry", logInput = input)
+    }
+  }
+
+  Seq("update", "delete").foreach { change =>
+    it(s"publishes a STRICT join $change from sources without change feed after losing local state") {
+      crashAndRecover("cdf", "k1", "strict", sync = true, "retry", logInput = "path", change = change)
+    }
+  }
+}
+
+class UnpublishedRefreshLogGroupSpec extends UnpublishedRefreshCrashBase {
+  protected val prefix = "urlg"
+
+  Seq("append", "update", "delete", "overwrite").foreach { change =>
+    it(s"publishes a STRICT grouped $change from a source without change feed after losing local state") {
+      crashAndRecover(
+        "cdf",
+        "k1",
+        "strict",
+        sync = true,
+        "retry",
+        aggregate = true,
+        logInput = "path",
+        change = change
+      )
+    }
+  }
+}
+
+class UnpublishedRefreshLogForeignSpec extends UnpublishedRefreshCrashBase {
+  protected val prefix = "urlf"
+
+  it("refuses a foreign write after a stopped non-CDF refresh without advancing rows or cursors") {
+    crashAndRecover("cdf", "k1", "strict", sync = true, "foreign", logInput = "path")
   }
 }
 

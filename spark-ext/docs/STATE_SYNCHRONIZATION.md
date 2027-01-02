@@ -607,6 +607,13 @@ still possible after a target write.
    unpublished local change may need replay. Resolve any missing history
    before continuing.
 
+A STRICT retry can publish a completed refresh's target commit after losing
+its local bookkeeping, including when ordinary Delta inputs have change data
+feed disabled. The commit's recorded intent must prove the same target,
+definition, prior state and source-version cut; the target history must prove
+the refresh's write without an intervening foreign write. Adoption does not
+write the target again.
+
 If a strict refresh reports `state_lag` after a restore, keep the target
 and its history intact until the refresh can prove the intervening writes.
 For inputs with `skipChangeCommits`, the view can still contain rows that
