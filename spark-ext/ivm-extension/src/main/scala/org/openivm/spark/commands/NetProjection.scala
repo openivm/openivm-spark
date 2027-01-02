@@ -64,19 +64,18 @@ private[commands] object NetProjection {
   def consolidateChanges(rows: DataFrame, observe: Long => Unit): DataFrame =
     consolidated(CompactCdfWrite.forGrouping(rows, observe))
 
+  def unusedName(rows: DataFrame, prefix: String): String =
+    Iterator.from(0).map(n => s"${prefix}_$n").find(name => !rows.columns.exists(_.equalsIgnoreCase(name))).get
+
   def consolidated(rows: DataFrame): DataFrame = {
     val fields = rows.schema.fields.toSeq.filterNot(_.name == SignColumn)
     val weight = coalesce(sum(col(SignColumn)), raise_error(lit("Invalid net row count")))
     // SQL grouping equates the signs of zero and normalizes NaN payloads.
     // Group on the raw bits and keep one original value per exact group.
     // spark.sql.retainGroupColumns decides whether Spark adds the grouping columns to the result: name them apart.
-    def group(i: Int): String =
-      Iterator
-        .from(0)
-        .map(n => s"openivm_group_${i}_$n")
-        .find(name => !rows.columns.exists(_.equalsIgnoreCase(name)))
-        .get
-    val keys = fields.zipWithIndex.map { case (field, i) => CdfNetChangeGrouping.key(field).as(group(i)) }
+    val keys = fields.zipWithIndex.map { case (field, i) =>
+      CdfNetChangeGrouping.key(field).as(unusedName(rows, s"openivm_group_$i"))
+    }
     val values = fields.map { f =>
       val value = col(quote(f.name))
       if (CdfNetChangeGrouping.lossless(f.dataType)) value else first(value).as(f.name)
@@ -123,12 +122,7 @@ private[commands] object NetProjection {
       !fields.forall(f => f.dataType.isInstanceOf[StringType] || CdfNetChangeGrouping.supports(f.dataType))
     ) rows
     else {
-      def unused(prefix: String): String = Iterator
-        .from(0)
-        .map(i => s"${prefix}_$i")
-        .find(n => !rows.columns.exists(_.equalsIgnoreCase(n)))
-        .get
-      val net = unused("openivm_image_net")
+      val net = unusedName(rows, "openivm_image_net")
       val rebuilt = fields.collect {
         case f if f.dataType.isInstanceOf[StringType] =>
           coalesce(instr(col(quote(f.name)).cast(StringType), Replacement) > 0, lit(false))
@@ -140,7 +134,7 @@ private[commands] object NetProjection {
         .grouped(4)
         .zipWithIndex
         .map { case (terms, i) =>
-          unused(s"openivm_image_rebuilt_$i") -> terms.reduce(_ || _)
+          unusedName(rows, s"openivm_image_rebuilt_$i") -> terms.reduce(_ || _)
         }
         .toSeq
       // Collation equality may erase a spelling change the view projects.

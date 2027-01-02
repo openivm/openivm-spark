@@ -1,6 +1,7 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.CatalystTypeConverters
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{ApplyFunctionExpression, Expression, SparkVersion}
 import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
@@ -246,23 +247,43 @@ private[spark] object SqlSettingsDigestInput {
     "lateralColumnAlias.enableImplicitResolution"
   ).map("spark.sql." + _)
 
-  // Recorded only when turned off: digests of this format were taken before it counted.
-  private val SecondOffsets = "spark.sql.files.supportSecondOffsetFormat"
+  // Recorded only when they differ from Spark's default: digests of this format were taken before they counted. The
+  // optimizer flags are the ones that change a query's rows, not only its plan or whether it runs.
+  private val CountedWhenChanged = Map(
+    "files.supportSecondOffsetFormat"                                         -> "true",
+    "optimizer.decorrelateExistsSubqueryLegacyIncorrectCountHandling.enabled" -> "false",
+    "optimizer.decorrelateInnerQuery.enabled"                                 -> "true",
+    "optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled"       -> "false",
+    "optimizer.decorrelateSubqueryPreventConstantHoldingForCountBug.enabled"  -> "true",
+    "optimizer.decorrelateUnionOrSetOpUnderLimit.enabled"                     -> "true",
+    "optimizer.enableJsonExpressionOptimization"                              -> "true",
+    "optimizer.excludedRules"                                                 -> "",
+    "optimizer.metadataOnly"                                                  -> "false",
+    "optimizer.nestedSchemaPruning.enabled"                                   -> "true"
+  ).map { case (key, default) => s"spark.sql.$key" -> default }
 
-  /** The exact Spark version, for `plans` that read it: a patch release changes their rows. */
-  def readVersion(spark: SparkSession, plans: Seq[LogicalPlan]): Map[String, String] =
+  /** The exact Spark version, for `plans` that read it: a patch release changes their rows. Spark 3.5 evaluates VALUES
+    * as it analyzes them, which leaves only the version's text.
+    */
+  def readVersion(spark: SparkSession, plans: Seq[LogicalPlan]): Map[String, String] = {
+    lazy val release = """^\d+\.\d+\.\d+""".r.findFirstIn(spark.version).getOrElse(spark.version)
     if (
       plans.exists(_.collectWithSubqueries {
         case node if node.expressions.exists(_.exists(_.isInstanceOf[SparkVersion])) => node
+        case values: LocalRelation
+            if values.data.exists(CatalystTypeConverters.convertToScala(_, values.schema).toString.contains(release)) =>
+          values
       }.nonEmpty)
     ) Map("spark.sql.version()" -> spark.version)
     else Map.empty
+  }
 
   /** Named semantic keys use effective values; catalog options remain scoped to the query's inputs. */
   def semantic(spark: SparkSession, ignored: Set[String] = Set.empty): Map[String, String] = {
-    def include(key: String): Boolean = SemanticDefaults(key) || key == SecondOffsets || key.startsWith(CatalogPrefix)
+    def include(key: String): Boolean =
+      SemanticDefaults(key) || CountedWhenChanged.contains(key) || key.startsWith(CatalogPrefix)
     val input = effective(spark, ignored, Some(include))
-      .filter { case (key, value) => include(key) && (key != SecondOffsets || value != "true") }
+      .filter { case (key, value) => include(key) && !CountedWhenChanged.get(key).contains(value) }
       .map {
         // Both encodings preserve microseconds; TIMESTAMP_MILLIS truncates persisted Delta values.
         case (key @ "spark.sql.parquet.outputTimestampType", "INT96" | "TIMESTAMP_MICROS") =>

@@ -155,15 +155,30 @@ takeover still has its original unowned destination at the authorized UUID and
 version, `SHOW OPENIVM REFRESH ELIGIBILITY` returns `lifecycle_required` with
 `public_relation_missing`. The probe does not publish or renew a stale guard.
 Repeat the identical CREATE IF NOT EXISTS to finish publication before REFRESH.
+This also applies to an unowned destination with a matching schema and
+`openivm.publish.replace=true`: only CREATE can apply its declared Delta properties.
+If publication stopped after the destination commit, an idle REFRESH invalidates
+cached readers without creating another Delta version.
 For a new destination reserved while empty, this retry can commit version zero
 without reading or deleting staged Parquet files or Delta's version-zero
 rename temporaries. A temporary file is never treated as a committed version.
 At a managed lakehouse path, the view's constrained CREATE and the reserved
 publication can retry beside OneLake's conversion records and its auto-discovered
-MANAGED Delta entry for that exact path. Other registrations still refuse.
-An occupied destination is still refused at the original CREATE.
+MANAGED Delta entry for that exact path. Other registrations still refuse,
+even if the intended destination name is absent and a different table claims
+the staged files.
+An occupied destination is still refused at the original CREATE. Once the
+publisher registers, another view cannot claim its destination, even before
+the first public file is staged.
+For a new partitioned publication at least one visible output column must be
+unpartitioned. Hidden maintenance columns do not count.
+Inherited partition keys use the spelling of the new output columns. A public
+write refuses empty strings, the Hive default partition marker and malformed
+UTF-8 in string partition keys rather than storing a different value. Use an
+unpartitioned destination for such keys.
 Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
-(subject to retention) and `openivm.publication.reason=replace_takeover`.
+(subject to retention). Only a replacement takeover with
+`openivm.publish.replace=true` sets `openivm.publication.reason=replace_takeover`.
 A concurrent destination change refuses the commit. Location checks
 and a still-registered publisher's ownership still refuse; the default remains parity-only.
 After an OpenIVM DROP, a new CREATE with `openivm.publish.replace=true` may
@@ -178,14 +193,16 @@ data. Dropping, renaming, or retyping columns rewrites the data and schema in on
 commit, retaining layout settings that still apply. CREATE refuses before registering
 the publisher if the retained partition or clustering keys cannot describe the new
 schema, or a nested addition or reorder cannot preserve the destination's exact
-change feed. Use a compatible schema or publish to a new destination. Declared
+change feed, including a feed enabled by the takeover itself.
+Use a compatible schema or publish to a new destination. Declared
 statistics columns and deletion-vector settings apply to the takeover itself.
 Existing STRICT readers
 may need to rebuild after an incompatible schema change. A CDF reader that
 binds by name can accept a proven publication reorder even when no rows change.
 Rebuild readers that use `WITH`, `SELECT *`, `STRUCT(*)`, set operations or
 positional column aliases: a reorder can change which row a window ranks first
-even when the input rows have not changed.
+even when the input rows have not changed. A positional reader can also change
+which column it reads even if it projects only one column.
 Do not reclaim after restoring OpenIVM state to an older point than the live
 catalog and Delta tables: an out-of-date catalog can omit a live publisher.
 Existing STRICT consumers, including clocked views, consume a takeover's proven
@@ -194,7 +211,24 @@ Exact log/CDF readers also replay partial publications when joined to skip-liste
 inputs, preserving those inputs' accepted rows. This requires the publication's
 own commit receipt; inherited or stale receipt metadata is not proof.
 When the published table itself is skip-listed, the reader accepts insert-only
-publications and skips publications that change or remove existing rows.
+publications and skips publications that change or remove existing rows. It
+restarts the input, as at any replacement of the whole table, at these:
+
+- a `REFRESH ... FULL` of the publisher, with or without `openivm.publish.replace`
+- an `ALTER ... RESUME INPUTS` or `ALTER ... SET REFRESH POLICY` of the publisher
+  that publishes
+- a `CREATE OR REPLACE` of the publisher with another definition, and a handoff
+  with `openivm.publish.previous`
+- a CREATE that takes over or reclaims the table with `openivm.publish.replace`,
+  including an incompatible schema rewrite, and a REFRESH that repairs what another writer changed
+- every change to a table with an ARRAY, MAP or STRUCT column
+
+With `spark.openivm.deltaInputs.skipChangeCommits.onReset=fail` the reader's
+refresh refuses instead. The publication's commit says which kind it is, in front
+of the session's own `spark.databricks.delta.commitInfo.userMetadata`. One from a
+build that didn't say so restarts the input if it rewrote every file or repaired
+another writer's change.
+
 When publication uses deletion vectors with CDF enabled, the same commit records
 the net deleted and inserted copies in the feed. Unchanged rows in a partially
 retired file no longer appear as matching deletes and inserts.
@@ -210,8 +244,9 @@ one-time `REFRESH MATERIALIZED VIEW ... FULL` recovery before incremental refres
    captured cuts; a mismatch leaves `sales` untouched. Verify the receipt in
    `DESCRIBE DETAIL dbo.sales`: `openivm.publication.originalVersion` is the
    rollback version, `generation` and `version` (same prefix) identify the MV
-   backing cut, `commit` the publication version, and `refreshId` the latest
-   command (the same `refresh_id` returned by a hash-guarded refresh). Keep
+   backing cut, `commit` the publication version, and `refreshId` the command
+   that wrote that version. An idle hash-guarded refresh returns its own
+   `refresh_id` without changing the publication receipt. Keep
    `spark.sql.files.ignoreMissingFiles` and `spark.sql.files.ignoreCorruptFiles`
    false. Refresh with `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1`.
    Confirm parity, endpoint/shortcut visibility and Direct Lake refresh before
@@ -251,7 +286,9 @@ can skip files using known partition values or supported Delta statistics.
 A limit or expired backing change history can require comparing the current
 backing and public snapshots, preserving row multiplicity and reconciling their
 net difference. Missing history never becomes an empty change set and does
-not bypass the destination's external-write guard. For a DV-enabled publication,
+not bypass the destination's external-write guard. The first changed text
+publication after upgrading a legacy publisher compares the snapshots once to
+repair any normalized UTF-8 copies. For a DV-enabled publication,
 an incremental feed removing more than half its logical rows can replace its
 files in one transaction instead of locating every removed copy and writing
 explicit change files. This requires complete row counts accounting for existing
@@ -785,9 +822,10 @@ New fingerprints use effective values of named semantic settings (time zone,
 ANSI, legacy, parser, datetime, decimal, collation, timestamp write precision
 and file-read policies), whether set or defaulted, plus the registrations and
 options of catalogs the
-query reads. Other settings, including unknown vendor settings,
-do not count, whether explicit or defaulted. Execution sizing, adaptive/optimizer
-tuning, UI retention and V-Order settings do not change these fingerprints.
+query reads. The optimizer settings that can change rows, not only the plan,
+count once they differ from Spark's default. Other settings, including unknown
+vendor settings, do not count, whether explicit or defaulted. Execution sizing,
+adaptive tuning, UI retention and V-Order settings do not change these fingerprints.
 For `spark.sql.parquet.outputTimestampType`, `INT96` and `TIMESTAMP_MICROS`
 are equivalent because both preserve microseconds. If the caller uses
 `TIMESTAMP_MILLIS`, CREATE and REFRESH write their own tables with
@@ -980,16 +1018,14 @@ matches NaN, and only `<=>` matches NULL to NULL. The row comparison
 still checks the original floating-point bits, so a sign-only payload
 change is not lost.
 
-**Settings a view records.** OpenIVM reads `spark.sql.*` entries from the
-SQLConf registry through their typed getters and string converters. Unlike
-the display list this includes internal entries and resolves fallback values.
-An internal default is represented by absence, even after lazy registration
-or an explicit `SET` to that default. Explicit unregistered settings count
-too. This covers ANSI, parser, time policy, reader and new SQL options without
-a list of semantic switches. Older digests must still match their original
-representation on the same runtime.
+**Settings a view records.** OpenIVM reads the named settings above through
+their typed getters and string converters, so internal entries and fallback
+values resolve as Spark uses them. A setting outside that list does not count,
+even when a Spark extension or vendor build lets it change rows: recreate or
+rebuild the view after changing one. Older digests must still match their
+original representation on the same runtime.
 
-For ordinary incremental rows, the digest excludes execution tuning
+Execution tuning stays outside the list
 (`spark.sql.adaptive.*`, `spark.sql.autoBroadcastJoinThreshold`,
 `spark.sql.optimizer.runtime*`), `spark.sql.shuffle.partitions` and
 `spark.sql.files.{openCostInBytes,maxPartitionBytes,minPartitionNum,maxPartitionNum}`.
@@ -1009,13 +1045,11 @@ them, a second digest must match even the formerly excluded values.
 
 The shared settings input also leaves out
 `spark.sql.warehouse.dir`, which only places tables a statement creates, and
-the options `spark.sql.catalog.<name>.<option>` of a registered catalog whose
-tables and functions the view's query never uses. The registration
-`spark.sql.catalog.<name>` always counts, because it changes how names
-resolve. A view recorded before this rule keeps matching while those settings
-keep their values; after it is recreated or rebuilt they can change freely.
-The opt-in grouped window state still hashes every setting, so an earlier
-release can read it; after either kind changes, its view refreshes through the
+the registration `spark.sql.catalog.<name>` and options of a catalog whose
+tables and functions the view's query never uses. A view recorded before this
+rule keeps matching while those settings keep their values; after it is
+recreated or rebuilt they can change freely. The opt-in grouped window state
+records the same settings; after one changes, its view refreshes through the
 ordinary incremental window path.
 
 **Upgrading incremental views.**
@@ -1119,7 +1153,27 @@ The last case covers three shapes:
   `collect_set`.
 - A `LIMIT`, `OFFSET` or `tail`.
 
-Any of these is refused when its partition, grouping and ordering don't
+For a new `INCREMENTAL STRICT` view, CREATE, EXPLAIN CREATE and VALIDATE ONLY
+append the input row to an ambiguous, order-sensitive `ROWS` window when they
+can prove the result deterministic. For sortable columns the engine writes
+the field list explicitly, so a later schema change cannot widen the key. A
+stored MAP with exactly sortable keys and values is ordered by its sorted
+entries and then its original entry sequence; a computed or unsupported MAP
+is not guessed. EXPLAIN lists the added terms in `completed_window_orders`,
+and the CREATE profile lists them under `complete_window_order`.
+
+Completing the order selects one result the authored query already permits.
+Rows identical in every observable field are interchangeable.
+The registered query includes the tie-breaker, so refresh
+and verification use the same order. Restating the authored CREATE reuses its original
+choice of calls, even if a change upstream adds or invalidates a uniqueness proof.
+Approval and recovery of an interrupted first load use that same choice.
+Already-total orders, `RANK` and the
+other peer-sensitive functions, and `RANGE` frames stay as written, even when
+two functions share a named window. This does not rewrite existing views or
+change `AUTO` or `FULL`.
+
+Any remaining ambiguity is refused when its partition, grouping and ordering don't
 order its input rows totally. `RANK`, `DENSE_RANK`, `PERCENT_RANK`,
 `CUME_DIST`, aggregates over a `RANGE` frame or the whole partition, and
 sorted lists such as `sort_array(collect_set(...))` or
@@ -1392,12 +1446,19 @@ ranking can be NULL, the suggested fix keeps those rows out with
 branch, such as `CASE WHEN active THEN struct(updated_at, status) END`, ranks
 rows by that branch.
 
+Use the same tie-break order for sibling winners. With tied inputs `(a,b) =
+(1,9), (9,1)`, ranking each `max_by` by its own return column can produce
+`(9,9)`, which neither row contains. For a shared `updated_at` ranking, use
+`struct(updated_at, a, b)` for both calls and keep each call's NULL guard and filter.
+
 `struct(*)` names the columns of the query's `FROM` clause. Spark rejects it
 in a query's own `ORDER BY` (list the columns instead) and, outside an
 aggregate function, in a `GROUP BY` query, so the engine suggests it only
-where it is valid. `MAP`, `VARIANT` and `INTERVAL` columns can't be ordered:
-select only the columns that the view needs before the window, then add the
-tiebreak.
+where it is valid. For a top-level `MAP` with exactly comparable, sortable keys
+and values, completion orders its entries both sorted and in their original
+sequence; NULL and empty maps remain distinct. If an input has no proven
+sortable representation, select only the columns the view needs before the
+window or provide a unique key.
 
 Rows can also tie because a view the query joins matches a row more than once.
 When the columns that would break the tie reach the output only through an
@@ -1582,8 +1643,10 @@ UNION arms use the same exact-text path even when they share one source.
 The existing deterministic-expression, result-type and historical-state
 proofs still apply; unsupported shapes keep their existing refusal or
 recovery decisions rather than bypassing those proofs. Change images and
-their intercept cascades retain the original bytes. Retained appends keep
-their existing decoder.
+their intercept cascades retain the original bytes. CDF appends and history
+replay read text byte for byte, including for existing retained copies.
+Already stored rows are not re-decoded. New retained CDF copies containing
+text record a byte-exact scan proof that older engines refuse to open.
 
 For a deterministic projection over one non-skipping, unmanaged Delta input,
 refresh can replace the view in one commit when changed-file actions retire
@@ -3788,7 +3851,9 @@ With CDF change propagation, clocked queries without source tables also support
 `INCREMENTAL STRICT`: literal rows, `VALUES`, `UNION ALL` and `range()` use the same bound clock.
 A refresh at the same instant writes nothing; a later instant compares the
 new rows with the stored rows and publishes only their difference, including
-change-feed rows for dependent views. Other nondeterministic expressions,
+change-feed rows for dependent views. To preserve exact duplicate counts, a
+source-free `INCREMENTAL STRICT` clock requires an unpartitioned view with
+comparable scalar columns. Other nondeterministic expressions,
 such as `rand()` and `uuid()`, remain refused.
 
 ## Clock windows (`CLOCK_WINDOW_RECOMPUTE`)
@@ -4385,8 +4450,8 @@ Spark value is then used unchanged. It is applied only to the REFRESH's isolated
 session: CREATE, the calling session, sibling refreshes and ordinary SQL keep
 their own value. It tunes planning cost only, so it does not change refresh
 types or rows. Persisted-state fingerprints (the FULL no-op source snapshot and
-the grouped-state identity) are computed from the value the refresh inherited,
-so toggling the gate never invalidates existing state.
+the grouped-state identity) leave the setting out, and earlier ones are checked with
+the value the refresh inherited, so toggling the gate never invalidates existing state.
 
 Set `spark.openivm.profile.refresh` in the issuing session to override its startup default for subsequent commands.
 With `spark.openivm.profile.refresh=true`, `SHOW OPENIVM REFRESH PROFILE` records

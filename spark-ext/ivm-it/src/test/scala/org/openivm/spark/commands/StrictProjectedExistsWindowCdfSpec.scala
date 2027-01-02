@@ -129,6 +129,34 @@ class StrictProjectedExistsWindowCdfSpec extends IvmParitySpecBase("strict-proje
     run("spxl", latest("spxl"))
   }
 
+  it("preserves the filter guarding an ANSI cast in a projected EXISTS repair") {
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "true")) {
+      val view = "spx_guard_mv"
+      val query =
+        """SELECT t.hit AS matched, t.id AS account FROM (
+          |  SELECT CAST(f.k AS INT) AS id,
+          |    CASE WHEN EXISTS (SELECT 1 FROM spx_guard_dim d WHERE d.k = f.k) THEN 1 ELSE 0 END AS hit
+          |  FROM spx_guard_fact f WHERE f.keep
+          |) t""".stripMargin
+      sql(s"CREATE TABLE spx_guard_fact (k STRING, keep BOOLEAN) USING DELTA TBLPROPERTIES ($cdfTblProps)")
+      sql(s"CREATE TABLE spx_guard_dim (k STRING) USING DELTA TBLPROPERTIES ($cdfTblProps)")
+      sql("INSERT INTO spx_guard_fact VALUES ('1', true)")
+      sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
+      val start = mvDataVersion(view)
+      Seq(
+        "INSERT INTO spx_guard_fact VALUES ('bad', false)",
+        "INSERT INTO spx_guard_dim VALUES ('bad')",
+        "INSERT INTO spx_guard_dim VALUES ('1')"
+      ).zipWithIndex.foreach { case (change, index) =>
+        sql(change)
+        val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+        assertMvCorrect(view, query)
+        if (index < 2) mvDataVersion(view) shouldBe start
+        else receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+      }
+    }
+  }
+
   it("still refuses a projected scalar subquery, at CREATE") {
     val p = "spxs"
     val q =

@@ -14,6 +14,7 @@ import org.apache.spark.unsafe.types.UTF8String
 import org.openivm.spark.common.rocksdb.{
   OpenIvmRocksDB,
   OpenIvmRocksDBBatchOps,
+  OpenIvmRocksDBConf,
   OpenIvmRocksDBRegistry,
   OpenIvmStateBarrier,
   OpenIvmStateSync,
@@ -26,6 +27,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.{FileVisitResult, Files, LinkOption, Path, Paths, SimpleFileVisitor}
 import java.security.MessageDigest
 import java.sql.Timestamp
+import java.util.concurrent.TimeUnit
 import scala.util.{Success, Try}
 import scala.util.control.NonFatal
 
@@ -1155,20 +1157,29 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
   def noneRegistered(spark: SparkSession, matches: MvMetadata => Boolean): Boolean = {
     OpenIvmStateSync.maybeRestore(spark)
+    val waitNanos = TimeUnit.MILLISECONDS.toNanos(OpenIvmRocksDBConf.fromSpark(spark).lockTimeoutMs)
     OpenIvmStatePaths.mvDbPathsForOwnershipProof(spark).forall { path =>
       val stored = OpenIvmStateBarrier.withMetadataRead(path) {
-        if (OpenIvmRocksDBRegistry.isInitializingNewDb(path)) None
-        else
-          OpenIvmRocksDBRegistry
-            .read(spark, path, MetadataFamilies, None, waitForFirstOpen = true) { reader =>
-              val stored = readMetadataFrom(reader)
-              require(stored.nonEmpty || registration(reader.get).isEmpty, s"Incomplete MV registration at $path")
-              stored
-            }
-            .getOrElse {
-              if (Files.notExists(Paths.get(path), LinkOption.NOFOLLOW_LINKS)) None
-              else throw new java.io.IOException(s"Cannot read MV registration at $path")
-            }
+        val started = System.nanoTime()
+        var result  = Option.empty[Option[MvMetadata]]
+        while (result.isEmpty) {
+          if (OpenIvmRocksDBRegistry.isInitializingNewDb(path)) result = Some(None)
+          else
+            result = OpenIvmRocksDBRegistry
+              .read(spark, path, MetadataFamilies, None, waitForFirstOpen = true) { reader =>
+                val stored = readMetadataFrom(reader)
+                require(stored.nonEmpty || registration(reader.get).isEmpty, s"Incomplete MV registration at $path")
+                stored
+              }
+              .orElse(if (Files.notExists(Paths.get(path), LinkOption.NOFOLLOW_LINKS)) Some(None) else None)
+          // A DROP deletes the folder last, and a first open in multi-process mode creates it first.
+          if (result.isEmpty) {
+            if (System.nanoTime() - started > waitNanos)
+              throw new java.io.IOException(s"Cannot read MV registration at $path")
+            Thread.sleep(25L)
+          }
+        }
+        result.flatten
       }
       !stored.exists(matches)
     }
@@ -1832,16 +1843,35 @@ object MvCatalog {
     }.toSet
   }
 
+  // A key proof already has the exact Delta leaf the query reads. For a direct session-catalog table,
+  // its qualified entry, backing path and generation establish the legacy registration without reanalyzing its name.
+  private def matchesAnalyzedTable(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      relation: LogicalRelation
+  ): Boolean =
+    !meta.usesBackingDataTable && name.catalog
+      .getOrElse(spark.catalog.currentCatalog())
+      .equalsIgnoreCase("spark_catalog") &&
+      relation.catalogTable.exists(t => t.identifier == name && t.tableType != CatalogTableType.VIEW) &&
+      StatementRelations.fileIndex(relation).exists { index =>
+        meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(index.snapshotAtAnalysis.metadata.id) &&
+        sameBackingPath(spark, meta, index.deltaLog)
+      }
+
   private def resolveLookup(
       spark: SparkSession,
       name: TableIdentifier,
       read: TableIdentifier => Option[MvMetadata],
-      allowUnresolvedLegacy: Boolean
+      allowUnresolvedLegacy: Boolean,
+      analyzed: Option[LogicalRelation] = None
   ): Option[MvMetadata] = {
     val qualified = qualifiedName(spark, name)
     val found = read(qualified).orElse {
       val legacy = TableIdentifier(name.table)
       read(legacy).filter { meta =>
+        analyzed.exists(matchesAnalyzedTable(spark, qualified, meta, _)) ||
         legacyMatchesHeld(spark, qualified, meta).getOrElse(allowUnresolvedLegacy && name.database.isEmpty)
       }
     }
@@ -2102,9 +2132,13 @@ object MvCatalog {
     storedReader(spark)(name)
 
   /** Another view's metadata, read without taking or keeping its state store (see [[MvCatalogBackend]]). */
-  private[spark] def lookupPublished(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {
+  private[spark] def lookupPublished(
+      spark: SparkSession,
+      name: TableIdentifier,
+      analyzed: Option[LogicalRelation] = None
+  ): Option[MvMetadata] = {
     val selected = backend(spark)
-    resolveLookup(spark, name, selected.lookupPublished(spark, _), allowUnresolvedLegacy = false)
+    resolveLookup(spark, name, selected.lookupPublished(spark, _), allowUnresolvedLegacy = false, analyzed = analyzed)
   }
 
   /** [[lookupPublished]] by the name a reader's plan gives a view (see [[lookupRelation]]). Nothing here takes or keeps
@@ -2113,9 +2147,10 @@ object MvCatalog {
   private[spark] def lookupPublishedRelation(
       spark: SparkSession,
       name: TableIdentifier,
-      published: => Seq[MvMetadata]
+      published: => Seq[MvMetadata],
+      analyzed: Option[LogicalRelation] = None
   ): Option[MvMetadata] =
-    lookupRelation(spark, name, lookupPublished(spark, _), published)
+    lookupRelation(spark, name, id => lookupPublished(spark, id, analyzed), published)
 
   /** [[lookup]] by the name a reader's plan or recorded lineage gives a view (see [[lookupRelation]]). */
   private[spark] def lookupRelation(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
@@ -2164,12 +2199,6 @@ object MvCatalog {
   /** [[list]] that creates nothing, so a statement can read it before it refuses without initializing the catalog. */
   def listReadOnly(spark: SparkSession): Seq[MvMetadata] =
     committedCatalog(spark).fold(backend(spark).listReadOnly(spark))(_.views)
-
-  /** The Delta table ID a registration names, which every registration records. */
-  private[spark] def generation(meta: MvMetadata): String =
-    meta.properties.get(MvMetadata.TargetDeltaTableIdKey).filter(_.nonEmpty).getOrElse {
-      throw new IllegalStateException(s"Missing Delta generation for ${meta.name}")
-    }
 
   /** Whether no registration matches, proven from every one of them: an unreadable registration fails. */
   private[spark] def noneRegistered(spark: SparkSession)(matches: MvMetadata => Boolean): Boolean =

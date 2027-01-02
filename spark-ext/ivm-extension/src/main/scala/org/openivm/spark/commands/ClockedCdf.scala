@@ -4,6 +4,7 @@ import org.openivm.spark.common.SparkRelease
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.SPARK_VERSION
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal, Now}
@@ -1079,12 +1080,10 @@ private[commands] object ClockedCdf {
       saved.stripPrefix(s"$instant|") match {
         case SavedSignature(_, query) if !signature.endsWith(s":$query") =>
           refuse("The input subscription query changed.")
-        case SavedSignature(writer, _)
-            if SparkRelease(writer) != current ||
-              (!saved.contains(":semantic:") && writer != org.apache.spark.SPARK_VERSION) =>
-          refuse(
-            s"The input subscription was recorded on Spark $writer; the current runtime is Spark ${org.apache.spark.SPARK_VERSION}."
-          )
+        // Only the semantic form holds across the builds of a Spark line.
+        case text @ SavedSignature(writer, _)
+            if SparkRelease(writer) != current || (writer != SPARK_VERSION && !text.contains(":semantic:")) =>
+          refuse(s"The input subscription was recorded on Spark $writer; the current runtime is Spark $SPARK_VERSION.")
         case SavedSignature(_, _) => refuse(s"The input subscription SQL settings changed on Spark $current.")
         case _                    => invalid
       }

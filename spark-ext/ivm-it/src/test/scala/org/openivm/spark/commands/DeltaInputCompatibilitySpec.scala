@@ -2,7 +2,14 @@ package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
-import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaSourcePolicy, FeatureGate, MvCatalog, RetainedDeltaRows}
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  DeltaSourcePolicy,
+  FeatureGate,
+  MvCatalog,
+  RetainedDeltaRows,
+  RewriteLineage
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class DeltaInputCompatibilitySpec extends IvmParitySpecBase("delta-input-compatibility") with CdfMode {
@@ -97,10 +104,8 @@ class DeltaInputCompatibilitySpec extends IvmParitySpecBase("delta-input-compati
     assertMvCorrect(mv, query(raw))
   }
 
-  // A copy of the input holds the text its change data decoded; a snapshot input reads each append as its file holds it,
-  // as it reads its snapshot.
   for (copy <- Seq(true, false))
-    it(s"keeps retained CDF appends compatible with previously decoded text (COPY=$copy)") {
+    it(s"keeps malformed CDF appends distinct from the replacement character (COPY=$copy)") {
       val raw = s"dic_append_bytes_$copy"
       val mv  = s"dic_append_counts_$copy"
       sql(s"CREATE TABLE $raw (k INT,s STRING) USING DELTA")
@@ -110,13 +115,41 @@ class DeltaInputCompatibilitySpec extends IvmParitySpecBase("delta-input-compati
       |SELECT a.k,a.n,p.n AS variants FROM a LEFT JOIN p ON a.k=p.k""".stripMargin
       MvCommandHelper.withSessionConf(spark, Map(FeatureGate.RetainedCopyEnabledKey -> copy.toString)) {
         create(mv, query(s"$raw WITH ('changeFeedMode'='cdf','skipChangeCommits'='true')"))
-        // A legacy CDF append of X'80' persisted the UTF-8 replacement character.
         sql(s"INSERT INTO $raw VALUES (7,CAST(X'EFBFBD' AS STRING))")
         refreshMv(mv)
         sql(s"INSERT INTO $raw VALUES (7,CAST(X'80' AS STRING))")
         refreshMv(mv)
       }
-      assertMvCorrect(mv, if (copy) "SELECT 7 AS k,2L AS n,1L AS variants" else query(raw))
+      assertMvCorrect(mv, query(raw))
+    }
+
+  for (legacy <- Seq(false, true))
+    it(s"preserves byte-distinct STRING groups when extending a retained CDF copy (legacy=$legacy)") {
+      val raw = s"dic_group_bytes_$legacy"
+      val mv  = s"dic_group_counts_$legacy"
+      sql(s"CREATE TABLE $raw (k STRING) USING DELTA")
+      sql(s"INSERT INTO $raw VALUES (CAST(X'EFBFBD' AS STRING))")
+      def query(src: String) = s"SELECT concat(k,'x') AS g, COUNT(*) AS n FROM $src GROUP BY concat(k,'x')"
+      MvCommandHelper.withSessionConf(spark, Map(FeatureGate.RetainedCopyEnabledKey -> "true")) {
+        create(mv, query(s"$raw WITH ('changeFeedMode'='cdf','skipChangeCommits'='true')"))
+        val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+        val key  = DeltaSourcePolicy.Property
+        val json = new ObjectMapper()
+        val cut  = json.readValue(meta.properties(key), classOf[ObjectNode])
+        val src  = cut.get("sources").get(0).asInstanceOf[ObjectNode]
+        if (legacy) {
+          // The previous writer signed the same retained seed without a decoder prefix.
+          val view            = MvCommandHelper.metaName(meta.name)
+          def text(k: String) = src.get(k).asText()
+          val id              = RewriteLineage.sha256Utf8(s"${text("source_signature")}:${text("baseline_version")}")
+          val proof           = RewriteLineage.sha256Utf8(s"$view:$id:${text("version")}:${text("history_sha256")}")
+          src.put("retained_scan", "openivm_accepted_v1:" + proof)
+          MvCatalog.updateProperties(spark, meta.name, meta.properties.updated(key, json.writeValueAsString(cut)))
+        } else src.get("retained_scan").asText() should startWith("openivm_accepted_bytes_v1:")
+        sql(s"INSERT INTO $raw VALUES (CAST(X'FF' AS STRING))")
+        refreshMv(mv)
+        assertMvCorrect(mv, query(raw))
+      }
     }
 
   for (op <- Seq("update", "delete")) it(s"retracts standard CDF text on $op but refuses a raw projection cut") {
@@ -127,7 +160,7 @@ class DeltaInputCompatibilitySpec extends IvmParitySpecBase("delta-input-compati
     create(mv, s"$query $exact")
     sql(s"INSERT INTO $raw VALUES (7,CAST(X'80' AS STRING))")
     refreshMv(mv)
-    val appended = "SELECT 7 AS id,'EFBFBD' AS h"
+    val appended = "SELECT 7 AS id,'80' AS h"
     assertMvCorrect(mv, appended)
     val id       = spark.sessionState.sqlParser.parseTableIdentifier(mv)
     val original = MvCatalog.lookup(spark, id).get

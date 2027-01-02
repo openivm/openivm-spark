@@ -1,5 +1,6 @@
 package org.openivm.spark.insights
 
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobEnd}
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.insights.OpenIvmInsightsContract.{CaptureStatus, FailureCode, RequestStatus}
 import org.scalatest.BeforeAndAfterAll
@@ -8,6 +9,8 @@ import org.scalatest.matchers.should.Matchers
 
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import scala.jdk.CollectionConverters._
 
 class OpenIvmInsightsBrokerTerminalBoundsSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
 
@@ -24,6 +27,7 @@ class OpenIvmInsightsBrokerTerminalBoundsSpec extends AnyFunSpec with Matchers w
       .appName("OpenIvmInsightsBrokerTerminalBoundsSpec")
       .config("spark.sql.warehouse.dir", warehouse.getAbsolutePath)
       .config("spark.ui.enabled", "false")
+      .config(OpenIvmInsightsContract.ConfigPrefix + "maxCaptures", "1")
       // request_started fits exactly; request_succeeded does not.
       .config(OpenIvmInsightsContract.MaxFieldBytesKey, "15")
       .getOrCreate()
@@ -37,6 +41,31 @@ class OpenIvmInsightsBrokerTerminalBoundsSpec extends AnyFunSpec with Matchers w
   }
 
   describe("built-in terminal event bounds") {
+    it("bounds completion workers and releases metric state while the listener is stalled") {
+      val sc     = spark.sparkContext
+      val resume = new CountDownLatch(1)
+      val stalled = new SparkListener {
+        override def onJobEnd(event: SparkListenerJobEnd): Unit = {
+          resume.await(20, TimeUnit.SECONDS)
+          ()
+        }
+      }
+      sc.addSparkListener(stalled)
+      try {
+        sc.parallelize(Seq(1), 1).count()
+        for (id <- Seq("drain-a", "drain-b")) {
+          OpenIvmInsightsBroker.begin(spark, id, "run", "node")
+          OpenIvmInsightsBroker.end(spark, id, succeeded = true)
+          OpenIvmInsightsBroker.release(spark, id)
+        }
+        Thread.getAllStackTraces.keySet.asScala.count(_.getName.startsWith("openivm-insights-end")) should be <= 1
+        OpenIvmInsightsBroker.activeMetricRequestCount(spark) shouldBe 0
+      } finally {
+        resume.countDown()
+        sc.removeSparkListener(stalled)
+      }
+    }
+
     it("degrades the capture without failing END and still restores context") {
       val context = spark.sparkContext
       context.setLocalProperty(OpenIvmInsightsContract.RequestIdProperty, "outer-request")

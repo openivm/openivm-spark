@@ -40,6 +40,8 @@ class PublishedReaderOrderCdfSpec extends IvmParitySpecBase("published-reader-or
       val reader = s"${prefix}_reader"
       val body   = s"SELECT subscription_id,SUM(customer_id) AS total FROM ${prefix}_out GROUP BY subscription_id"
       create(prefix, reader, body)
+      if (outcome == "noop_fast_exit")
+        sql(s"ALTER TABLE ${prefix}_out UNSET TBLPROPERTIES ('openivm.publication.commit')")
       if (outcome == "cdf_net_zero_skip") {
         sql(s"INSERT INTO ${prefix}_src VALUES (2,30,5,current_date())")
         refreshMv(s"${prefix}_mv")
@@ -67,8 +69,72 @@ class PublishedReaderOrderCdfSpec extends IvmParitySpecBase("published-reader-or
     create("pro_clock", "pro_clock_reader", body)
     sql("INSERT INTO pro_clock_src VALUES (1,40,5,current_date())")
     refreshMv("pro_clock_mv")
+    val before    = meta("pro_clock_reader")
+    var committed = Option.empty[MvMetadata]
+    CommandConcurrencyInjection.afterCatalogAdvance.withValue(Some(() => committed = Some(meta("pro_clock_reader")))) {
+      refresh("pro_clock_reader") shouldBe "incremental_executed"
+    }
+    val cut = committed.get
+    cut.changeWatermarks should not be before.changeWatermarks
+    cut.sourceSchemaFingerprint should not be before.sourceSchemaFingerprint
+    cut.sourceSchemaFingerprint shouldBe meta("pro_clock_reader").sourceSchemaFingerprint
+    assertMvCorrect("pro_clock_reader", body)
+    sql("INSERT INTO pro_clock_src VALUES (2,50,6,current_date())")
+    refreshMv("pro_clock_mv")
     refresh("pro_clock_reader") shouldBe "incremental_executed"
     assertMvCorrect("pro_clock_reader", body)
+  }
+
+  it("refuses a quiet publication that moves a single positional read without changing its fingerprint") {
+    val prefix = "pro_slot"
+    val out    = s"${prefix}_out"
+    sql(s"CREATE TABLE ${prefix}_src USING DELTA AS SELECT 1 AS k,9 AS v")
+    sql(
+      s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS SELECT * FROM ${prefix}_src"
+    )
+    val named = s"${prefix}_named"
+    sql(s"CREATE MATERIALIZED VIEW $named REFRESH POLICY INCREMENTAL STRICT AS SELECT k FROM $out")
+    val readers = Seq(
+      "SELECT x FROM pro_slot_out AS t(x,y)",
+      "SELECT x FROM (SELECT * FROM pro_slot_out) t(x,y)",
+      "SELECT x FROM (SELECT 2 AS x,3 AS y UNION ALL SELECT * FROM pro_slot_out) u"
+    ).zipWithIndex.map { case (query, i) =>
+      val reader = s"${prefix}_reader_$i"
+      sql(s"CREATE MATERIALIZED VIEW $reader REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertMvCorrect(reader, query)
+      reader -> meta(reader)
+    }
+    publish(prefix, "v,k")
+    def checkReaders(): Unit = readers.foreach { case (reader, before) =>
+      withClue(reader) {
+        intercept[AnalysisException](refreshMv(reader)).getMessage should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
+        meta(reader) shouldBe before
+      }
+    }
+    checkReaders()
+    sql(s"ALTER TABLE $out UNSET TBLPROPERTIES ('openivm.publication.commit')")
+    checkReaders()
+    refreshMv(named)
+    assertMvCorrect(named, s"SELECT k FROM $out")
+  }
+
+  it("refuses a positional Delta subscription after the publication receipt is removed") {
+    sql("CREATE TABLE pro_skip_src USING DELTA AS SELECT 1 AS k,9 AS v")
+    sql(
+      "CREATE TABLE pro_skip_out USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS SELECT * FROM pro_skip_src"
+    )
+    val options = "WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
+    sql(
+      s"CREATE MATERIALIZED VIEW pro_skip_reader REFRESH POLICY INCREMENTAL STRICT AS SELECT x FROM (SELECT * FROM pro_skip_out $options) t(x,y)"
+    )
+    val before = meta("pro_skip_reader")
+    publish("pro_skip", "v,k")
+    sql("ALTER TABLE pro_skip_out UNSET TBLPROPERTIES ('openivm.publication.commit')")
+    intercept[AnalysisException](refreshMv("pro_skip_reader")).getMessage should include(
+      "INCOMPATIBLE_VIEW_SCHEMA_CHANGE"
+    )
+    meta("pro_skip_reader") shouldBe before
+    assertMvCorrect("pro_skip_reader", "SELECT 1 AS x")
   }
 
   it("refuses a quiet reorder that changes the STRUCT(*) ranking in int_subscription_customer_current") {

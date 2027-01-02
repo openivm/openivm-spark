@@ -171,12 +171,15 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
     drift(parser, (!setting(parser).toBoolean).toString)
     drift(time, if (defaults(time) == "LEGACY") "CORRECTED" else "LEGACY")
     val writer = if (spark.version.startsWith("3.")) "4.1.0" else "3.5.1"
-    val legacy = original
-      .properties(ClockedCdf.Property)
-      .replace(s"|${SparkRelease(spark.version)}:semantic:effective:", s"|$writer:semantic:effective:")
-    MvCatalog.updateProperties(spark, id, original.properties.updated(ClockedCdf.Property, legacy))
-    try refused(s"recorded on Spark $writer")
-    finally MvCatalog.updateProperties(spark, id, original.properties)
+    val build  = s"${spark.version}.101"
+    Seq(writer -> s"$writer:semantic:effective:", build -> s"$build:effective:").foreach { case (recorded, form) =>
+      val legacy = original
+        .properties(ClockedCdf.Property)
+        .replace(s"|${SparkRelease(spark.version)}:semantic:effective:", s"|$form")
+      MvCatalog.updateProperties(spark, id, original.properties.updated(ClockedCdf.Property, legacy))
+      try refused(s"recorded on Spark $recorded;")
+      finally MvCatalog.updateProperties(spark, id, original.properties)
+    }
     run()
     assertMvCorrect(view, "SELECT 1 AS region, 10L AS total, 3L AS n")
   }

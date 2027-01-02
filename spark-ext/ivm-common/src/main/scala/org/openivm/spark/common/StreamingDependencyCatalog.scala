@@ -122,15 +122,17 @@ object StreamingDependencyCatalog {
   def lookup(spark: SparkSession, identity: String): Option[StreamingDependencyTarget] =
     if (!exists(spark)) None else readTarget(open(spark), identity)
 
-  private[spark] def targetPaths(spark: SparkSession): Vector[(String, String)] = {
+  private[spark] def targets(spark: SparkSession): Vector[StreamingDependencyTarget] = {
     if (!exists(spark)) return Vector.empty
-    val paths = Vector.newBuilder[(String, String)]
+    val targets = Vector.newBuilder[StreamingDependencyTarget]
     open(spark).foreachPrefix(TargetsCf, Array.emptyByteArray) { (key, value) =>
-      val identity = RocksDBCodec.fromUtf8(key)
-      paths += identity -> decodeTarget(identity, value).dataPath
+      targets += decodeTarget(RocksDBCodec.fromUtf8(key), value)
     }
-    paths.result()
+    targets.result()
   }
+
+  private[spark] def targetPaths(spark: SparkSession): Vector[(String, String)] =
+    targets(spark).map(target => target.identity -> target.dataPath)
 
   def directChildren(spark: SparkSession, parentIdentity: String): Seq[StreamingDependencyTarget] = {
     if (!exists(spark)) return Seq.empty

@@ -13,7 +13,7 @@ import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, OptimisticTransaction, Snapshot}
-import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, SetTransaction}
+import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, Metadata, Protocol, SetTransaction}
 import org.apache.spark.sql.delta.commands.{
   DeletionVectorBitmapGenerator,
   DeletionVectorUtils,
@@ -48,12 +48,15 @@ private[commands] object LocatedReplace extends PredicateHelper {
   private val MaxFiles = 10000L
 
   def simpleProtocol(head: Snapshot): Boolean =
-    head.protocol.writerFeatures match {
+    simpleProtocol(head.protocol, head.metadata)
+
+  def simpleProtocol(protocol: Protocol, metadata: Metadata): Boolean =
+    protocol.writerFeatures match {
       case Some(features) => features.subsetOf(Set("appendOnly", "invariants", "changeDataFeed", "deletionVectors"))
       // Legacy CDF protocol makes generated columns available even for ordinary tables that have none.
       case None =>
-        head.protocol.minReaderVersion == 1 && head.protocol.minWriterVersion <= 4 &&
-        !head.metadata.schema.exists(_.metadata.contains("delta.generationExpression"))
+        protocol.minReaderVersion == 1 && protocol.minWriterVersion <= 4 &&
+        !metadata.schema.exists(_.metadata.contains("delta.generationExpression"))
     }
 
   private[commands] def useVectors(head: Snapshot, spark: SparkSession): Boolean =

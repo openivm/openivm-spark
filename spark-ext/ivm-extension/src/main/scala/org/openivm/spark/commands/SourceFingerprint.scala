@@ -190,6 +190,50 @@ private[commands] object SourceFingerprint {
         )
       )
 
+  private def bindsByName(spark: SparkSession, meta: MvMetadata): Boolean = Try {
+    def projecting(plan: LogicalPlan): Boolean = plan match {
+      case _: Project | _: Aggregate       => true
+      case node if node.children.size == 1 => projecting(node.children.head)
+      case _                               => false
+    }
+    val query = spark.sessionState.sqlParser.parseQuery(meta.querySql)
+    projecting(query) && !query
+      .collectWithSubqueries {
+        case _: Union | _: Except | _: Intersect | _: UnresolvedSubqueryColumnAliases | _: UnresolvedWith => true
+        case node => node.expressions.exists(_.exists(_.isInstanceOf[Star]))
+      }
+      .contains(true)
+  }.getOrElse(false)
+
+  // A positional alias can move to an unread column even when the projected fingerprint is identical.
+  def requirePublicationOrder(
+      spark: SparkSession,
+      meta: MvMetadata,
+      cursors: Map[String, Long],
+      ends: Map[String, Snapshot]
+  ): Unit = {
+    lazy val named = bindsByName(spark, meta)
+    ends.foreach { case (source, end) =>
+      if (
+        (cursors.get(source).exists(_ < end.version) ||
+          !cursors.contains(source) && end.metadata.configuration.contains(PublishedTable.Receipt)) && !named
+      ) {
+        val previous = cursors.get(source).map(start => StatementSnapshots.at(end.deltaLog, start).schema.fieldNames)
+        if (!previous.exists(names => end.schema.fieldNames.startsWith(names)))
+          throw new org.apache.spark.sql.AnalysisException(
+            "INCOMPATIBLE_VIEW_SCHEMA_CHANGE",
+            Map(
+              "viewName"    -> MvCommandHelper.sqlIdent(meta.name),
+              "colName"     -> source,
+              "expectedNum" -> previous.fold("unknown")(_.mkString("[", ", ", "]")),
+              "actualCols"  -> end.schema.fieldNames.mkString("[", ", ", "]"),
+              "suggestion"  -> "Recreate the materialized view to bind the new source column order"
+            )
+          )
+      }
+    }
+  }
+
   def publicationOrderMatches(
       spark: SparkSession,
       meta: MvMetadata,
@@ -199,21 +243,7 @@ private[commands] object SourceFingerprint {
       cursors: Map[String, Long],
       ends: Map[String, Snapshot]
   ): Boolean = Try {
-    def projecting(plan: LogicalPlan): Boolean = plan match {
-      case _: Project | _: Aggregate       => true
-      case node if node.children.size == 1 => projecting(node.children.head)
-      case _                               => false
-    }
-    val query = spark.sessionState.sqlParser.parseQuery(meta.querySql)
-    require(
-      projecting(query) && !query
-        .collectWithSubqueries {
-          case _: Union | _: Except | _: Intersect | _: UnresolvedSubqueryColumnAliases | _: UnresolvedWith => true
-          case node => node.expressions.exists(_.exists(_.isInstanceOf[Star]))
-        }
-        .contains(true),
-      "Query may depend on source column order"
-    )
+    require(bindsByName(spark, meta), "Query may depend on source column order")
     val previous = schemas.map { case (source, schema) =>
       val compatible = for {
         columns <- read.get(source)

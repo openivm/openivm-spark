@@ -511,8 +511,9 @@ object DeltaInputPlan {
   }
 
   private[commands] def inspect(spark: SparkSession, command: LogicalPlan): Option[Scope] = command match {
-    case c: CreateMaterializedViewCommand =>
-      LakehouseRoots.bind(spark, c.name, "Materialized view")
+    case create: CreateMaterializedViewCommand =>
+      LakehouseRoots.bind(spark, create.name, "Materialized view")
+      val c = create.withCompletedWindowOrder(spark)
       val options =
         if (c.sourceOptions.isEmpty) {
           if (c.inputDefaults) DeltaInputs.implicitDeclarations(spark, c) else Nil
@@ -530,14 +531,7 @@ object DeltaInputPlan {
       if (options.isEmpty) {
         if (!required(spark)) None
         else
-          plain(
-            spark,
-            c.name,
-            c.originalQueryText,
-            spark.sql(c.originalQueryText).queryExecution.analyzed,
-            c.refreshPolicy,
-            MvCatalog.lookupReadOnly(spark, c.name).map(_.properties)
-          )
+          plainCreate(spark, c, DeltaInputs.lifecycleRegistration(spark, c.name).map(_.properties))
       } else {
         val declared = options
         val sql      = PublicOutputNames.plan(spark, c.originalQueryText).fold(c.originalQueryText)(_.physicalSql)
@@ -766,6 +760,17 @@ object DeltaInputPlan {
           scan.relation.asInstanceOf[HadoopFsRelation].location
       }
       .collect { case index: TahoeFileIndex => index }
+
+  private[commands] def plainCreate(
+      spark: SparkSession,
+      command: CreateMaterializedViewCommand,
+      registered: Option[Map[String, String]]
+  ): Option[Scope] = {
+    val body =
+      if (command.windowOrder.isEmpty) command.originalQueryText
+      else command.withPhysicalOutputNames(spark).originalQueryText
+    plain(spark, command.name, body, spark.sql(body).queryExecution.analyzed, command.refreshPolicy, registered)
+  }
 
   /** Under [[RequireScope]], the scope of a view named `name`, defined by `sql` and analyzed as `query`, whose inputs
     * take no relation-local options: every Delta input it reads, as the session reads it, with no change commits

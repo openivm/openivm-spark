@@ -41,6 +41,7 @@ import org.openivm.spark.common.{
   FeatureGate,
   MvCatalog,
   MvMetadata,
+  RefreshPolicy,
   RefreshTypeCode,
   SqlSettingsDigestInput,
   StatementSnapshots
@@ -1476,6 +1477,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       region: Option[ClockDelta.Region] = None
   ): Option[(Long, Long)] = SharedCtes.withShared(SharedSubplans.rows(rows, profile)) { shared =>
     val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    if (meta.sourceTables.isEmpty && meta.refreshPolicy == RefreshPolicy.IncrementalStrict)
+      require(PublishedChanges.supportsExactSlice(spark, head), PublishedChanges.SourceFreeClockRefusal.message)
     def replace(): Unit = {
       val writer = shared.sparkSession
       val sizing = WriteSizing.loadConf(writer, head.metadata.configuration, shared.queryExecution.optimizedPlan)

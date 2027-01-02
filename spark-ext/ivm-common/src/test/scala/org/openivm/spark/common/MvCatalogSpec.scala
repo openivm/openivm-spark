@@ -136,6 +136,18 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
     MvCatalog.viewsForSource(spark, "prepared_orders").map(_.name) should contain(meta.name)
   }
 
+  it("waits for a store that a DROP is deleting or a CREATE is first opening before it proves who is registered") {
+    val meta  = sampleMeta("proof_pending", Seq("proof_orders"))
+    val shard = new File(OpenIvmStatePaths.perMvDbPath(spark, meta.name.unquotedString))
+    Seq[() => Unit](() => deleteDir(shard), () => MvCatalog.upsert(spark, meta)).foreach { finish =>
+      Files.createDirectories(shard.toPath)
+      val other = new Thread(() => { Thread.sleep(300L); finish() })
+      other.start()
+      try MvCatalog.noneRegistered(spark)(_ => false) shouldBe true
+      finally other.join()
+    }
+  }
+
   it("keeps legacy reverse-dependency discovery available during preparation") {
     val source = "prepared_legacy_orders"
     val legacy = sampleMeta("prepared_legacy", Seq(source))

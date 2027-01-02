@@ -42,11 +42,13 @@ OPENIVM INSIGHTS END REQUEST 'request-42' STATUS FAILED
   ERROR_CODE 'SPARK_JOB_CANCELLED';
 ```
 
-`END` does not wait for Spark's listeners. When they lag, it returns and the request
-becomes terminal in the background, within about 5 seconds and with the metrics that
-arrived by then. Repeat `SHOW OPENIVM INSIGHTS` until `terminal` is true to read them.
-`RELEASE` right after `END` is allowed and discards them; the request ID can be used
-again once the request would have become terminal.
+`END` waits up to 100 ms for Spark's listeners. If they still lag, it returns and
+the request completes in the background with the metrics available when the listeners
+catch up or the roughly five-second deadline expires. Poll `SHOW OPENIVM INSIGHTS`
+until `terminal` is true to read the result. `RELEASE` after `END`, including while
+listeners are draining, immediately discards the result and metrics. The same request
+ID remains reserved until that listener cut or deadline; a later capture with that ID
+does not inherit delayed jobs from the earlier capture.
 
 The failure fields accept only short identifier characters, not exception
 messages or SQL. `BEGIN` reserves the capture before model SQL and sets the
@@ -55,7 +57,8 @@ Spark local properties `openivm.request_id`, `openivm.run_id`, and
 wrapped SQL, and END executing on the same driver thread, as they do for a
 synchronous sequence of `SparkSession.sql(...).collect()` calls. Servers that
 dispatch consecutive SQL statements to different driver threads must
-use a same-thread bridge or preserve/propagate these local properties.
+use a same-thread bridge or propagate the capture's Spark local properties, including
+its broker-assigned generation for job metrics.
 
 For concurrent MV statements on a shared session (including Fabric's unpinned
 Py4J gateway), use a detached reservation and put the ID on **each** managed
@@ -267,8 +270,11 @@ There is no eviction of unreleased captures. Duplicate IDs, invalid
 configuration, or exhausted capture slots fail `BEGIN` explicitly before model
 SQL. Event/byte overflow and emitter defects drop later insight events, mark
 the capture `degraded` with a stable `INSIGHTS_*` code, and never fail the
-wrapped model SQL. `RELEASE` requires a terminal capture; releasing a missing
-request is idempotent.
+wrapped model SQL. `RELEASE` requires `END`, not a terminal status; releasing a
+missing request is idempotent. A released, draining ID frees a capture slot for
+a different ID. To bound completion work when listeners stall, retained captures
+and released-but-draining reservations together may not exceed twice `maxCaptures`;
+`BEGIN` reports the capture limit until another reservation clears.
 
 The public constants and row/page types live in
 `org.openivm.spark.insights.OpenIvmInsightsContract`; the broker entry point is

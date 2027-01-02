@@ -703,8 +703,10 @@ private[spark] object CommandConcurrencyInjection {
     if (hook != null) hook(name, location, id)
   }
 
-  val afterPublicViewDdl = new scala.util.DynamicVariable[Option[() => Unit]](None)
-  val sampleStage        = new scala.util.DynamicVariable[Option[String => Unit]](None)
+  val afterCatalogAdvance    = new scala.util.DynamicVariable[Option[() => Unit]](None)
+  val beforeFirstPublication = new scala.util.DynamicVariable[Option[() => Unit]](None)
+  val afterPublicViewDdl     = new scala.util.DynamicVariable[Option[() => Unit]](None)
+  val sampleStage            = new scala.util.DynamicVariable[Option[String => Unit]](None)
 
   @volatile private var beforeCreateBody: () => Unit      = null
   @volatile private var beforeCreateDataWrite: () => Unit = null
@@ -3418,6 +3420,15 @@ private[commands] object MvCommandHelper {
         require(qualified(new Path(entry.location)) == target, s"CREATE registration moved: $dataIdent")
         Some(catalog.getDatabase(entry.database) -> entry.identifier.table)
       } else None
+    def inventory[A](scan: => A): A =
+      try scan
+      catch {
+        // A concurrent DROP can invalidate a listing. Require one complete fresh inventory; a
+        // still-listed missing table, inaccessible metadata or a second race must not imply absence.
+        case _: NoSuchTableException | _: NoSuchDatabaseException |
+            _: org.apache.spark.sql.catalyst.analysis.NoSuchNamespaceException =>
+          scan
+      }
     def hasRegistration: Boolean = {
       val overlapping = for {
         db    <- catalog.listDatabases().iterator
@@ -3483,8 +3494,8 @@ private[commands] object MvCommandHelper {
         !wrapper.exists(desc => SessionCatalogLookup.tableMetadata(spark, name).contains(desc))) ||
         (!registered && MvCatalog.relationExists(spark, sqlIdent(dataIdent))) ||
         MvCatalog.lookupForRelation(spark, name).isDefined ||
-        MvCatalog.list(spark).exists(m => claims(new Path(m.location))) || hasRegistration ||
-        hasOtherCatalogRegistration
+        MvCatalog.list(spark).exists(m => claims(new Path(m.location))) || inventory(hasRegistration) ||
+        inventory(hasOtherCatalogRegistration)
     !claimed
   }
 
@@ -5093,7 +5104,8 @@ case class CreateMaterializedViewCommand(
     statementHash: String = "",
     inputDefaults: Boolean = true,
     refreshExisting: Option[Boolean] = None,
-    authoredQueryText: Option[String] = None
+    authoredQueryText: Option[String] = None,
+    windowOrder: Option[StrictWindowBinding] = None
 ) extends LeafRunnableCommand {
 
   override val output: Seq[Attribute] =
@@ -5106,10 +5118,36 @@ case class CreateMaterializedViewCommand(
       }
     }
 
+  private[commands] def windowOrderProperties: Map[String, String] =
+    windowOrder.map(b => StrictWindowBinding.Property -> b.value).toMap
+
+  private[commands] def windowOrderRecoveryProperties: Map[String, String] =
+    windowOrder.map(b => StrictWindowBinding.Property -> b.recoveryValue).toMap
+
+  private[commands] def withCompletedWindowOrder(spark: SparkSession): CreateMaterializedViewCommand =
+    StrictWindowBinding.prepare(spark, this)
+
+  private[commands] def withPhysicalOutputNames(spark: SparkSession): CreateMaterializedViewCommand =
+    if (publicOutputs.nonEmpty) this
+    else
+      PublicOutputNames.plan(spark, originalQueryText).fold(this) { mapped =>
+        copy(
+          originalQueryText = mapped.physicalSql,
+          clusterColumns = clusterColumns.map(mapped.names.physical),
+          partitionColumns = partitionColumns.map(mapped.names.physical),
+          publicOutputs = mapped.names,
+          authoredQueryText = authoredQueryText.orElse(windowOrder.map(_.authored))
+        )
+      }
+
   private def statement(spark: SparkSession): Seq[Row] = {
     val began = System.currentTimeMillis()
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
+    withCompletedWindowOrder(spark).preparedStatement(spark, began)
+  }
+
+  private def preparedStatement(spark: SparkSession, began: Long): Seq[Row] = {
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val warmCandidate = ifNotExists && !orReplace && replacing.isEmpty && sourceOptions.isEmpty && inputDefaults &&
       properties.get(MaterializedViewLifecycle.QueryHashKey).exists(_.nonEmpty) &&
@@ -5354,11 +5392,12 @@ case class CreateMaterializedViewCommand(
           if (MvCatalog.lookupForRelation(spark, name).isEmpty)
             RestoredGeneration.fresh(spark, name).flatMap(_.previous)
           else None
-        val archivedKeys = archived.toSeq.flatMap(RestoredGeneration.locks(spark, name, _))
-        val lockWaitT0   = System.nanoTime()
+        val archivedKeys   = archived.toSeq.flatMap(RestoredGeneration.locks(spark, name, _))
+        val publicationKey = properties.get(PublishedTable.Table).map(PublishedTable.destinationLock(spark, name, _))
+        val lockWaitT0     = System.nanoTime()
         RefreshMutex.withLocks(
           createUpstreamReadKeys ++ createSourceKeys ++ managedParents.map(_.parentIdentity),
-          createLockKeys ++ replacedDataPath.map(deltaPathLockKey) ++ archivedKeys,
+          createLockKeys ++ replacedDataPath.map(deltaPathLockKey) ++ archivedKeys ++ publicationKey,
           createLockKeys,
           metaName(MvCatalog.qualifiedName(spark, name))
         ) {
@@ -5381,17 +5420,7 @@ case class CreateMaterializedViewCommand(
                   } else this
                 // Reserved `openivm_` user aliases compile and persist under physical names;
                 // the public view restores the user's names.
-                val named =
-                  if (qualified.publicOutputs.nonEmpty) qualified
-                  else
-                    PublicOutputNames.plan(isolated, qualified.originalQueryText).fold(qualified) { mapped =>
-                      qualified.copy(
-                        originalQueryText = mapped.physicalSql,
-                        clusterColumns = qualified.clusterColumns.map(mapped.names.physical),
-                        partitionColumns = qualified.partitionColumns.map(mapped.names.physical),
-                        publicOutputs = mapped.names
-                      )
-                    }
+                val named = qualified.withPhysicalOutputNames(isolated)
                 // A fully recomputed semi- or anti-join is maintained as a join to its subquery's distinct keys when
                 // that is incremental.
                 val create = MvDryCompile
@@ -5645,6 +5674,7 @@ case class CreateMaterializedViewCommand(
       "Reserved Delta subscription property"
     )
 
+    windowOrder.toSeq.flatMap(_.orders).foreach(key => profile.appendStep("complete_window_order", key, 0L))
     profile.timeStep("create_mv_system_tables", "scope=mv_and_staging") {
       ensureSystemTables(spark, propagation.requiresDmlInterception)
     }
@@ -5823,6 +5853,17 @@ case class CreateMaterializedViewCommand(
     MaterializedViewReplacement.requirePublishedSources(spark, name, analyzed, managedCatalog)
 
     lazy val clockedCdf = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, analyzed, qualNames, properties)
+    if (refreshPolicy == RefreshPolicy.IncrementalStrict && qualNames.isEmpty && clockedCdf.isDefined)
+      require(
+        PublishedChanges.supportsNewExactSlice(
+          spark,
+          analyzed.schema,
+          partitionColumns.nonEmpty,
+          clusterColumns.nonEmpty,
+          properties
+        ),
+        PublishedChanges.SourceFreeClockRefusal.message
+      )
     if (sourceOptions.isEmpty && refreshPolicy != RefreshPolicy.Full)
       requireDistinctCdfSourceNames(spark, qualNames, usesCompiler = clockedCdf.isEmpty)
     CdfWatermarkCatalog.ensureTables(spark)
@@ -6331,7 +6372,7 @@ case class CreateMaterializedViewCommand(
       MvColumnContract.uniqueKey(spark, properties, analyzed.output.map(a => a.name -> a.dataType), publicOutputs)
     // The key as the view's readers name its columns, which CREATE records for every refresh.
     val publicKey = declaredKey.map(publicOutputs.publicName)
-    val tieMemo   = new UniqueKeys.Memo(declaredKey)
+    val tieMemo   = new UniqueKeys.Memo(declaredKey, storedMapOrder = refreshPolicy == RefreshPolicy.IncrementalStrict)
     val nondeterminism =
       if (refreshPolicy != RefreshPolicy.IncrementalStrict || !Incrementalization.checksDeterminism) Nil
       else
@@ -6633,6 +6674,15 @@ case class CreateMaterializedViewCommand(
       else Map.empty[String, String]
     val dataLocation: String =
       if (inPlace || dataIdent == name) location else mvLocation(spark, replacementIdent(dataIdent))
+    windowOrder.flatMap(_.recovery).foreach { case (path, id) =>
+      require(
+        !replacingTarget && path == dataLocation && deltaIdentityAt(spark, path).exists { case (generation, props) =>
+          generation.contains(id) && props.get(StrictWindowBinding.Property) == windowOrderRecoveryProperties
+            .get(StrictWindowBinding.Property)
+        },
+        "STRICT window CREATE recovery target changed"
+      )
+    }
     if (recovery.isDefined) {
       val fresh = new Path(dataLocation)
       require(
@@ -6889,6 +6939,12 @@ case class CreateMaterializedViewCommand(
         }
       }
     val existingLoad = if (reclaimedLoad || discardedStaleLoad) None else candidateLoad
+    existingLoad.flatMap(_.metadata.configuration.get(StrictWindowBinding.Property)).foreach { value =>
+      require(
+        windowOrderRecoveryProperties.get(StrictWindowBinding.Property).contains(value),
+        "Original STRICT window declaration differs"
+      )
+    }
     // Before certification, a reserved load's separate intent authorizes only rebuilding its owned generation.
     val reservedNeedsRebuild = reservedTarget && existingLoad.exists { target =>
       !StreamingDependencyWitness.configured(spark) ||
@@ -6986,7 +7042,10 @@ case class CreateMaterializedViewCommand(
         dataIdent,
         dataLocation,
         reservationProof,
-        reservationProof.reservation(scope.digest)
+        reservationProof.reservation(
+          scope.digest,
+          existingLoad.exists(_.metadata.configuration.contains(StrictWindowBinding.Property))
+        )
       )
     }
     if (
@@ -7068,11 +7127,10 @@ case class CreateMaterializedViewCommand(
                 "Cannot replay the original declared CREATE load"
               )
               require(cut.versions == originalCut.versions, "Declared CREATE input cursor changed")
-              val rows = cut.initialRows(spark, plan)
+              val rows                        = cut.initialRows(spark, plan)
+              def columns(schema: StructType) = schema.fields.toSeq.map(f => f.name -> f.dataType)
               require(
-                rows.schema.fields
-                  .map(f => f.name -> f.dataType)
-                  .toSeq == t.schema.fields.map(f => f.name -> f.dataType).toSeq &&
+                ClockedCdf.sameColumns(columns(t.schema), columns(rows.schema)) &&
                   rows.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
                 "Cannot replay declared CREATE from changed or cached inputs"
               )
@@ -7356,6 +7414,7 @@ case class CreateMaterializedViewCommand(
       authored ++ MvCreationNamespace.properties(
         spark
       ) ++ userProps ++ baseProps ++ countProp ++ havingProp ++ backingViewProp ++
+        windowOrderProperties ++
         clusterColsProp ++ cascadeDeltaProps ++
         queryShapeProps ++ classificationProps ++ timeTravelPinProps ++ pinIdentityProps ++ compiledProps ++
         watermarkProps ++ mvDependencyMapProps ++ groupedWindowPlan.toSeq.flatMap(_.properties) ++
@@ -7446,6 +7505,7 @@ case class CreateMaterializedViewCommand(
       authoredDigest.map(MaterializedViewReplacement.AuthoredQueryKey -> _).toMap ++ Map(
         CreateCommitReceipt.TokenKey -> createWriteToken
       ) ++ wrapperGeneration ++ proofRequired ++
+        windowOrderRecoveryProperties ++
         FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)).filterNot { case (key, _) =>
           key != "delta.enableChangeDataFeed" && namedProps.contains(key.toLowerCase(java.util.Locale.ROOT))
         } ++
@@ -7589,7 +7649,9 @@ case class CreateMaterializedViewCommand(
 
     def pendingPublication(receipt: CreateCommitReceipt): Boolean =
       CreatePublicationLedger.pending(spark, name, dataLocation, receipt.tableId, receipt.publicationIdentity) &&
-        MvCatalog.noneRegistered(spark)(other => MvCatalog.generation(other) == receipt.tableId) &&
+        MvCatalog.noneRegistered(spark)(other =>
+          other.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(receipt.tableId)
+        ) &&
         unclaimedCreateData(
           spark,
           name,
@@ -8403,7 +8465,8 @@ case class CreateMaterializedViewCommand(
           registerView()
           recordDirectGeneration()
         }
-        val publicationPlan = PublishedTable.prepare(spark, meta, replaced, analyzed.schema, publicOutputs)
+        val publicationPlan =
+          PublishedTable.prepare(spark, meta, replaced, analyzed.schema, publicOutputs, partitionColumns)
         val beforeKindOrPlain = plainTarget.map(t => t.path -> t.id).orElse {
           replaced.filter(_ => kindChange).map(old => old.location -> old.properties(MvMetadata.TargetDeltaTableIdKey))
         }
@@ -12184,7 +12247,7 @@ case class RefreshMaterializedViewCommand(
           held,
           inputCut -- held.keySet
         )
-        new ExactTextCdf.Cut(meta, captured)
+        new ExactTextCdf.Cut(meta, captured, refreshStartHeads.head(meta.location))
       }
       // The stored rows of the recorded version, read where proven maintenance kept them after log cleanup (#315).
       lazy val textTargetVersion = MvStateLag.readVersion(meta, refreshStartHeads.head(meta.location))
@@ -12745,8 +12808,10 @@ case class RefreshMaterializedViewCommand(
             source -> (if (rewrittenHistory.contains(source)) "source_identity_changed (source_history_changed)"
                        else s"source_identity_changed (${identityChange(source)})")
           }
-      // A view that rebuilds from current snapshots needs no proof of its rows at a cut whose history is gone (#413).
-      if ((provesTextCut || exactDecimals && provesCut) && lostHistory.isEmpty) proveTextCut(cdfChangeBatches)
+      // A view that rebuilds from current snapshots, as one without recorded settings does, needs no proof of its rows
+      // at the cut it leaves, whose history can be gone (#413).
+      if ((provesTextCut && !sqlSettingsChanged || exactDecimals && provesCut) && lostHistory.isEmpty)
+        proveTextCut(cdfChangeBatches)
       val cdfRebaselineReasons: Map[String, String] = storedRowsChanged ++ unreadableCut ++ lostHistory
       def refuseLostHistory(input: String, error: Throwable): Nothing = {
         decisionReason = Some("cdf_rebaseline")
@@ -13198,11 +13263,18 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
 
-      // Published rows may be unchanged while their column order changed. Prove named binding before either skip.
+      // A later metadata-only commit can remove a takeover receipt without undoing its column reorder.
       if (
-        noWriteOutcome.nonEmpty && !cdfChangeBatches.exists(batch =>
-          feedEnds.get(batch.baseTable).exists(_.metadata.configuration.contains(PublishedTable.Receipt))
-        )
+        noWriteOutcome.nonEmpty && cdfChangeBatches.forall { batch =>
+          feedEnds.get(batch.baseTable).exists { end =>
+            !end.metadata.configuration.contains(PublishedTable.Receipt) && batch.hasBaseline &&
+            StatementSnapshots
+              .at(end.deltaLog, batch.startVersionExclusive)
+              .schema
+              .fieldNames
+              .sameElements(end.schema.fieldNames)
+          }
+        }
       ) return skipUnchanged()
 
       var policyLayoutChanged      = false
@@ -13369,6 +13441,14 @@ case class RefreshMaterializedViewCommand(
           case b: CdfChangeBatch if connectedReplacements.contains(b.baseTable) =>
             b.baseTable -> ChangeWatermark.DeltaVersion(b.endVersionInclusive)
         }.toMap
+        val committedMeta = publicationOrder
+          .map { case (fingerprint, columns) =>
+            val current = replacementMeta.getOrElse(snapshotMeta)
+            val moved =
+              MvMetadata.withCompileCacheFingerprint(current.properties, meta.sourceSchemaFingerprint, fingerprint)
+            current.copy(sourceSchemaFingerprint = fingerprint, properties = moved ++ columns ++ consumedCut)
+          }
+          .orElse(replacementMeta)
         postRefreshCleanup(
           spark,
           name,
@@ -13379,7 +13459,7 @@ case class RefreshMaterializedViewCommand(
           sqlLog,
           qlogOrder,
           Some(dataVersion),
-          replacementMeta,
+          committedMeta,
           suppressNonCascadeTrigger = preparedSourceAdvance.nonEmpty,
           cursorProperties = (if (replacementMeta.isEmpty) normalizedSettings else Map.empty[String, String]) ++
             historyProperties(CdfChangePropagation.consumedVersions(consumedBatches)) ++
@@ -13488,7 +13568,6 @@ case class RefreshMaterializedViewCommand(
           val read    = recordedRead.get
           val columns = SourceReadColumns.properties(read, freshSchemas)
           publicationOrder = Some(freshFingerprint -> columns)
-          recordFingerprint(meta.name, meta.sourceSchemaFingerprint, freshFingerprint, columns)
           read
         case SourceFingerprint.Changed(freshFingerprint) if recomputesSources && readColumnsKept =>
           val read = recordedRead.get
@@ -13522,6 +13601,7 @@ case class RefreshMaterializedViewCommand(
           )
         case widened: SourceFingerprint.Widened => throw widenedSchema(widened)
         case SourceFingerprint.Current(freshFingerprint, properties, read) =>
+          if (!recomputesSources) SourceFingerprint.requirePublicationOrder(spark, meta, acknowledgedCursors, feedEnds)
           if (freshFingerprint != meta.sourceSchemaFingerprint || properties.nonEmpty)
             recordFingerprint(meta.name, meta.sourceSchemaFingerprint, freshFingerprint, properties)
           read
@@ -24173,6 +24253,7 @@ case class RefreshMaterializedViewCommand(
       }
     }
 
+    CommandConcurrencyInjection.afterCatalogAdvance.value.foreach(_())
     profile.timeObservedStep("finalize_mark_consumed") {
       witnessToken.foreach { token =>
         val actual = MvCatalog
@@ -25403,7 +25484,9 @@ case class DropMaterializedViewCommand(
           spark,
           meta,
           restrict = !allowCascade,
-          listed = views => listings :+= generations(views)
+          listed = views =>
+            listings :+= generations(views) ++
+              StreamingDependencyCatalog.targets(spark).map(t => (t.identity, "", Option(t.deltaTableId)))
         )
 
       def changedDependencies(): Nothing = {
@@ -25434,7 +25517,11 @@ case class DropMaterializedViewCommand(
             // A first plan that failed names no readers. Only those it listed may be dropped.
             val known = if (listings.size > 1) listings.head else Set.empty[(String, String, Option[String])]
             val later = (listings.last -- known).map(_._1)
-            if (next.descendants.exists(t => later(t.identity))) changedDependencies()
+            if (
+              next.descendants.exists { t =>
+                if (t.kind == "streaming") !known((t.identity, "", Option(t.deltaTableId))) else later(t.identity)
+              }
+            ) changedDependencies()
             next
           }
         }
@@ -25525,14 +25612,13 @@ case class DropMaterializedViewCommand(
             case None if retainedRemoval.nonEmpty =>
               outcome = "drop_unpublished_retained_input"
               retainedRemoval.get
-            case None if allowCascade && !MvCatalog.relationExists(spark, sqlIdent(name)) && candidate.forall {
+            case None if allowCascade && !MvCatalog.relationExists(spark, sqlIdent(name)) && candidate.exists {
                   case (meta, _, _) =>
                     val path = new Path(meta.location)
                     !path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path) &&
                     (!meta.usesBackingDataTable || !MvCatalog.relationExists(spark, sqlIdent(dataTableId(name))))
                 } =>
               outcome = "drop_missing_ignored"
-              if (ifExists && candidate.isEmpty) reclaimMissing()
               OpenIvmStateSync.retryDropBackup(spark)
             case None if ifExists =>
               outcome = "drop_missing_ignored"

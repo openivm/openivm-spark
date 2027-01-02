@@ -43,28 +43,46 @@ class StrictDeterminismSpec extends IvmParitySpecBase("strict-determinism") with
 
   private def table(name: String): Unit = sql(s"CREATE TABLE $name (k INT, t INT, v STRING, w DOUBLE) USING DELTA")
 
-  it("refuses a tie-dependent STRICT CREATE before writing and names the exact tiebreak") {
-    table("sdt_refuse")
-    sql("INSERT INTO sdt_refuse VALUES (1, 1, 'a', 1.0), (1, 1, 'b', 2.0)")
-    val error = intercept[AnalysisException](create("sdt_refuse_mv", "INCREMENTAL STRICT", latest("sdt_refuse")))
-    error.getMessage should include(
-      "MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: `sdt_refuse_mv` cannot use INCREMENTAL STRICT: " +
-        "NONDETERMINISTIC_WINDOW_ORDER"
+  it("completes only the row number in a window shared with rank and a RANGE aggregate") {
+    table("sdt_peers")
+    sql("INSERT INTO sdt_peers VALUES (1, 1, 'b', 2.0), (1, 1, 'a', 1.0)")
+    val query = "SELECT v, row_number() OVER w AS n, rank() OVER w AS r, sum(t) OVER w AS s FROM sdt_peers " +
+      "WINDOW w AS (PARTITION BY k ORDER BY t DESC)"
+    val manual = query.replace("row_number() OVER w", "row_number() OVER (PARTITION BY k ORDER BY t DESC, STRUCT(*))")
+    val completed = StrictWindowOrder.complete(spark, query, RefreshPolicy.IncrementalStrict)
+    completed should not be query
+    sql(completed).queryExecution.analyzed.sameResult(sql(manual).queryExecution.analyzed) shouldBe true
+    sql(completed).select("v", "n", "r", "s").orderBy("v").collect().toSeq shouldBe Seq(
+      Row("a", 1, 1, 2L),
+      Row("b", 2, 1, 2L)
     )
-    error.getMessage should include(
-      "- NONDETERMINISTIC_WINDOW_ORDER: row_number() OVER (PARTITION BY k ORDER BY t DESC) orders rows that tie " +
-        "on (k, t) either way"
+    StrictWindowOrder.complete(spark, manual, RefreshPolicy.IncrementalStrict) shouldBe manual
+    val range = "SELECT last_value(v) OVER (PARTITION BY k ORDER BY t) AS last FROM sdt_peers"
+    StrictWindowOrder.complete(spark, range, RefreshPolicy.IncrementalStrict) shouldBe range
+    val unordered = "SELECT k, collect_list(v) OVER (PARTITION BY k) AS vs FROM sdt_peers"
+    val ordered   = StrictWindowOrder.complete(spark, unordered, RefreshPolicy.IncrementalStrict)
+    ordered should not be unordered
+    val whole = unordered.replace(
+      "PARTITION BY k)",
+      "PARTITION BY k ORDER BY struct(*) " +
+        "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
     )
-    error.getMessage should include("Append v, w to its ORDER BY: ORDER BY t DESC, v, w.")
-    meta("sdt_refuse_mv") shouldBe None
-    spark.catalog.tableExists("sdt_refuse_mv") shouldBe false
+    sql(ordered).queryExecution.analyzed.sameResult(sql(whole).queryExecution.analyzed) shouldBe true
+
   }
 
-  it("maintains a struct(*) latest-row view exactly through tied inserts, deletes and updates") {
+  it("persists the completed latest-row order through tied inserts, deletes and updates") {
     table("sdt_ties")
     sql("INSERT INTO sdt_ties VALUES (1, 1, 'a', 1.0), (1, 1, 'b', 2.0), (2, 3, 'c', 3.0), (3, 5, 'q', 4.0)")
     val query = latest("sdt_ties", ", struct(*)")
-    create("sdt_ties_mv", "INCREMENTAL STRICT", query)
+    create("sdt_ties_mv", "INCREMENTAL STRICT", latest("sdt_ties"))
+    val (report, plan) = explain("sdt_ties_report", "INCREMENTAL STRICT", latest("sdt_ties"))
+    report.get("completed_window_orders").get(0).asText() shouldBe "STRUCT(`k`, `t`, `v`, `w`)"
+    plan should include("Completed window ORDER BY with: STRUCT(`k`, `t`, `v`, `w`)")
+    val stored = meta("sdt_ties_mv").get.querySql
+    StrictWindowOrder
+      .normalized(sql(stored).queryExecution.analyzed)
+      .sameResult(StrictWindowOrder.normalized(sql(query).queryExecution.analyzed)) shouldBe true
     meta("sdt_ties_mv").get.refreshTypeName shouldBe "WINDOW_PARTITION"
     assertMvCorrect("sdt_ties_mv", query)
     Seq(
@@ -133,15 +151,30 @@ class StrictDeterminismSpec extends IvmParitySpecBase("strict-determinism") with
     meta("sdt_alter_total").get.refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
   }
 
-  it("refuses a window over a MAP column or a non-Delta input with the reason and fix") {
+  it("orders sortable MAP entries losslessly and still refuses a non-Delta input") {
     sql("CREATE TABLE sdt_maps (k INT, t INT, m MAP<STRING, INT>) USING DELTA")
     val query =
       "WITH ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) AS rn FROM sdt_maps) " +
         "SELECT k, t, m FROM ranked WHERE rn = 1"
-    val error = intercept[AnalysisException](create("sdt_maps_mv", "INCREMENTAL STRICT", query))
-    error.getMessage should include("ORDER BY can't sort (m MAP<STRING, INT>)")
-    error.getMessage should include("Select only the columns the view needs before this window")
-    meta("sdt_maps_mv") shouldBe None
+    sql("INSERT INTO sdt_maps VALUES (1, 1, map('b', 2, 'a', 1)), (1, 1, map('a', 1, 'b', 2))")
+    create("sdt_maps_mv", "INCREMENTAL STRICT", query)
+    val expected = query.replace("t DESC)", "t DESC, k, t, sort_array(map_entries(m)), map_entries(m))")
+    def maps(): Unit = {
+      val actual = sql("SELECT k, t, map_entries(m) AS entries FROM sdt_maps_mv")
+      val oracle = sql(s"SELECT k, t, map_entries(m) AS entries FROM ($expected)")
+      actual.exceptAll(oracle).count() shouldBe 0L
+      oracle.exceptAll(actual).count() shouldBe 0L
+    }
+    maps()
+    sql("INSERT INTO sdt_maps VALUES (1, 1, NULL), (2, 1, map())")
+    refresh("sdt_maps_mv").getAs[String]("outcome") shouldBe "incremental_executed"
+    maps()
+
+    val manual = query.replace("t DESC)", "t DESC, k, t, sort_array(map_entries(m)), map_entries(m))")
+    explain("sdt_maps_auto", "AUTO", manual)._1.get("tie_dependent").asBoolean() shouldBe true
+    val computed =
+      query.replace("FROM sdt_maps)", "FROM (SELECT k, t, map_from_entries(map_entries(m)) AS m FROM sdt_maps))")
+    StrictWindowOrder.complete(spark, computed, RefreshPolicy.IncrementalStrict) shouldBe computed
 
     spark.sql("CREATE TABLE sdt_parquet (k INT, v STRING) USING parquet")
     val input = intercept[AnalysisException](
@@ -170,13 +203,10 @@ class StrictDeterminismSpec extends IvmParitySpecBase("strict-determinism") with
     table("sdt_explain")
     val (strict, strictPlan) = explain("sdt_explain_mv", "INCREMENTAL STRICT", latest("sdt_explain"))
     strict.get("policy").asText() shouldBe "INCREMENTAL STRICT"
-    strict.get("eligible").asBoolean() shouldBe false
-    strict.get("tie_dependent").asBoolean() shouldBe true
-    strict.get("blockers").get(0).get("code").asText() shouldBe TieOrder.WindowCode
-    strictPlan should startWith(
-      "== Incremental Update Eligibility ==\nThe Materialized View cannot be incrementally refreshed.\n\n" +
-        "== Detailed Incrementalization Info ==\n- NONDETERMINISTIC_WINDOW_ORDER: "
-    )
+    strict.get("eligible").asBoolean() shouldBe true
+    strict.get("tie_dependent").asBoolean() shouldBe false
+    strict.get("blockers").size() shouldBe 0
+    strictPlan should include("The Materialized View can be incrementally refreshed.")
     val (auto, autoPlan) = explain("sdt_explain_mv", "AUTO", latest("sdt_explain"))
     auto.get("eligible").asBoolean() shouldBe true
     auto.get("blockers").size() shouldBe 0

@@ -1,8 +1,8 @@
 package org.openivm.spark.insights
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
-import org.apache.spark.SparkConf
-import org.apache.spark.scheduler.{OpenIvmJobIds, SparkListener, SparkListenerApplicationEnd}
+import org.apache.spark.{SparkConf, SparkContext}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerApplicationEnd}
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.insights.OpenIvmInsightsContract.{
   BranchCode,
@@ -28,7 +28,7 @@ import org.openivm.spark.insights.OpenIvmRequestMetricsCollector.RequestMetrics
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.Timestamp
-import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, TimeUnit}
+import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, Executors, TimeUnit}
 import java.util.regex.Pattern
 import scala.collection.mutable
 import scala.util.control.NonFatal
@@ -81,12 +81,86 @@ object OpenIvmInsightsBroker {
   ) {
     val captures: mutable.Map[String, Capture] = mutable.HashMap.empty
     val draining: mutable.Set[String]          = mutable.HashSet.empty
-    var retainedEvents: Long                   = 0L
-    var retainedBytes: Long                    = 0L
+    private var nextGeneration                 = 0L
+    def generation(): String = {
+      nextGeneration = Math.incrementExact(nextGeneration)
+      nextGeneration.toString
+    }
+
+    // A blocked Spark bus holds at most one barrier. Ends posted after it need the next barrier.
+    private val pending = mutable.LinkedHashMap.empty[Long, (Long, () => Unit)]
+    private var ticket  = 0L
+    private var posted  = false
+    private var alarm   = false
+    private val deadlines = Executors.newSingleThreadScheduledExecutor((r: Runnable) => {
+      val thread = new Thread(r, "openivm-insights-end")
+      thread.setDaemon(true)
+      thread
+    })
+
+    def afterJobs(sc: SparkContext)(finish: => Unit): CountDownLatch = synchronized {
+      val done = new CountDownLatch(1)
+      ticket = Math.incrementExact(ticket)
+      val due = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(EndWaitMs + ListenerDrainTimeoutMs)
+      pending.put(
+        ticket,
+        due -> (() =>
+          try finish
+          finally done.countDown()
+        )
+      )
+      armDeadline()
+      post(sc)
+      done
+    }
+
+    private def post(sc: SparkContext): Unit = if (!posted && pending.nonEmpty) {
+      val through = ticket
+      posted = true
+      OpenIvmRequestMetricsCollector.postListenerBarrier(sc) {
+        synchronized {
+          try pending.keysIterator.takeWhile(_ <= through).toVector.foreach(finishOne)
+          finally {
+            posted = false
+            post(sc)
+          }
+        }
+      }
+    }
+
+    private def finishOne(id: Long): Unit = pending.remove(id).foreach { case (_, finish) => finish() }
+
+    private def armDeadline(): Unit = if (!alarm) pending.headOption.foreach { case (_, (due, _)) =>
+      alarm = true
+      deadlines.schedule(
+        new Runnable {
+          override def run(): Unit = expire()
+        },
+        due - System.nanoTime(),
+        TimeUnit.NANOSECONDS
+      )
+      ()
+    }
+
+    private def expire(): Unit = synchronized {
+      alarm = false
+      val now = System.nanoTime()
+      try pending.iterator.takeWhile { case (_, (due, _)) => due - now <= 0 }.map(_._1).toVector.foreach(finishOne)
+      finally armDeadline()
+    }
+
+    def close(): Unit = synchronized {
+      pending.clear()
+      deadlines.shutdownNow()
+      ()
+    }
+    var retainedEvents: Long = 0L
+    var retainedBytes: Long  = 0L
   }
 
   private final class Capture(
       val requestId: String,
+      val generation: String,
       val runId: String,
       val dbtNodeId: String,
       val modelContext: Option[ModelContext],
@@ -150,12 +224,13 @@ object OpenIvmInsightsBroker {
         s"request '$requestId' is already reserved"
       )
       requireCondition(
-        app.captures.size < app.limits.captures,
+        app.captures.size < app.limits.captures &&
+          app.captures.size.toLong + app.draining.size < 2L * app.limits.captures,
         FailureCode.CaptureLimitExceeded,
-        "release terminal insight captures before reserving another request"
+        "release ended insight captures or allow their listeners to drain before reserving another request"
       )
-      val created = new Capture(requestId, runId, dbtNodeId, modelContext, previous)
-      app.requestMetrics.begin(requestId, OpenIvmJobIds.next(context))
+      val created = new Capture(requestId, app.generation(), runId, dbtNodeId, modelContext, previous)
+      app.requestMetrics.begin(requestId, created.generation)
       app.captures.put(requestId, created)
       created
     }
@@ -165,10 +240,11 @@ object OpenIvmInsightsBroker {
     } catch {
       case NonFatal(error) =>
         app.synchronized {
-          app.captures.remove(requestId)
-          ()
+          if (app.captures.get(requestId).contains(capture)) {
+            app.captures.remove(requestId)
+            app.requestMetrics.discard(requestId)
+          }
         }
-        app.requestMetrics.discard(requestId)
         previous.foreach(restoreProperties(context, _))
         throw error
     }
@@ -244,30 +320,16 @@ object OpenIvmInsightsBroker {
             s"request '$requestId' still has a running statement"
           )
           capture.endingStatus = Some(requestedStatus)
-          if (capture.managedOperationOwned) new CountDownLatch(0)
-          else OpenIvmRequestMetricsCollector.postListenerBarrier(context)
+          def finish(): Unit = completeRequest(app, capture, succeeded, normalizedFailureIdentity, endedAt)
+          if (capture.managedOperationOwned) {
+            finish()
+            new CountDownLatch(0)
+          } else app.afterJobs(context)(finish())
       }
     }
-    def complete(): Unit = completeRequest(app, capture, succeeded, normalizedFailureIdentity, endedAt)
-    val drained =
-      try barrier.await(EndWaitMs, TimeUnit.MILLISECONDS)
-      catch {
-        case _: InterruptedException =>
-          Thread.currentThread().interrupt()
-          false
-      }
-    if (drained) complete()
-    else {
-      val waiter = new Thread(
-        () =>
-          try barrier.await(ListenerDrainTimeoutMs, TimeUnit.MILLISECONDS)
-          finally complete(),
-        s"openivm-insights-end-$requestId"
-      )
-      waiter.setDaemon(true)
-      waiter.start()
-    }
-    if (context.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty) == requestId)
+    try barrier.await(EndWaitMs, TimeUnit.MILLISECONDS)
+    catch { case _: InterruptedException => Thread.currentThread().interrupt() }
+    if (context.getLocalProperty(OpenIvmRequestMetricsCollector.GenerationProperty) == capture.generation)
       capture.previousProperties.foreach(restoreProperties(context, _))
   }
 
@@ -279,8 +341,7 @@ object OpenIvmInsightsBroker {
       endedAt: Long
   ): Unit =
     app.synchronized {
-      if (app.draining.remove(capture.requestId)) app.requestMetrics.discard(capture.requestId)
-      else if (app.captures.get(capture.requestId).contains(capture)) {
+      if (!app.draining.remove(capture.requestId) && app.captures.get(capture.requestId).contains(capture)) {
         val requestId           = capture.requestId
         val requestedStatus     = if (succeeded) RequestStatus.Succeeded else RequestStatus.Failed
         val collectRegularSpark = !capture.managedOperationOwned
@@ -341,12 +402,14 @@ object OpenIvmInsightsBroker {
   private def savedProperties(context: org.apache.spark.SparkContext): Map[String, Option[String]] =
     Seq(
       OpenIvmInsightsContract.RequestIdProperty,
+      OpenIvmRequestMetricsCollector.GenerationProperty,
       OpenIvmInsightsContract.RunIdProperty,
       OpenIvmInsightsContract.DbtNodeIdProperty
     ).map(key => key -> Option(context.getLocalProperty(key))).toMap
 
   private def bind(context: org.apache.spark.SparkContext, capture: Capture): Unit = {
     context.setLocalProperty(OpenIvmInsightsContract.RequestIdProperty, capture.requestId)
+    context.setLocalProperty(OpenIvmRequestMetricsCollector.GenerationProperty, capture.generation)
     context.setLocalProperty(OpenIvmInsightsContract.RunIdProperty, capture.runId)
     context.setLocalProperty(OpenIvmInsightsContract.DbtNodeIdProperty, capture.dbtNodeId)
   }
@@ -391,8 +454,11 @@ object OpenIvmInsightsBroker {
             FailureCode.CaptureNotTerminal,
             s"request '$requestId' must be ended before release"
           )
-          // Events of a request that is still ending carry only its ID, so the ID stays taken until they arrived.
-          if (capture.requestStatus.isEmpty) app.draining += requestId
+          // Keep the ID reservation through the cut, but discard the released request's task and stage state now.
+          if (capture.requestStatus.isEmpty) {
+            app.draining += requestId
+            app.requestMetrics.discard(requestId)
+          }
           drop(app, capture)
         }
       }
@@ -659,6 +725,7 @@ object OpenIvmInsightsBroker {
         spark.sparkContext.addSparkListener(new SparkListener {
           override def onApplicationEnd(event: SparkListenerApplicationEnd): Unit = {
             Applications.remove(appId, created)
+            created.close()
             ()
           }
         })

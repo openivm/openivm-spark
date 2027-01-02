@@ -13,7 +13,6 @@ import org.apache.spark.scheduler.{
 }
 
 import java.util.Properties
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable
 import scala.util.control.NonFatal
@@ -35,9 +34,9 @@ private[insights] final class OpenIvmRequestMetricsCollector extends SparkListen
   private val stageOwners   = mutable.HashMap.empty[Int, mutable.Set[String]]
   private val activeCounter = new AtomicInteger(0)
 
-  private[insights] def begin(requestId: String, firstJobId: Int): Unit =
+  private[insights] def begin(requestId: String, generation: String): Unit =
     lock.synchronized {
-      requests.put(requestId, new RequestState(firstJobId))
+      requests.put(requestId, new RequestState(generation))
       activeCounter.set(requests.size)
     }
 
@@ -110,7 +109,7 @@ private[insights] final class OpenIvmRequestMetricsCollector extends SparkListen
 
   override def onOtherEvent(event: SparkListenerEvent): Unit =
     event match {
-      case barrier: ListenerBarrier => barrier.latch.countDown()
+      case barrier: ListenerBarrier => barrier.arrived()
       case _                        =>
     }
 
@@ -125,8 +124,7 @@ private[insights] final class OpenIvmRequestMetricsCollector extends SparkListen
       Option(properties).flatMap(value => Option(value.getProperty(OpenIvmInsightsContract.RequestIdProperty)))
     requestId.foreach { id =>
       lock.synchronized {
-        // Spark allocates IDs at submission, even if this listener sees JobStart after END, RELEASE and another BEGIN.
-        requests.get(id).filter(state => jobId >= state.firstJobId).foreach { state =>
+        requests.get(id).filter(_.generation == properties.getProperty(GenerationProperty)).foreach { state =>
           state.jobs.get(jobId) match {
             case Some(existing) => existing.startTimeMs = math.min(existing.startTimeMs, startTimeMs)
             case None           => state.jobs.put(jobId, JobWindow(startTimeMs, None))
@@ -221,7 +219,9 @@ private[insights] object OpenIvmRequestMetricsCollector {
   private val MaxAccumulatorsPerStage = 4096
   private val MaxAccumulatorNameChars = 256
 
-  private final class ListenerBarrier(val latch: CountDownLatch) extends SparkListenerEvent {
+  private[insights] val GenerationProperty = "openivm.insights.capture_generation"
+
+  private final class ListenerBarrier(val arrived: () => Unit) extends SparkListenerEvent {
     override def logEvent: Boolean = false
   }
 
@@ -367,7 +367,7 @@ private[insights] object OpenIvmRequestMetricsCollector {
     }
   }
 
-  private final class RequestState(val firstJobId: Int) {
+  private final class RequestState(val generation: String) {
     val jobs: mutable.Map[Int, JobWindow]    = mutable.HashMap.empty
     val stages: mutable.Map[Int, StageState] = mutable.HashMap.empty
 
@@ -505,16 +505,16 @@ private[insights] object OpenIvmRequestMetricsCollector {
    * previously posted job/task events. This schedules no Spark work and does
    * not wait for unrelated events posted after the barrier.
    */
-  def postListenerBarrier(context: SparkContext): CountDownLatch = {
-    val barrier = new ListenerBarrier(new CountDownLatch(1))
+  def postListenerBarrier(context: SparkContext)(arrived: => Unit): Unit = {
+    val barrier = new ListenerBarrier(() => arrived)
     try {
       val listenerBus = context.getClass.getMethod("listenerBus").invoke(context)
       listenerBus.getClass
         .getMethod("post", classOf[SparkListenerEvent])
         .invoke(listenerBus, barrier)
     } catch {
-      case NonFatal(_) => barrier.latch.countDown()
+      case NonFatal(_) => barrier.arrived()
     }
-    barrier.latch
+    ()
   }
 }
