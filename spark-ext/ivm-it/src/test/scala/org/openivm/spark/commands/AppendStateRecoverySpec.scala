@@ -141,6 +141,51 @@ class AppendStateRecoverySpec extends StrictRefreshLagSpecBase("append-state-rec
     meta(view).lastVersion shouldBe mvDataVersion(view)
   }
 
+  it("publishes an ordinary rank change once when the child committed before a driver crash") {
+    val input = "asroc_ev"
+    val child = "asroc_winner"
+    val view  = "asroc_public"
+    def create(name: String, query: String): Unit =
+      sql(
+        s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+      ).collect()
+
+    sql(s"CREATE TABLE $input (k STRING, seq INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $input VALUES ('a', 1, 1), ('b', 1, 2)")
+    create(child, ranked(s"$input WITH ('changeFeedMode'='log')"))
+    create(view, s"SELECT k,v FROM $child WHERE v >= 0")
+    val prior       = mvDataVersion(view)
+    val priorCursor = cursors(view)
+
+    sql(s"INSERT INTO $input VALUES ('a', 2, -3), ('c', 1, 4)")
+    appendState(refresh(child)) shouldBe "ranked"
+    assertMvCorrect(child, ranked(input))
+    val committedChild = mvDataVersion(child)
+    meta(child).lastVersion shouldBe committedChild
+    mvDataVersion(view) shouldBe prior
+    crashStart()
+
+    val expected = s"SELECT k,v FROM (${ranked(input)}) winners WHERE v >= 0"
+    assertMvCorrect(view, "SELECT * FROM VALUES ('a', 1), ('b', 2) AS prior(k,v)")
+    cursors(view) shouldBe priorCursor
+    refreshMv(child)
+    mvDataVersion(child) shouldBe committedChild
+    refreshMv(view)
+    assertMvCorrect(view, expected)
+    cursors(view).values.toSeq shouldBe Seq(committedChild)
+    val publicVersion = mvDataVersion(view)
+    publicVersion shouldBe prior + 1
+    refreshMv(view)
+    mvDataVersion(view) shouldBe publicVersion
+
+    sql(s"INSERT INTO $input VALUES ('a', 1, 9), ('b', 2, 5)")
+    refreshMv(child)
+    refreshMv(view)
+    assertMvCorrect(view, expected)
+
+  }
+
   it("recovers a lost refresh of per-key MAX_BY kept as summaries") {
     val feed     = new Feed("asrs", summarized)
     val recorded = lose(feed, "summarized")

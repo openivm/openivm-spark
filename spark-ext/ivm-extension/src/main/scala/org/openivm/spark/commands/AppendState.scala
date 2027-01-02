@@ -19,6 +19,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Literal,
   NamedExpression,
   NullsFirst,
+  RegExpReplace,
   RowNumber,
   Sha2,
   SortOrder,
@@ -52,9 +53,11 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Window
 }
 import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.expressions.{Window => SqlWindow}
 import org.apache.spark.sql.functions.{
   abs,
   col,
+  expr,
   floor,
   lit,
   log2,
@@ -62,15 +65,24 @@ import org.apache.spark.sql.functions.{
   min,
   percentile_approx,
   raise_error,
+  row_number,
   signum,
   when
 }
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{BinaryType, ByteType, IntegerType, LongType, ShortType, StringType}
 import org.apache.spark.storage.StorageLevel
-import org.openivm.spark.common.{FeatureGate, FloatingPointBits, MvProjectionSource, RefreshTypeCode, TempViewSql}
+import org.openivm.spark.common.{
+  CdfChangePropagation,
+  FeatureGate,
+  FloatingPointBits,
+  MvProjectionSource,
+  RefreshTypeCode,
+  TempViewSql
+}
 
 import java.util.UUID
+import java.util.regex.Pattern
 import scala.util.Try
 
 /** Refreshes a view from its own rows or kept state. Inputs that skip change commits can use this path (#522);
@@ -129,6 +141,7 @@ private[commands] object AppendState extends Logging {
       root: LogicalPlan,
       input: LogicalPlan,
       keys: Seq[String],
+      stored: Seq[(String, Attribute)],
       order: Seq[(Term, SortOrder)],
       hashed: Seq[String]
   ) extends Kept {
@@ -164,15 +177,19 @@ private[commands] object AppendState extends Logging {
     val skipping = sources.forall(s => input.policies.get(s).exists(_.skip))
     val ordinary = plan.refreshType == RefreshTypeCode.WindowPartition && sources.size == 1 &&
       sources.exists(s => input.policies.get(s).exists(p => !p.skip)) &&
-      input.regional && input.rowsProven && input.appended.nonEmpty
+      input.regional && input.rowsProven
+    val mixed = ordinary && !input.insertOnly && input.rankChanges.nonEmpty
     // Clock windows keep their own state of skipping inputs, and other plans read no input whole.
     val keyed =
       plan.refreshType == RefreshTypeCode.WindowPartition || plan.refreshType == RefreshTypeCode.GroupRecompute
-    if (!keyed || input.batches.isEmpty || sources.isEmpty || !(skipping || ordinary)) return None
+    if (
+      !keyed || input.batches.isEmpty || sources.isEmpty || !(skipping || (ordinary && (mixed || input.appended.nonEmpty)))
+    )
+      return None
     val spark = input.spark
     val chosen = for {
       _ <- check(FeatureGate.appendStateEnabled(spark), "disabled")
-      _ <- check(input.insertOnly, "not_append_only")
+      _ <- check(input.insertOnly || mixed, "not_append_only")
       _ <- check(
         !input.reconcileOwners && input.originalTables.isEmpty && input.agedPrior.isEmpty && !input.checkOutput,
         "prior_reads"
@@ -192,8 +209,14 @@ private[commands] object AppendState extends Logging {
       _ <- check(skipping || shape.isInstanceOf[Ranked], "not_ranked")
       _ <- check(!clocked || (shape.isInstanceOf[Ranked] && CalendarRanking.winnersSurvive(plan, input)), "clock")
       // A retained copy already supports keyed repair; a cold summary would aggregate its entire history instead.
-      _     <- check(!shape.isInstanceOf[Summarized] || !input.policies.values.exists(_.retainedCopy), "retained_copy")
-      write <- prepared(input, shape, sourceOf, target)
+      _ <- check(!shape.isInstanceOf[Summarized] || !input.policies.values.exists(_.retainedCopy), "retained_copy")
+      write <-
+        if (!mixed) prepared(input, shape, sourceOf, target)
+        else
+          shape match {
+            case ranked: Ranked => mixedRank(input, ranked, target)
+            case _              => Left("not_ranked")
+          }
     } yield (shape, write, skipping && !clocked && shape.isInstanceOf[Kept])
     chosen match {
       case Left(reason) =>
@@ -201,10 +224,11 @@ private[commands] object AppendState extends Logging {
         None
       case Right((shape, write, keepsHistory)) =>
         val node = mapper.createObjectNode().put("applied", true).put("shape", shape.name)
+        if (mixed) node.put("mixed", true)
         val keys = node.putArray("keys")
         shape.keys.foreach(keys.add(_))
         record(input, node)
-        logInfo(s"[openivm-mv] ${input.meta.name} refreshes its ${shape.name} rows from its state and appends")
+        logInfo(s"[openivm-mv] ${input.meta.name} refreshes its ${shape.name} rows from its state and changes")
         Some(Update(plan.reason, write, keepsHistory = keepsHistory))
     }
   }
@@ -225,6 +249,86 @@ private[commands] object AppendState extends Logging {
         }
       case shape => shape
     }
+
+  private def replayable(e: Expression): Boolean = {
+    def literalRegex(regex: RegExpReplace): Boolean = regex.children match {
+      case Seq(_, Literal(pattern, StringType), Literal(replacement, StringType), Literal(1, IntegerType))
+          if pattern != null && replacement != null =>
+        val text = replacement.toString
+        !text.contains('$') && !text.contains('\\') && Try(Pattern.compile(pattern.toString)).isSuccess
+      case _ => false
+    }
+    WindowPartitionKeys.safeProbe(e.transformUp {
+      case regex: RegExpReplace if literalRegex(regex)    => regex.children.head
+      case bits if FloatingPointBits.input(bits).nonEmpty => FloatingPointBits.input(bits).get
+      case row: CreateNamedStruct if row.children.forall(WindowPartitionKeys.safeProbe) =>
+        Literal.create(null, row.dataType)
+    })
+  }
+
+  private def mixedRank(input: Inputs, shape: Ranked, target: Snapshot): Either[String, () => Unit] = {
+    val spark = input.spark
+    for {
+      _ <- check(
+        !input.policies.values.exists(_.retainedCopy) && target.metadata.partitionColumns.isEmpty &&
+          shape.stored.map { case (name, a) => name -> a.dataType } ==
+          target.metadata.schema.fields.map(f => f.name -> f.dataType).toSeq &&
+          WindowPartitionKeys.comparableResult(target.metadata.schema, shape.keys),
+        "mixed_target"
+      )
+      _ <- check(
+        !shape.input.exists {
+          case p: Project =>
+            !p.projectList.forall {
+              case a: Alias => replayable(a.child)
+              case e        => replayable(e)
+            }
+          case f: Filter => !replayable(f.condition)
+          case _         => false
+        },
+        "mixed_input"
+      )
+      read <- input.rankChanges.toRight("mixed_feed")
+      batch <- input.batches match {
+        case Seq(one) => Right(one)
+        case _        => Left("mixed_feed")
+      }
+      feed = read.read(batch)
+      signed <- NetProjection
+        .signed(spark, shape.input, Seq(batch.baseTable), _ => feed, supported = _ => true)
+        .toRight("mixed_feed")
+      write <- {
+        import CdfChangePropagation.SignColumn
+        val stored   = shape.stored.map { case (name, a) => col(quote(a.name)).as(name) }
+        val net      = read.stage(NetProjection.consolidated(signed.select(stored :+ col(SignColumn): _*)))
+        val exact    = target.metadata.schema.fields.map(f => CdfNetChangeGrouping.key(f).as(f.name)).toSeq
+        val negative = net.where(col(SignColumn) < 0).select(exact: _*)
+        // A replay that changes only unstored transport columns cancels. Only a net removal of the
+        // actual stored winner can invalidate the baseline used by the append MERGE.
+        def winnerRemoved: Boolean = !negative.isEmpty && !UnionRepairKeys
+          .restrict(StatementClockProjection.previousRows(spark, input.meta).select(exact: _*), negative)
+          .isEmpty
+        check(!winnerRemoved, "winner_retracted").map { _ => () =>
+          val positive = net.where(col(SignColumn) > 0).drop(SignColumn).as("s")
+          if (!positive.isEmpty) {
+            val order = shape.order.map { case (term, o) =>
+              val value = expr(rendered(term, "s"))
+              (o.direction == Ascending, o.nullOrdering == NullsFirst) match {
+                case (true, true)   => value.asc_nulls_first
+                case (true, false)  => value.asc_nulls_last
+                case (false, true)  => value.desc_nulls_first
+                case (false, false) => value.desc_nulls_last
+              }
+            }
+            val rank    = NetProjection.unusedName(positive, "openivm_append_rank")
+            val window  = SqlWindow.partitionBy(shape.keys.map(k => col(quote(k))): _*).orderBy(order: _*)
+            val winners = positive.withColumn(rank, row_number().over(window)).where(col(rank) === 1).drop(rank)
+            merge(input, shape, winners, target)
+          }
+        }
+      }
+    } yield write
+  }
 
   /** The write of `shape`'s update, built from this refresh's appends. */
   private def prepared(
@@ -448,7 +552,10 @@ private[commands] object AppendState extends Logging {
       }
       derived = definitions(w.child)
       order <- all(w.orderSpec)(o => term(o.child, exposed, derived).map(_ -> o).toRight("order_not_reconstructible"))
-    } yield Ranked(root, w.child, keys, order, hashed(w.partitionSpec, exposed, derived))
+      stored = root.output.flatMap(o =>
+        w.child.output.find(a => exposed.get(a.exprId).contains(o.name)).map(o.name -> _)
+      )
+    } yield Ranked(root, w.child, keys, stored, order, hashed(w.partitionSpec, exposed, derived))
 
   /** The stored integers that rows with equal keys share, because a key is the SHA-2 of a struct's JSON that holds
     * them. Only integers: JSON renders different malformed text, and timestamps within a millisecond, alike.
