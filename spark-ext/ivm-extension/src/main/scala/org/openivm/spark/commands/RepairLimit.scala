@@ -15,7 +15,14 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
 import org.apache.spark.sql.catalyst.expressions.RuntimeReplaceableAggregate
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.types.{DataType, DoubleType, FloatType}
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata, SqlSettingsDigestInput}
+import org.openivm.spark.common.{
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  MvMetadata,
+  SnapshotFacts,
+  SqlSettingsDigestInput
+}
 
 import scala.util.control.ControlThrowable
 
@@ -198,7 +205,9 @@ private[commands] object RepairLimit {
     // A view created by an older engine or on another cluster. A wrong estimate costs one refresh time, which then
     // records what computing the view takes.
     private def estimate: Option[Long] = load.orElse {
-      val sizes = meta.sourceTables.distinct.map(DeltaTableVersion.deltaLogOption(spark, _).map(_.update().sizeInBytes))
+      val sizes = meta.sourceTables.distinct.map { source =>
+        DeltaTableVersion.deltaLogOption(spark, source).map(log => SnapshotFacts.bytes(log.update()))
+      }
       if (sizes.isEmpty || sizes.exists(_.isEmpty)) None else Some(sizes.flatten.sum / SlowestCompute)
     }
     private lazy val expected = compute.orElse(estimate)

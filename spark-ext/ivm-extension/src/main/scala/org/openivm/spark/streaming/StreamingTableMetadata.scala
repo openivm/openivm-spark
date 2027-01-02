@@ -19,6 +19,7 @@ import org.openivm.spark.common.{
   FeatureGate,
   LakehouseRoots,
   MvCatalog,
+  SnapshotFacts,
   StreamingDependencyCatalog,
   StreamingDependencySource
 }
@@ -570,7 +571,7 @@ object StreamingTableMetadata {
           val dataPath      = normalizePath(spark, log.dataPath)
           val pristineOwned =
             snapshot.version >= 0L &&
-              snapshot.numOfFiles == 0L &&
+              SnapshotFacts.files(snapshot) == 0L && snapshot.numOfFiles == 0L &&
               configuration.get(OwnerMarkerKey).contains(OwnerMarkerValue) &&
               configuration.get(TargetIdentityMarkerKey).contains(identity) &&
               configuration.get(DeltaIdMarkerKey).forall(_ == snapshot.metadata.id) &&
