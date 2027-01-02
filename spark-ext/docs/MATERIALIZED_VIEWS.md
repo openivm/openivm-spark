@@ -803,7 +803,9 @@ again, for example after it loses an executor with its shuffle files. Where a va
 the rows themselves depend on such a sum, a refresh that compares computed with stored
 rows therefore keeps the rows that differ once, apart from how it computed them: its
 counts, the rows it removes and appends and the change feed all read that copy. If an
-executor is lost with part of it, the refresh fails before it commits and can run again.
+executor is lost with part of it before anything was committed, the same statement
+refreshes once more from the stored state (`lost_block_retry` in the refresh profile).
+If that is lost too, it fails without having written the view and can run again.
 Other rows Spark computes again where a block is lost, and they come out the same.
 
 Lookup changes are traced to candidate partitions before ranking. When
