@@ -98,7 +98,7 @@ private[spark] object LookupCache {
   /** `look` at each of `items`, at the same time where the statement uses the cache. */
   def each[A, T](spark: SparkSession, items: Seq[A])(look: A => T): Seq[T] =
     if (!StatementSnapshots.remembers || items.size < 2) items.map(look)
-    else items.map(item => start(spark)(look(item))).map(_.await())
+    else items.toVector.map(item => start(spark)(look(item))).map(_.await())
 
   private final class Entry(val value: Lookup[AnyRef], val weight: Long)
 
