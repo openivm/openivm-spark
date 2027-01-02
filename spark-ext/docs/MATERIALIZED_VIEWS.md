@@ -1361,8 +1361,11 @@ CREATE would.
 If a recorded upstream key is insufficient to prove a window's order, the
 statement checks the upstream definitions once without using recorded keys.
 It does not rewrite any upstream registration. An absent key still cannot
-justify an ambiguous order; an error reading registration state reports the
-read error instead of asking for a SQL tie-breaker.
+justify an ambiguous order. If a registration read fails but the written
+order is already sufficient, CREATE proceeds without recording a key proof.
+If a window needs that proof, the statement retries with fresh registration
+state. A repeated read failure reports `UPSTREAM_KEY_STATE_UNAVAILABLE` with
+the underlying error, not advice to add a SQL tie-breaker.
 
 To declare a key on an existing view, restate it with the property. A CREATE
 OR REPLACE, or a CREATE IF NOT EXISTS, with the same definition checks the

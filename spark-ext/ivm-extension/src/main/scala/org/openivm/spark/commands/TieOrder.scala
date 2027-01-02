@@ -143,6 +143,7 @@ private[commands] object TieOrder {
   val WindowCode    = "NONDETERMINISTIC_WINDOW_ORDER"
   val AggregateCode = "NONDETERMINISTIC_AGGREGATE_ORDER"
   val LimitCode     = "NONDETERMINISTIC_LIMIT_ORDER"
+  val UnreadKeyCode = "UPSTREAM_KEY_STATE_UNAVAILABLE"
 
   /** Whether ties can make a recompute of the view return other rows, as CREATE found: refresh evidence reports it. */
   val DependentKey = "_ivm_tie_dependent"
@@ -171,9 +172,15 @@ private[commands] object TieOrder {
         limitFinding(s"OFFSET ${offset.offsetExpr.sql}", offset.child, keys).toSeq
       case tail: Tail if first(tail) => limitFinding(s"tail(${tail.limitExpr.sql})", tail.child, keys).toSeq
     }.flatten ++ ChosenValues.findings(inlined, keys)).distinct
-    memo.checked(findings)
-    if (findings.exists(_.code == WindowCode) && memo.retryWithoutRecords()) TieOrder.findings(spark, plan, memo)
-    else findings
+    if (!findings.exists(_.code == WindowCode)) findings
+    else if (memo.retryWithoutRecords()) TieOrder.findings(spark, plan, memo)
+    else
+      memo.readFailure.fold(findings) { error =>
+        findings.map {
+          case finding if finding.code == WindowCode => Finding(UnreadKeyCode, error.getMessage)
+          case finding                               => finding
+        }.distinct
+      }
   }
 
   /** The unique keys of `plan`'s output, by column name. */
@@ -186,7 +193,7 @@ private[commands] object TieOrder {
     val output  = inlined.output
     val keys    = new UniqueKeys(spark, memo)
     keys.registerCtes(inlined)
-    memo.checked(keys.keysOf(inlined)).toSeq.flatMap { key =>
+    keys.keysOf(inlined).toSeq.flatMap { key =>
       val columns = key.toSeq.flatMap {
         case a: Attribute => output.find(_.exprId == a.exprId).map(_.name)
         case _            => None
@@ -700,7 +707,10 @@ private[commands] final class UniqueKeys(
           listed
         }
         memo
-          .read(s"look up ${identifier.quotedString}")(MvCatalog.lookupPublishedRelation(spark, identifier, views))
+          .read(s"look up ${identifier.quotedString}") {
+            UniqueKeys.beforeLookupForTesting.value.foreach(_(identifier))
+            MvCatalog.lookupPublishedRelation(spark, identifier, views)
+          }
           .flatten
       }
     )
@@ -1307,9 +1317,10 @@ private[commands] final class UniqueKeys(
 
 private[commands] object UniqueKeys {
   // Combinations of branch keys a UNION ALL is checked for, and how deep a column's constants are traced.
-  private val logger        = org.slf4j.LoggerFactory.getLogger(getClass)
-  private val MaxUnionKeys  = 16
-  private val MaxValueDepth = 64
+  private val logger                           = org.slf4j.LoggerFactory.getLogger(getClass)
+  private[commands] val beforeLookupForTesting = new scala.util.DynamicVariable[Option[TableIdentifier => Unit]](None)
+  private val MaxUnionKeys                     = 16
+  private val MaxValueDepth                    = 64
   // A VALUES list this wide is searched for keys of one column or all of them only.
   private val MaxLocalKeyColumns = 16
   // The keys of each side a join pairs into its own.
@@ -1339,28 +1350,35 @@ private[commands] object UniqueKeys {
       catch {
         case scala.util.control.NonFatal(cause) =>
           recordable = false
-          if (readError.isEmpty)
-            readError = Some(
+          if (readError.isEmpty) {
+            val error =
               new IllegalStateException(s"Cannot $operation while proving unique keys: ${cause.getMessage}", cause)
-            )
+            logger.warn(error.getMessage, cause)
+            readError = Some(error)
+          }
           None
       }
 
-    // Catalyst's optional proofs can discard errors. Report a failed state read at the statement boundary,
-    // not as a missing key or an instruction to change the query's ordering.
-    def checked[A](result: A): A = {
-      readError.foreach(throw _)
-      result
-    }
+    def readFailure: Option[IllegalStateException] = readError
 
     val proofs       = mutable.HashMap.empty[TableIdentifier, Seq[Seq[String]]]
     var allowRecords = true
     var usedRecord   = false
 
     def retryWithoutRecords(): Boolean =
-      if (!allowRecords || !usedRecord) false
+      if (!allowRecords || (!usedRecord && readError.isEmpty)) false
       else {
         allowRecords = false
+        if (readError.nonEmpty) {
+          // A failed read is not a stable catalog miss. Keep recordable false for this statement.
+          views.clear()
+          published = None
+          stored.clear()
+          analyzed.clear()
+          identities.clear()
+          unregisteredGenerations.clear()
+          readError = None
+        }
         upstream.clear()
         proofs.clear()
         visiting.clear()
