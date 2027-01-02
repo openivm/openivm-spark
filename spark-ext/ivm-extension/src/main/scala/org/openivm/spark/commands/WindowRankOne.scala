@@ -364,18 +364,14 @@ private[commands] object WindowRankOne {
       case None        => body
     }
     val staged = sized {
-      WideConstraints
-        .planning(rows)(rows.queryExecution.toRdd)
-        .map(_.copy())
-        .persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+      DetachedRows.mark(WideConstraints.planning(rows)(rows.queryExecution.toRdd).map(_.copy()))
     }
     try {
       val held = StreamingDatasetAccess.fromInternalRows(rows.sparkSession, staged, rows.schema)
-      if (keyBudget <= 0L) use(held)
-      else {
-        val (count, bytes) = sized(WindowPartitionKeys.stagedSize(staged, keyBudget))
-        use(WindowPartitionKeys.measuredKeys(held, count, bytes, keyBudget))
-      }
+      // Measured once, every read after returns these rows or fails (#842).
+      val (count, bytes) = sized(WindowPartitionKeys.stagedSize(staged, keyBudget))
+      DetachedRows.verify(staged)
+      use(if (keyBudget <= 0L) held else WindowPartitionKeys.measuredKeys(held, count, bytes, keyBudget))
     } finally staged.unpersist()
   }
 

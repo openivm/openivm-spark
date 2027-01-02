@@ -81,7 +81,8 @@ private[commands] object NetProjection {
       val value = col(quote(f.name))
       if (CdfNetChangeGrouping.lossless(f.dataType)) value else first(value).as(f.name)
     }
-    rows
+    StableGrouping
+      .distributed(rows, fields.map(_.name))
       .groupBy(keys: _*)
       .agg(weight.as(SignColumn), values: _*)
       .filter(col(SignColumn) =!= 0)
@@ -242,17 +243,18 @@ private[commands] object NetProjection {
   )(
       bounded: (DataFrame, Long) => Option[String]
   ): Unit = {
-    val spark  = rows.sparkSession
-    val net    = cacheWithAdaptivePartitioning(rows)
-    val weight = col(SignColumn)
+    val spark = rows.sparkSession
+    // The stats choose the write and later reads carry it out, so they must read the same rows (#842).
+    val (net, data) = DetachedRows(rows)
+    val weight      = col(SignColumn)
     try {
       val stats = net.agg(min(weight), max(weight), count(lit(1)), count(when(weight < 0, lit(1)))).head()
       if (stats.isNullAt(0)) return
       def commit(dml: => Unit): Unit = output.fold(dml)(_.write(dml))
       val positive                   = net.filter(weight > 0)
       val inserts = if (stats.getDecimal(1).longValueExact() > 1) expand(positive) else positive.drop(SignColumn)
-      // The cached net keeps every shuffle partition when AQE may not change a cached plan's partitioning, so its
-      // appends are sized by the rows it counted (WriteSizing).
+      // The net keeps the partitions it was computed in, so its appends are sized by the rows it counted
+      // (WriteSizing).
       if (stats.getDecimal(0).longValueExact() >= 0) {
         val bytes = BigInt(stats.getLong(2)) * EstimationUtils.getSizePerRow(inserts.queryExecution.analyzed.output)
         commit { WriteSizing.sized(inserts, bytes, computed = true).write.format("delta").mode("append").save(path) }
@@ -310,6 +312,6 @@ private[commands] object NetProjection {
             }
         }
       }
-    } finally net.unpersist()
+    } finally data.unpersist()
   }
 }
