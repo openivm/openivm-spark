@@ -955,12 +955,16 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     }
     head(out).version shouldBe before.version
     sql(s"UPDATE $input SET v=21 WHERE k=2")
-    val next = s"SELECT k,CASE WHEN k=2 THEN v END AS extra,v FROM $input"
+    intercept[IllegalArgumentException] {
+      sql(publish(view, out, s"SELECT k,v AS extra,v FROM $input", replace))
+    }.getMessage should include("cannot move column v")
+    head(out).version shouldBe before.version
+    val next = s"SELECT k,v,CASE WHEN k=2 THEN v END AS extra FROM $input"
     sql(publish(view, out, next, replace))
     val after = head(out)
     after.version shouldBe before.version + 1L
     after.metadata.id shouldBe before.metadata.id
-    spark.table(out).schema.fieldNames.toSeq shouldBe Seq("k", "extra", "v")
+    spark.table(out).schema.fieldNames.toSeq shouldBe Seq("k", "v", "extra")
     after.schema("extra").nullable shouldBe true
     publication shouldBe DeltaSourceChanges.WholePublication
     assertMvCorrect(out, next)
@@ -977,19 +981,15 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     assertMvCorrect(reader, body)
 
     sql(s"DROP MATERIALIZED VIEW $view CASCADE")
-    val reordered = s"SELECT v,CASE WHEN k=2 THEN v END AS extra,k FROM $input"
-    sql(publish(view, out, reordered, replace))
-    val layout = head(out)
-    layout.metadata.id shouldBe after.metadata.id
-    layout.version shouldBe after.version + 1L
-    layout.allFiles.collect().toSet shouldBe after.allFiles.collect().toSet
-    publication shouldBe DeltaSourceChanges.WholePublication
-    spark.table(out).schema.fieldNames.toSeq shouldBe Seq("v", "extra", "k")
-    sql(s"SELECT * FROM table_changes('$out', ${layout.version})").count() shouldBe 0L
-    assertMvCorrect(out, reordered)
+    intercept[IllegalArgumentException] {
+      sql(publish(view, out, s"SELECT CASE WHEN k=2 THEN v END AS extra,k,v FROM $input", replace))
+    }.getMessage should include("cannot move column k")
+    head(out).version shouldBe after.version
+    assertMvCorrect(out, next)
+    sql(publish(view, out, next, replace))
     sql(s"UPDATE $input SET v=11 WHERE k=1")
     refreshMv(view)
-    assertMvCorrect(out, reordered)
+    assertMvCorrect(out, next)
 
     sql(s"ALTER TABLE $out SET TBLPROPERTIES ('delta.dataSkippingStatsColumns'='extra,v','retained.label'='test')")
     sql(s"DROP MATERIALIZED VIEW $view CASCADE")

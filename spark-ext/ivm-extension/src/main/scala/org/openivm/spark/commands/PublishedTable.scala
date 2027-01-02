@@ -179,6 +179,13 @@ private[commands] object PublishedTable {
       s"Publication schema mismatch for $table: expected ${expected.sql}, found ${actual.sql}"
     )
 
+  // Readers can bind SELECT * by position even when they store only a subset of its columns.
+  private def requireStablePositions(table: TableIdentifier, expected: StructType, stored: StructType): Unit =
+    stored.fields.iterator.zipWithIndex.foreach { case (field, index) =>
+      val next = expected.fields.indexWhere(_.name.equalsIgnoreCase(field.name))
+      require(next < 0 || next == index, s"Publication schema mismatch for $table: cannot move column ${field.name}")
+    }
+
   private def projectedSchema(written: StructType, stored: StructType): StructType =
     StructType(written.fields.map { field =>
       stored
@@ -371,6 +378,7 @@ private[commands] object PublishedTable {
           if (owner.nonEmpty || (changing && !rewrite))
             PublishedChanges.requireExact(spark, head.metadata.copy(configuration = state), expected)
           if (changing) {
+            requireStablePositions(target, expected, head.metadata.schema)
             val (metadata, keys) = takeoverLayout(spark, head, projectedSchema(expected, head.metadata.schema), state)
             if (metadata.partitionColumns.nonEmpty)
               DeltaOptionsAccess.validatePartitions(metadata.schema, metadata.partitionColumns)
@@ -557,6 +565,7 @@ private[commands] object PublishedTable {
         if (schemaChange) {
           require(head.metadata.id == props(Destination), "Publication takeover target changed Delta identity")
           require(props(InitialCut) == s"$owner@${source.version}", "Publication backing cut changed after CREATE")
+          requireStablePositions(target, schema, head.metadata.schema)
         } else schemaMatches(target, schema, head.metadata.schema)
         if (retake) replaceable(spark, meta, head, retired)
         else if (attached) verify(meta, head)

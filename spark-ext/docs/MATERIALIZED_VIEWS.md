@@ -180,12 +180,13 @@ and a still-registered publisher's ownership still refuse; the default remains p
 After an OpenIVM DROP, a new CREATE with `openivm.publish.replace=true` may
 reclaim the retained table when its previous generation is no longer registered.
 The first replacement of an unowned table and CREATE after a drop can change
-the destination schema without changing its Delta table ID or location. Additions
-are nullable and count as NULL in old rows; reordering alone does not rewrite
-data. Dropping, renaming, or retyping columns rewrites the data and schema in one
+the destination schema without changing its Delta table ID or location. Existing
+columns that remain must keep their positions because readers can bind `SELECT *`
+by position. Append new columns at the end; they are nullable and count as NULL
+in old rows. Dropping, renaming, or retyping columns rewrites the data and schema in one
 commit, retaining layout settings that still apply. CREATE refuses before registering
 the publisher if the retained partition or clustering keys cannot describe the new
-schema, or a nested addition or reorder cannot preserve the destination's exact
+schema, or a nested addition cannot preserve the destination's exact
 change feed, including a feed enabled by the takeover itself.
 Use a compatible schema or publish to a new destination. Declared
 statistics columns and deletion-vector settings apply to the takeover itself.
