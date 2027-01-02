@@ -74,7 +74,15 @@ private[commands] object ClockDelta extends PredicateHelper {
       compared: Option[(Op, Expression)],
       fact: Boolean,
       slice: Option[(Op, Slice)] = None,
-      below: Option[Below] = None
+      below: Option[Below] = None,
+      month: Option[MonthFilter] = None
+  )
+
+  private[commands] final case class MonthFilter(
+      child: LogicalPlan,
+      columns: Map[ExprId, Expression],
+      column: Attribute,
+      op: Op
   )
 
   /** A column of a node, `key`, that reaches the view's output only as values of `outputs`: each output column holds
@@ -430,7 +438,8 @@ private[commands] object ClockDelta extends PredicateHelper {
           lineage: Lineage,
           side: AttributeSet,
           below: Option[Sliced] = None,
-          at: Option[(LogicalPlan, Boolean)] = None
+          at: Option[(LogicalPlan, Boolean)] = None,
+          down: Map[ExprId, Expression] = Map.empty
       ): Unit = {
         condition.foreach {
           case s: SubqueryExpression => visit(s.plan, spine = false, fact = false, Lineage.Empty, Map.empty)
@@ -462,7 +471,21 @@ private[commands] object ClockDelta extends PredicateHelper {
                   } else {
                     val decides = if (spine) compared(parent, x, lineage.up, lineage.ups, side) else None
                     val slice   = if (spine && decides.isEmpty) slicedBy(parent, x, lineage, side) else None
-                    sites += Site(x, place, spine, decides, fact && parentTop && decides.nonEmpty, slice = slice)
+                    val month = for {
+                      (f: Filter, false) <- at if spine && parentTop && down.nonEmpty
+                      _ <- Option(x).collect { case fmt: DateFormatClass if fmt.right == Literal("yyyyMM") => fmt }
+                      (op, a: Attribute) <- comparison(parent, x)(rowOver(side))
+                      if (op == Ge || op == Le) && a.dataType == StringType
+                    } yield MonthFilter(f.child, down, a, op)
+                    sites += Site(
+                      x,
+                      place,
+                      spine,
+                      decides,
+                      fact && parentTop && decides.nonEmpty,
+                      slice = slice,
+                      month = month
+                    )
                   }
                 } else x.children.foreach(walk(_, x, parentTop = false))
               walk(child, conjunct, parentTop = true)
@@ -520,7 +543,17 @@ private[commands] object ClockDelta extends PredicateHelper {
               val childDown = down.flatMap { case (column, e) => substituted(e).map(column -> _) }
               visit(p.child, spine, fact, childLineage, childDown, under)
             case f: Filter =>
-              scanConjuncts(f.condition, "WHERE", spine, fact, lineage, f.child.outputSet, under, Some(f -> false))
+              scanConjuncts(
+                f.condition,
+                "WHERE",
+                spine,
+                fact,
+                lineage,
+                f.child.outputSet,
+                under,
+                Some(f -> false),
+                down
+              )
               visit(f.child, spine, fact, lineage, down, under)
             case u: Union if !u.byName && !u.allowMissingCol =>
               u.children.foreach { branch =>
@@ -698,7 +731,11 @@ private[commands] object ClockDelta extends PredicateHelper {
     ) return false
     val head = input.calendarFeedTarget.getOrElse(return false)
     if (head.version != input.meta.lastVersion || !ExactTextCdf.losslessGroupLoad(spark, frozen, head)) return false
-    val (key, lower, ceiling) = expiryBounds(spark, shape, from, to).getOrElse(return false)
+    val bounds  = expiryBounds(spark, shape, from, to).getOrElse(return false)
+    val key     = bounds.key
+    val lower   = bounds.floor.flatMap(sqlLiteral)
+    val ceiling = bounds.ceiling.flatMap(sqlLiteral)
+    if (lower.isDefined != bounds.floor.isDefined || ceiling.isDefined != bounds.ceiling.isDefined) return false
     if (lower.isEmpty && input.batches.isEmpty) return false
     if (!frozen.output.exists(a => a.exprId == key.exprId && a.name == key.name)) return false
     val name    = quote(key.name)
@@ -707,6 +744,7 @@ private[commands] object ClockDelta extends PredicateHelper {
     if (active.size != input.batches.size || active.values.exists(!_.hasBaseline) || !active.keySet.subsetOf(drivers))
       return false
     val late = appendedRows(input, frozen, drivers, active, appends).getOrElse(return false)
+    if (bounds.months.nonEmpty && !stableMonths(input, shape, bounds, drivers)) return false
     val inserts = ceiling match {
       case Some(old) =>
         val fresh = input.pinned.initialRows(spark, frozen).where(s"$name > $old")
@@ -756,15 +794,68 @@ private[commands] object ClockDelta extends PredicateHelper {
     true
   }
 
+  private final case class Expiry(
+      key: Attribute,
+      floor: Option[Literal],
+      ceiling: Option[Literal],
+      months: Seq[(MonthFilter, Literal, Literal)]
+  )
+
+  // Intake month need not equal event month. Only the previous accepted rows in the closed
+  // overlap survive unchanged. Probe each branch, including rows the old month predicate hid.
+  private def stableMonths(input: ClockedCdf.Inputs, shape: Shape, bounds: Expiry, drivers: Set[String]): Boolean = {
+    val conf = input.spark.sessionState.conf
+    if (conf.ignoreMissingFiles || conf.ignoreCorruptFiles) return false
+    val floor   = bounds.floor.getOrElse(return false)
+    val ceiling = bounds.ceiling.getOrElse(return false)
+    val start   = System.nanoTime()
+    def direct(p: LogicalPlan, column: Attribute): Boolean = p match {
+      case a: SubqueryAlias => direct(a.child, column)
+      case r: org.apache.spark.sql.execution.datasources.LogicalRelation if shape.sourceOf(r).exists(drivers) =>
+        r.relation match {
+          case files: org.apache.spark.sql.execution.datasources.HadoopFsRelation =>
+            files.partitionSchema.fieldNames.contains(column.name)
+          case _ => false
+        }
+      case _ => false
+    }
+    val probes = bounds.months.map { case (month, old, next) =>
+      if (!direct(month.child, month.column)) return false
+      val time = month.columns.getOrElse(bounds.key.exprId, return false)
+      if (
+        time.dataType != TimestampType || !time.deterministic || MaintainedReads.clocked(time) ||
+        !time.references.subsetOf(month.child.outputSet) || SubqueryExpression.hasSubquery(time)
+      ) return false
+      val changed = month.op match {
+        case Ge => And(GreaterThanOrEqual(month.column, old), LessThan(month.column, next))
+        case Le => And(GreaterThan(month.column, old), LessThanOrEqual(month.column, next))
+        case _  => return false
+      }
+      val overlap = And(GreaterThanOrEqual(time, floor), LessThanOrEqual(time, ceiling))
+      Project(Seq(Alias(Literal(1), "witness")()), Filter(And(changed, overlap), month.child))
+    }
+    val stable = Try {
+      input.priorRows(input.before.initialRows(input.spark, Union(probes))).isEmpty
+    }
+    val result = stable.fold(e => e.getClass.getSimpleName, empty => if (empty) "stable" else "changed")
+    input.profile.appendStep(
+      "clock_window_month_probe",
+      s"bounds=${probes.size};result=$result",
+      (System.nanoTime() - start) / 1000000L
+    )
+    stable.getOrElse(false)
+  }
+
   private def expiryBounds(
       spark: SparkSession,
       shape: Shape,
       from: Long,
       to: Long
-  ): Option[(Attribute, Option[String], Option[String])] = {
+  ): Option[Expiry] = {
     val zone    = spark.sessionState.conf.sessionLocalTimeZone
-    var floor   = Option.empty[(Attribute, String)]
-    var ceiling = Option.empty[(Attribute, String)]
+    var floor   = Option.empty[(Attribute, Literal)]
+    var ceiling = Option.empty[(Attribute, Literal)]
+    val months  = Vector.newBuilder[(MonthFilter, Literal, Literal)]
     val sites   = shape.sites.iterator
     while (sites.hasNext) {
       val site   = sites.next()
@@ -773,22 +864,25 @@ private[commands] object ClockDelta extends PredicateHelper {
       val after  = valueAt(spark, site.value, zone, to).getOrElse(return None)
       if (!Try(same(before, after, kind)).getOrElse(false)) {
         if (
-          !site.fact || !site.spine || kind != TimestampType || before == null || after == null ||
+          !site.spine || before == null || after == null ||
+          (site.month.isEmpty && (!site.fact || kind != TimestampType)) ||
           LessThan(Literal(before, kind), Literal(after, kind)).eval() != true
         ) return None
-        site.compared match {
-          case Some((Ge, a: Attribute)) if floor.isEmpty && a.dataType == TimestampType =>
-            floor = Some(a -> sqlLiteral(Literal(after, kind)).getOrElse(return None))
-          case Some((Le, a: Attribute)) if ceiling.isEmpty && a.dataType == TimestampType =>
-            ceiling = Some(a -> sqlLiteral(Literal(before, kind)).getOrElse(return None))
-          case _ => return None
-        }
+        if (site.month.isDefined) months += ((site.month.get, Literal(before, kind), Literal(after, kind)))
+        else
+          site.compared match {
+            case Some((Ge, a: Attribute)) if floor.isEmpty && a.dataType == TimestampType =>
+              floor = Some(a -> Literal(after, kind))
+            case Some((Le, a: Attribute)) if ceiling.isEmpty && a.dataType == TimestampType =>
+              ceiling = Some(a -> Literal(before, kind))
+            case _ => return None
+          }
       }
     }
     floor match {
       case Some((key, lower)) if ceiling.forall(_._1.exprId == key.exprId) =>
-        Some((key, Some(lower), ceiling.map(_._2)))
-      case None => ceiling.map { case (key, old) => (key, None, Some(old)) }
+        Some(Expiry(key, Some(lower), ceiling.map(_._2), months.result()))
+      case None => ceiling.map { case (key, old) => Expiry(key, None, Some(old), months.result()) }
       case _    => None
     }
   }
