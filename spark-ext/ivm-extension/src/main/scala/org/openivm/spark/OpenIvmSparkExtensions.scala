@@ -58,6 +58,13 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     ext.injectOptimizerRule(session => new optimizer.DeltaFirstOuterJoinRule(session))
     ext.injectOptimizerRule(session => new optimizer.ReuseStreamProjection(session))
     ext.injectPlannerStrategy(session => new optimizer.BroadcastBoundedJoins(session))
+    ext.injectQueryStagePrepRule(session => new optimizer.BalanceRangeJoinInputs(session))
+    ext.injectColumnar { session =>
+      new org.apache.spark.sql.execution.ColumnarRule {
+        override def preColumnarTransitions: Rule[org.apache.spark.sql.execution.SparkPlan] =
+          new optimizer.BalanceRangeJoinInputs(session)
+      }
+    }
     ext.injectQueryStageOptimizerRule(session => new optimizer.CoalesceBoundedJoinInputs(session))
     ext.injectQueryStageOptimizerRule(session => new optimizer.SkewedExistenceJoins(session))
     // Text that OpenIVM's own plans compare with a column stays exact when a scan is narrowed (#562).
