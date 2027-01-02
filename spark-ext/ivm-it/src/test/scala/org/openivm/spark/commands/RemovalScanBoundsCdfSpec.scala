@@ -48,6 +48,31 @@ class RemovalScanBoundsCdfSpec extends IvmParitySpecBase("removal-scan-bounds") 
   private def feed(head: Snapshot): DataFrame =
     CollectedChangeFeed.read(spark, head.deltaLog.dataPath.toString, head.version, head, byteExact = true)
 
+  Seq("minimum", "ordinary", "collision").foreach { shape =>
+    it(s"limits stored partition repair to affected keys for $shape regions") {
+      val mv  = s"rsb_${shape}_region"
+      val src = s"${mv}_input"
+      sql(s"CREATE TABLE $src (d INT, region STRING) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+      val region = if (shape == "collision") "" else "west"
+      sql(s"INSERT INTO $src VALUES (1,'$region'),(2,'$region'),(3,'east')")
+      val query =
+        if (shape == "minimum") s"SELECT d, count(*) AS n, min(region) AS region FROM $src GROUP BY d"
+        else s"SELECT d, count(*) AS n, region FROM $src GROUP BY d,region"
+      sql(s"CREATE MATERIALIZED VIEW $mv PARTITIONED BY (region) REFRESH POLICY INCREMENTAL STRICT AS $query")
+      val mixed = if (shape == "collision") ",(1,NULL),(3,'east')" else ""
+      sql(s"INSERT INTO $src VALUES (1,'$region')$mixed")
+      refreshMv(mv)
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(mv)).map(_.stepName)
+      if (shape == "collision") {
+        feed(view(mv)).where("d = 2").count() shouldBe 0L
+      } else {
+        steps should not contain "stored_partition_groups"
+        steps should contain("execute_refresh_sql_attempt")
+      }
+      bag(sql(s"SELECT d,n,region FROM $mv"), sql(s"SELECT d,n,nullif(region,'') FROM ($query)"))
+    }
+  }
+
   Seq("group", "projection", "published").foreach { shape =>
     it(s"repairs empty string partitions together with NULL for a $shape") {
       val src    = s"rsb_${shape}_empty_input"
