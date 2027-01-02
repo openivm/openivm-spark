@@ -1,12 +1,12 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
+import org.apache.spark.sql.{AnalysisException, Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, LeafNode, LogicalPlan, Project}
 import org.apache.spark.sql.delta.{DeltaColumnMapping, OptimisticTransaction}
 import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, Metadata, RemoveFile}
-import org.apache.spark.sql.functions.{col, lit, octet_length, raise_error, when}
+import org.apache.spark.sql.functions.{col, lit, octet_length, raise_error, udf, when}
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
 import org.openivm.spark.common.{MvMetadata, RefreshTypeCode}
 
@@ -27,6 +27,7 @@ private[commands] object EmptyTextPartitions {
     */
   final class Replacement(held: Boolean, definition: => DataFrame) {
     private lazy val rows = definition
+    private lazy val seen = rows.sparkSession.sparkContext.longAccumulator
     private var replaces  = held
     private var committed = false
 
@@ -40,13 +41,21 @@ private[commands] object EmptyTextPartitions {
     private lazy val empty =
       !rows.where(keys.map(key => col(DistinctPresence.quote(key)) === lit("")).reduce(_ || _)).limit(1).isEmpty
 
+    /** `written`, whose evaluation notes an empty value in one of `columns`. Any other row costs a length check. */
+    def noting(written: DataFrame, columns: Seq[String]): DataFrame =
+      if (replaces) written
+      else {
+        val count = seen
+        val note  = udf { (value: String) => count.add(1L); value }
+        mapped(written, columns)((value, _) => when(octet_length(value) === 0, note(value)).otherwise(value))
+      }
+
     def apply(txn: OptimisticTransaction, actions: Seq[Action]): Seq[Action] = {
       val target   = txn.snapshot
       val physical = partitionFields(target.metadata).map(field => DeltaColumnMapping.getPhysicalName(field))
       keys = partitionFields(target.metadata).map(_.name)
       def stored(values: Map[String, String]) = physical.exists(key => values.get(key).forall(_ == null))
-      val wrote = actions.exists { case add: AddFile => add.dataChange && stored(add.partitionValues); case _ => false }
-      if (!replaces && !(wrote && empty)) actions
+      if (!replaces && seen.isZero) actions
       else {
         replaces = true
         committed = true
@@ -126,15 +135,17 @@ private[commands] object EmptyTextPartitions {
   }
 
   /** `rows`, whose evaluation fails on an empty value in one of `keys`. */
-  def refusing(rows: DataFrame, keys: Seq[String], view: String): DataFrame = {
+  def refusing(rows: DataFrame, keys: Seq[String], view: String): DataFrame =
+    mapped(rows, keys) { (value, key) =>
+      when(octet_length(value) === 0, raise_error(lit(message(view, key)))).otherwise(value)
+    }
+
+  private def mapped(rows: DataFrame, keys: Seq[String])(change: (Column, String) => Column): DataFrame = {
     val guarded = keys.map(_.toLowerCase(java.util.Locale.ROOT)).toSet
     rows.select(rows.schema.fields.toSeq.map { field =>
       val value = rows.col(DistinctPresence.quote(field.name))
       if (!guarded(field.name.toLowerCase(java.util.Locale.ROOT))) value
-      else
-        when(octet_length(value) === 0, raise_error(lit(message(view, field.name))))
-          .otherwise(value)
-          .as(field.name, field.metadata)
+      else change(value, field.name).as(field.name, field.metadata)
     }: _*)
   }
 

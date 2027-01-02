@@ -38,8 +38,10 @@ private[spark] trait BackingWrite extends OptimisticTransaction {
       additionalConstraints: Seq[Constraint]
   ): Seq[FileAction] = {
     val input = inputData.toDF()
-    val rows = refuses.fold(input) { view =>
-      EmptyTextPartitions.refusing(input, EmptyTextPartitions.columns(metadata.partitionSchema), view)
+    def text  = EmptyTextPartitions.columns(metadata.partitionSchema)
+    val rows = refuses match {
+      case Some(view) => EmptyTextPartitions.refusing(input, text, view)
+      case None       => BackingWrite.replacement(this).fold(input)(_.noting(input, text))
     }
     EmptyTextPartitions.explained {
       if (keys.isEmpty) super.writeFiles(rows, writeOptions, additionalConstraints)
@@ -79,7 +81,10 @@ private[spark] object BackingWrite {
   def applies(txn: OptimisticTransaction): Boolean = keys(txn).nonEmpty || unrepaired(txn).nonEmpty
 
   def replaced(txn: OptimisticTransaction, actions: Seq[Action]): Seq[Action] =
-    unrepaired(txn).flatMap(_.replacement).fold(actions)(_.apply(txn, actions))
+    replacement(txn).fold(actions)(_.apply(txn, actions))
+
+  private def replacement(txn: OptimisticTransaction): Option[EmptyTextPartitions.Replacement] =
+    unrepaired(txn).flatMap(_.replacement)
 
   /** Commits what `replacing` would add to a write of `target`, which had none. */
   def replace(target: Snapshot): Unit = {
