@@ -5,11 +5,11 @@ import org.apache.spark.sql.catalyst.expressions.{And, Expression, Not, XxHash64
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Union}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
-import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.Instant
+import java.util.Locale
 
 /** A calendar history repairs its changed dates for every entity OR its changed entities for every date. One filter of
   * that disjunction stops above every join whose inputs each hold one axis, as the SLA verdict's history crosses its
@@ -97,19 +97,22 @@ class CalendarArmsProbe extends (SparkSessionExtensions => Unit) {
     case other            => Seq(other)
   }
 
-  private def scans(plan: LogicalPlan, table: String): Boolean = plan.exists {
-    case r: LogicalRelation => r.catalogTable.exists(_.identifier.table == table)
-    case _                  => false
-  }
+  // A refresh reads its inputs at pinned versions, not by their names: know each by its columns.
+  private val Calendar = Set("day", "stamp")
+  private val Facts    = Set("subject", "metric")
 
-  // Whether `plan` reads `table`, apart from `other`, through a test of one column's hash, rejecting it if `negated`.
-  private def tests(plan: LogicalPlan, table: String, other: String, negated: Boolean): Boolean = plan.exists {
-    case f: Filter if scans(f.child, table) && !scans(f.child, other) =>
-      conjuncts(f.condition).exists { c =>
-        c.references.size == 1 && c.exists(_.isInstanceOf[XxHash64]) && c.isInstanceOf[Not] == negated
-      }
-    case _ => false
-  }
+  private def reads(plan: LogicalPlan, columns: Set[String]): Boolean =
+    plan.collectLeaves().exists(leaf => columns.subsetOf(leaf.output.map(_.name.toLowerCase(Locale.ROOT)).toSet))
+
+  // Whether `plan` reads `input`, apart from `other`, through a test of one column's hash, rejecting it if `negated`.
+  private def tests(plan: LogicalPlan, input: Set[String], other: Set[String], negated: Boolean): Boolean =
+    plan.exists {
+      case f: Filter if reads(f.child, input) && !reads(f.child, other) =>
+        conjuncts(f.condition).exists { c =>
+          c.references.size == 1 && c.exists(_.isInstanceOf[XxHash64]) && c.isInstanceOf[Not] == negated
+        }
+      case _ => false
+    }
 
   override def apply(extensions: SparkSessionExtensions): Unit =
     extensions.injectOptimizerRule(_ =>
@@ -117,10 +120,10 @@ class CalendarArmsProbe extends (SparkSessionExtensions => Unit) {
         override def apply(plan: LogicalPlan): LogicalPlan = {
           // The arms of a slice meet as the children of one union, or alone where each is staged.
           (plan +: plan.collect { case u: Union => u.children }.flatten).foreach { arm =>
-            val dates    = tests(arm, "arms_days", "arms_moments", negated = false)
-            val entities = tests(arm, "arms_moments", "arms_days", negated = false)
+            val dates    = tests(arm, Calendar, Facts, negated = false)
+            val entities = tests(arm, Facts, Calendar, negated = false)
             if (dates && !entities) CalendarArmsProbe.sawDateArm = true
-            if (entities && tests(arm, "arms_days", "arms_moments", negated = true))
+            if (entities && tests(arm, Calendar, Facts, negated = true))
               CalendarArmsProbe.sawEntityArm = true
           }
           plan
