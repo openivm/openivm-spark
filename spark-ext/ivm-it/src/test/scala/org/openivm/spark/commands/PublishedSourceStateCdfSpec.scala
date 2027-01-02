@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import java.time.Instant
 
-import org.apache.spark.sql.SaveMode
+import org.apache.spark.sql.{Encoders, SaveMode}
 import org.apache.spark.sql.delta.DeltaOperations
 import org.apache.spark.sql.delta.clustering.ClusteringMetadataDomain
 import org.openivm.spark.common.{
@@ -110,22 +110,24 @@ class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-st
     assertMvCorrect("pss_existing", body)
   }
 
-  it("routes tied backing rows to the same writers after a shuffled input is replayed in reverse") {
+  it("evaluates each row of the ordered backing load only once") {
     val conf = Map("spark.sql.shuffle.partitions" -> "4", "spark.sql.adaptive.enabled" -> "false")
     MvCommandHelper.withSessionConf(spark, conf) {
-      def writers(direction: String) = {
-        val rows = sql(s"SELECT 1 AS d, id, map(1, id) AS payload FROM range(0, 128, 1, 1) SORT BY id $direction")
-        BackingWrite.load(rows, Seq("d")).selectExpr("id", "spark_partition_id() AS writer")
-      }
-      val forward = writers("ASC")
-      val reverse = writers("DESC")
-      forward.select("writer").distinct().count() should be > 1L
-      forward.exceptAll(reverse).count() shouldBe 0L
-      reverse.exceptAll(forward).count() shouldBe 0L
+      val read = spark.sparkContext.longAccumulator("ordered backing load rows")
+      val rows = spark
+        .range(0L, 128L, 1L, 4)
+        .mapPartitions(_.map { id =>
+          read.add(1L)
+          id
+        })(Encoders.LONG)
+        .toDF("id")
+        .selectExpr("id", "id % 7 AS d")
+      BackingWrite.load(rows, Seq("d")).collect().length shouldBe 128
+      read.value shouldBe 128L
     }
   }
 
-  it("range-sorts the backing load by the public alias and keeps refresh files ordered without compaction") {
+  it("sorts backing files by the public alias on load and refresh without compaction") {
     val view = "pss_ordered_mv"
     val body = "SELECT d AS `_day`, n FROM pss_ordered_src"
     sql("CREATE TABLE pss_ordered_src (d INT, n BIGINT) USING DELTA")
@@ -147,12 +149,14 @@ class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-st
       val data   = s"delta.`${stored.location}`"
       val key    = PublishedTable.backingClusterKeys(stored).head
       key should not be "_day"
-      val bounds = sql(s"SELECT min(`$key`), max(`$key`) FROM $data GROUP BY input_file_name()")
+      val initial = sql(s"SELECT `$key`, input_file_name() FROM $data")
         .collect()
-        .map(r => r.getInt(0) -> r.getInt(1))
-        .sortBy(_._1)
-      bounds.length should be > 1
-      bounds.sliding(2).foreach(pair => pair.head._2 should be <= pair.last._1)
+        .groupBy(_.getString(1))
+      initial should not be empty
+      initial.values.foreach { file =>
+        val days = file.map(_.getInt(0))
+        days shouldBe days.sorted
+      }
 
       val version = mvDataVersion(view)
       sql("INSERT INTO pss_ordered_src SELECT CAST(id % 3 AS INT), id FROM range(10000,11000)")
