@@ -14,6 +14,7 @@ import org.apache.spark.unsafe.types.UTF8String
 import org.openivm.spark.common.rocksdb.{
   OpenIvmRocksDB,
   OpenIvmRocksDBBatchOps,
+  OpenIvmRocksDBConf,
   OpenIvmRocksDBRegistry,
   OpenIvmStateBarrier,
   OpenIvmStateSync,
@@ -26,6 +27,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.{FileVisitResult, Files, LinkOption, Path, Paths, SimpleFileVisitor}
 import java.security.MessageDigest
 import java.sql.Timestamp
+import java.util.concurrent.TimeUnit
 import scala.util.{Success, Try}
 import scala.util.control.NonFatal
 
@@ -1121,20 +1123,29 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
   def noneRegistered(spark: SparkSession, matches: MvMetadata => Boolean): Boolean = {
     OpenIvmStateSync.maybeRestore(spark)
+    val waitNanos = TimeUnit.MILLISECONDS.toNanos(OpenIvmRocksDBConf.fromSpark(spark).lockTimeoutMs)
     OpenIvmStatePaths.mvDbPathsForOwnershipProof(spark).forall { path =>
       val stored = OpenIvmStateBarrier.withMetadataRead(path) {
-        if (OpenIvmRocksDBRegistry.isInitializingNewDb(path)) None
-        else
-          OpenIvmRocksDBRegistry
-            .read(spark, path, MetadataFamilies, None) { reader =>
-              val stored = readMetadataFrom(reader)
-              require(stored.nonEmpty || registration(reader.get).isEmpty, s"Incomplete MV registration at $path")
-              stored
-            }
-            .getOrElse {
-              if (Files.notExists(Paths.get(path), LinkOption.NOFOLLOW_LINKS)) None
-              else throw new java.io.IOException(s"Cannot read MV registration at $path")
-            }
+        val started = System.nanoTime()
+        var result  = Option.empty[Option[MvMetadata]]
+        while (result.isEmpty) {
+          if (OpenIvmRocksDBRegistry.isInitializingNewDb(path)) result = Some(None)
+          else
+            result = OpenIvmRocksDBRegistry
+              .read(spark, path, MetadataFamilies, None) { reader =>
+                val stored = readMetadataFrom(reader)
+                require(stored.nonEmpty || registration(reader.get).isEmpty, s"Incomplete MV registration at $path")
+                stored
+              }
+              .orElse(if (Files.notExists(Paths.get(path), LinkOption.NOFOLLOW_LINKS)) Some(None) else None)
+          // A DROP deletes the folder last, and a first open in multi-process mode creates it first.
+          if (result.isEmpty) {
+            if (System.nanoTime() - started > waitNanos)
+              throw new java.io.IOException(s"Cannot read MV registration at $path")
+            Thread.sleep(25L)
+          }
+        }
+        result.flatten
       }
       !stored.exists(matches)
     }
