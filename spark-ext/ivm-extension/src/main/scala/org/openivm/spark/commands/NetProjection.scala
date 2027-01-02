@@ -2,15 +2,16 @@ package org.openivm.spark.commands
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{Cast, ReplicateRows}
+import org.apache.spark.sql.catalyst.expressions.{Cast, Literal, ReplicateRows}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Generate, LogicalPlan}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{col, coalesce, count, first, instr, lit, max, min, raise_error, sum, when}
 import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
-import org.apache.spark.sql.types.{BinaryType, DataType, LongType, StringType}
+import org.apache.spark.sql.types.{BinaryType, DataType, LongType, StringType, TimestampType}
 import org.openivm.spark.common.DeltaCommitClassifier
 
 import scala.util.control.NonFatal
@@ -227,6 +228,50 @@ private[commands] object NetProjection {
     }
   }
 
+  // A projected CDF can still describe an exact expired prefix even when the projection
+  // dropped keys or collapsed duplicates. Prove the entire signed bag, not just its size.
+  private def expiredPrefix(net: DataFrame, old: DataFrame, head: Snapshot, deletes: Long): Option[String] = {
+    val spark = net.sparkSession
+    val conf  = spark.sessionState.conf
+    if (
+      conf.ignoreMissingFiles || conf.ignoreCorruptFiles ||
+      !conf.getConf(DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_ENABLED) ||
+      !ExactTextCdf.losslessGroupLoad(spark, net.drop(SignColumn).queryExecution.analyzed, head)
+    ) return None
+    val names = old.schema.fields.collect { case f if f.dataType == TimestampType => f.name }.toSeq
+    if (names.isEmpty) return None
+    val weight = col(SignColumn)
+    val stats = names.flatMap { name =>
+      val time = org.apache.spark.sql.functions.unix_micros(col(quote(name)))
+      Seq(count(when(weight < 0, time)), max(when(weight < 0, time)), min(when(weight > 0, time)))
+    }
+    val limits = net.agg(sum(when(weight < 0, -weight)), stats: _*).head()
+    if (limits.isNullAt(0)) return None
+    val copies = limits.getDecimal(0)
+    val candidates = names.indices.flatMap { j =>
+      val k = 1 + j * 3
+      if (
+        limits.getLong(k) == deletes && !limits.isNullAt(k + 1) &&
+        (limits.isNullAt(k + 2) || limits.getLong(k + 1) < limits.getLong(k + 2))
+      )
+        ClockDelta.sqlLiteral(Literal(limits.getLong(k + 1), TimestampType)).map(edge => s"${quote(names(j))} <= $edge")
+      else None
+    }
+    if (candidates.isEmpty) return None
+    // Reject scattered deletes in a single timestamp-only scan before shuffling any target rows.
+    val counts = candidates.map(p => count(when(org.apache.spark.sql.functions.expr(p), lit(1))))
+    val sizes  = old.agg(counts.head, counts.tail: _*).head()
+    val index  = candidates.indices.find(i => copies.compareTo(java.math.BigDecimal.valueOf(sizes.getLong(i))) == 0)
+    RefreshProfile.appendActiveStep(
+      "projection_cdf_prefix_counts",
+      s"candidates=${counts.size};matched=${index.isDefined}"
+    )
+    val predicate = candidates(index.getOrElse(return None))
+    RefreshProfile.appendActiveStep("projection_cdf_prefix_compare", predicate)
+    val prefix = old.where(predicate).withColumn(SignColumn, lit(1L))
+    if (consolidated(prefix.unionByName(net.filter(weight < 0))).isEmpty) Some(predicate) else None
+  }
+
   def write(
       rows: DataFrame,
       target: String,
@@ -298,6 +343,16 @@ private[commands] object NetProjection {
             commit { WindowActiveKeys.replaceKeys(target, keys, replacement(current, net)) }
           case None =>
             // Wide change sets stay relational.
+            if (output.nonEmpty) {
+              val head = DeltaLog.forTable(spark, new Path(path)).getSnapshotAt(version)
+              expiredPrefix(net, old, head, stats.getLong(3)) match {
+                case Some(predicate) =>
+                  commit { ClockDelta.replaceExpired(head, path, predicate, inserts) }
+                  RefreshProfile.appendActiveStep("projection_cdf_range_expiry", predicate)
+                  return
+                case None => ()
+              }
+            }
             val neg                          = net.filter(weight < 0).withColumn(SignColumn, -weight)
             val keys                         = neg.drop(SignColumn)
             def incoming(removed: DataFrame) = removed.exceptAll(expand(neg)).union(inserts)

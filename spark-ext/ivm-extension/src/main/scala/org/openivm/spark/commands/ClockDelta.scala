@@ -691,7 +691,7 @@ private[commands] object ClockDelta extends PredicateHelper {
   private val Local  = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss.SSSSSS")
 
   /** `v` as a SQL literal that parses back to exactly its value in every session time zone. */
-  private def sqlLiteral(v: Literal): Option[String] =
+  private[commands] def sqlLiteral(v: Literal): Option[String] =
     Option(v.value).flatMap { value =>
       Try {
         v.dataType match {
@@ -767,7 +767,19 @@ private[commands] object ClockDelta extends PredicateHelper {
       return true
     }
     // The insert bag lies outside the delete predicate. Delta must emit both sides in one CDF commit.
-    val predicate = s"$name < ${lower.get}"
+    replaceExpired(head, input.meta.location, s"$name < ${lower.get}", inserts)
+    input.profile.appendStep("clock_window_region", s"range_expiry=$name", 0L)
+    input.profile.appendStep("clock_window_range_expiry", s"column=$name;inputs=${active.size}", 0L)
+    true
+  }
+
+  private[commands] def replaceExpired(
+      head: org.apache.spark.sql.delta.Snapshot,
+      path: String,
+      predicate: String,
+      inserts: DataFrame
+  ): Unit = {
+    val spark = inserts.sparkSession
     // Delta encodes the difference between two vectors on one file inline in CDF (delta-io/delta#5662).
     // Let replaceWhere rewrite touched files and emit change files when a candidate already has a vector.
     val rewrite = inserts.where(predicate).queryExecution.analyzed match {
@@ -787,11 +799,8 @@ private[commands] object ClockDelta extends PredicateHelper {
         .option("replaceWhere", predicate)
         .option("partitionOverwriteMode", "static")
         .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit))
-        .save(input.meta.location)
+        .save(path)
     }
-    input.profile.appendStep("clock_window_region", s"range_expiry=$name", 0L)
-    input.profile.appendStep("clock_window_range_expiry", s"column=$name;inputs=${active.size}", 0L)
-    true
   }
 
   private final case class Expiry(
