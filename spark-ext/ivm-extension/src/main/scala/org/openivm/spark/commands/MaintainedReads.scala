@@ -980,20 +980,27 @@ private[commands] object MaintainedReads extends Logging {
     }
 
   // The generations of `dir` that the generations named `roots` read, by name, them included.
-  private def readBy(spark: SparkSession, dir: Path, roots: Seq[String]): Set[String] = {
+  private def readBy(spark: SparkSession, dir: Path, roots: Seq[String]): Option[Set[String]] = {
     val seen = mutable.Set.empty[String]
     var todo = roots.toList
     while (todo.nonEmpty) {
       val name = todo.head
       todo = todo.tail
       if (seen.add(name))
-        named(dir, name)
-          .filter(_._2)
-          .flatMap { case (g, _) => layerOf(spark, g, delta = true) }
-          .flatMap(_.parent)
-          .foreach(parent => todo = parent :: todo)
+        named(dir, name) match {
+          case Some((g, true)) =>
+            val parent = for {
+              layer <- layerOf(spark, g, delta = true)
+              name  <- layer.parent
+              below <- named(dir, name) if below._1.version < g.version
+            } yield name
+            if (parent.isEmpty) return None
+            todo = parent.toList ::: todo
+          case Some((_, false)) =>
+          case None             => return None
+        }
     }
-    seen.toSet
+    Some(seen.toSet)
   }
 
   // A generation is written once. Data-preserving maintenance such as OPTIMIZE may rewrite its files afterwards.
@@ -1567,16 +1574,12 @@ private[commands] object MaintainedReads extends Logging {
           }
         case None => rebuild("no_state", None)
       }
-      // The two newest generations up to this version stay, so a reader of the previous one never loses it. With
-      // deltas, so does the one this refresh started from, every later one, and each generation a kept one reads.
-      if (deltas) {
-        val (later, upTo) = layered(fs, dir).partition(_._1.version > version)
-        val roots         = (later ++ upTo.take(2)).map(_._1) ++ base.map(_._1)
-        val kept          = readBy(spark, dir, roots.map(_.path.getName) ++ current.map(_.getName))
+      // Whole-mode readers also need two whole generations, even if the preceding refresh wrote a delta.
+      val (later, upTo) = layered(fs, dir).partition(_._1.version > version)
+      val wholeRoots   = if (deltas) Nil else upTo.filterNot(_._2).take(2)
+      val roots        = (later ++ upTo.take(2) ++ wholeRoots).map(_._1) ++ base.map(_._1)
+      readBy(spark, dir, roots.map(_.path.getName) ++ current.map(_.getName)).foreach { kept =>
         upTo.filterNot { case (g, _) => kept(g.path.getName) }.foreach { case (g, _) => delete(spark, fs, g.path) }
-      } else {
-        val kept = list(fs, dir).filter(_.version <= version).take(2).map(_.path).toSet ++ current
-        list(fs, dir).filter(g => g.version <= version && !kept(g.path)).foreach(g => delete(spark, fs, g.path))
       }
       // Another copy of the aggregate reads the state again, so no two copies share its columns' IDs.
       def again(): DataFrame =
