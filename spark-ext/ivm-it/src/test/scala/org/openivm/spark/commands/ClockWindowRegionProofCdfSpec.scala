@@ -143,7 +143,7 @@ abstract class ClockWindowRegionProofCases(prefix: String, sourceOptions: String
   if (sourceOptions.isEmpty)
     it("does not prove CREATE rows truncated by the millisecond writer") {
       val (src, view) = (s"${prefix}_millis_ev", s"${prefix}_millis")
-      val query = seed(src).replace(
+      val query       = seed(src).replace(
         "id, event_time, kind",
         "id, event_time, named_struct('captured', event_time + INTERVAL 123 MICROSECONDS) AS payload"
       )

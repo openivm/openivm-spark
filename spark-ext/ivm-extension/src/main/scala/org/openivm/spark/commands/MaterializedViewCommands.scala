@@ -12941,7 +12941,8 @@ case class RefreshMaterializedViewCommand(
 
       if (noWriteOutcome.nonEmpty) {
         val outcome = noWriteOutcome.get
-        val carried = if (clocked) carriedGroupProof else None
+        val carried =
+          if (clocked && meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty)) carriedGroupProof else None
         verifySkippedCut()
         consumeFrozenSourceDeltas()
         publishSkippedCut(meta.properties)

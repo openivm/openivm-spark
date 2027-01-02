@@ -460,29 +460,27 @@ private[commands] object ClockedCdf {
         batches: Seq[CdfChangeBatch],
         locked: Map[String, CdfChangePropagation.ResolvedSource],
         collected: Map[String, Snapshot]
-    ): Option[(String, String)] =
-      if (!meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty)) None
-      else {
-        val pinned = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen, locked, collected)
-        val ends   = batches.map(b => b.baseTable -> b.endVersionInclusive).toMap
-        val starts = pinned.before(batches)
-        def window(cut: CdfCreateSnapshots.Captured) = new ExactTextCdf.ClockedWindow(
-          spark,
-          meta,
-          cut,
-          meta.properties(Property),
-          durableGroups = true,
-          definition = definition
-        )
-        val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
-        if (
-          ends.forall { case (name, end) => pinned.versions.get(name).contains(end) } &&
-          starts.versions.forall { case (name, start) =>
-            meta.changeWatermarks.get(name).contains(ChangeWatermark.DeltaVersion(start))
-          } && window(starts).groupedRecorded(head)
-        ) window(pinned).groupedEvidence(head)
-        else None
-      }
+    ): Option[(String, String)] = {
+      val pinned = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen, locked, collected)
+      val ends   = batches.map(b => b.baseTable -> b.endVersionInclusive).toMap
+      val starts = pinned.before(batches)
+      def window(cut: CdfCreateSnapshots.Captured) = new ExactTextCdf.ClockedWindow(
+        spark,
+        meta,
+        cut,
+        meta.properties(Property),
+        durableGroups = true,
+        definition = definition
+      )
+      val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+      if (
+        ends.forall { case (name, end) => pinned.versions.get(name).contains(end) } &&
+        starts.versions.forall { case (name, start) =>
+          meta.changeWatermarks.get(name).contains(ChangeWatermark.DeltaVersion(start))
+        } && window(starts).groupedRecorded(head)
+      ) window(pinned).groupedEvidence(head)
+      else None
+    }
 
     def refresh(
         spark: SparkSession,
