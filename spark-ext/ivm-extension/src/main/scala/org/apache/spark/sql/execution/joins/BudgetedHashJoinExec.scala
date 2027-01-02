@@ -15,6 +15,7 @@ import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide
 import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftSemi}
 import org.apache.spark.sql.execution.{
   BinaryExecNode,
+  CollapseCodegenStages,
   LeafExecNode,
   LocalTableScanExec,
   RDDScanExec,
@@ -93,18 +94,23 @@ case class BudgetedHashJoinExec(
       if (buildSide == BuildLeft) join(buildInput)(probeInput) else join(probeInput)(buildInput)
     lazy val probeRows = scan(probe, probe.execute(), "measured probe side")
     def broadcast(side: BuildSide, buildInput: SparkPlan, probeInput: SparkPlan): RDD[InternalRow] =
-      joined(
-        l => r => BroadcastHashJoinExec(leftKeys, rightKeys, joinType, side, condition, l, r),
-        buildInput,
-        probeInput
-      ).execute()
+      CollapseCodegenStages()
+        .apply(
+          joined(
+            l => r => BroadcastHashJoinExec(leftKeys, rightKeys, joinType, side, condition, l, r),
+            buildInput,
+            probeInput
+          )
+        )
+        .execute()
 
     if (budget > 0L) {
       val measured =
         try measuredBuild.get()
         catch { case e: ExecutionException if e.getCause != null => throw e.getCause }
       measured match {
-        case Some(table) => return broadcast(buildSide, BudgetedBroadcastInput(build.output, table), probe)
+        // Runtime joins need their own codegen pass, without revisiting already prepared child pipelines.
+        case Some(table) => return broadcast(buildSide, BudgetedBroadcastInput(build.output, table), probeRows)
         case None        =>
           // Every join type here keeps only the build rows that match. Of a large lookup probed by a few changed rows
           // these can fit, and finding them doesn't shuffle the lookup.
