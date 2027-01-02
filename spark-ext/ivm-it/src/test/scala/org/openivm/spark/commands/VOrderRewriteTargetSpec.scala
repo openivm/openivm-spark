@@ -160,11 +160,11 @@ class VOrderRewriteTargetSpec extends VOrderViewSpec("vorder-rewrite-target") {
     local.properties should contain key DeltaSourcePolicy.Property
     val adaptive = DeltaSourceChanges.AdaptiveFileSize
     val commits = Seq(
-      "OPTIMIZE"    -> Map.empty[String, String],
-      "OPTIMIZE"    -> Map(adaptive -> "128m"),
-      "REORG"       -> Map.empty[String, String],
-      "REORG"       -> Map(adaptive -> "256m"),
-      "VACUUM END"  -> Map.empty[String, String]
+      "OPTIMIZE"   -> Map.empty[String, String],
+      "OPTIMIZE"   -> Map(adaptive -> "128m"),
+      "REORG"      -> Map.empty[String, String],
+      "REORG"      -> Map(adaptive -> "256m"),
+      "VACUUM END" -> Map.empty[String, String]
     )
     commits.zipWithIndex.foreach { case ((operation, properties), i) =>
       sql(s"INSERT INTO $src VALUES (1,${40 + i})")

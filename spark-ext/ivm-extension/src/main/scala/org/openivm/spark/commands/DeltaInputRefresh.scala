@@ -519,9 +519,9 @@ private[commands] object DeltaInputRefresh extends Logging {
       def rewrite: Boolean =
         DeltaCommitClassifier.keepsRowCount(actions) && actions.count(_.isInstanceOf[Metadata]) <= 1 &&
           actions.forall {
-            case _: CommitInfo      => true
-            case file: AddFile      => !file.dataChange
-            case file: RemoveFile   => !file.dataChange
+            case _: CommitInfo     => true
+            case file: AddFile     => !file.dataChange
+            case file: RemoveFile  => !file.dataChange
             case _: DomainMetadata => highWaterMark.nonEmpty
             case m: Metadata =>
               DeltaSourceChanges.neutralMetadata(previous.getOrElse(log.getSnapshotAt(cursor).metadata), m)
@@ -529,12 +529,12 @@ private[commands] object DeltaInputRefresh extends Logging {
           }
       val valid = operations match {
         case Vector("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") => metadataOnly()
-        case Vector("REORG")                                    => DeltaCommitClassifier.isPurge(actions) && rewrite
-        case Vector("OPTIMIZE")                                 => rewrite
+        case Vector("REORG")                                     => DeltaCommitClassifier.isPurge(actions) && rewrite
+        case Vector("OPTIMIZE")                                  => rewrite
         // Fabric commits its V-Order compaction as OPTIMIZE_VORDER_FAST_REWRITE.
         case Vector(op) if DeltaCommitClassifier.isOptimize(op) && rewrite => true
-        case Vector("VACUUM START") | Vector("VACUUM END")                     => actions.size == 1
-        case _ if seal                                                         => true
+        case Vector("VACUUM START") | Vector("VACUUM END")                 => actions.size == 1
+        case _ if seal                                                     => true
         case Vector(_) if documentsOnly(previous.getOrElse(log.getSnapshotAt(cursor).metadata), actions) => true
         // ALTER TABLE ... ADD CONSTRAINT, DROP CONSTRAINT and protocol upgrades commit metadata alone too.
         case Vector(_) if actions.forall {

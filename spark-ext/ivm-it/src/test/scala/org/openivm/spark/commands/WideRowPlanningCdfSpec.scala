@@ -115,7 +115,9 @@ class WideRowPlanningCdfSpec extends IvmParitySpecBase("wide-row-planning") with
     source("wrp_compared")
     def body(c2: String): String =
       s"""SELECT id AS key, ${texts.map(c => s"$c AS out_$c").mkString(", ")} FROM (
-         |  SELECT ${columns(_ != "c2").mkString(", ")}, $c2 AS c2, ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts DESC, STRUCT(*)) AS rn
+         |  SELECT ${columns(_ != "c2").mkString(
+          ", "
+        )}, $c2 AS c2, ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts DESC, STRUCT(*)) AS rn
          |  FROM wrp_compared
          |) WHERE rn = 1""".stripMargin
     sql(s"CREATE TABLE wrp_stored USING DELTA AS ${body("c2")}")
