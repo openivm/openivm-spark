@@ -1465,8 +1465,29 @@ private[commands] object MaintainedReads extends Logging {
     } yield {
       val version = source.version
       val keys    = unbound.groupingExpressions.indices.map(j => s"k$j")
+      lazy val whole = list(fs, dir).view
+        .filter(_.version <= version)
+        .flatMap(g => read(spark, g).map(rows => (g, rows, Vector.empty[(Layer, DataFrame)])))
+        .headOption
       // A grouped state may keep each refresh's changed groups as a delta on the generations before it (#529).
-      val deltas = keys.nonEmpty && FeatureGate.maintainedDeltasEnabled(spark)
+      // Admit automatically only above a scan partition and file-open budget, using the readable whole base's
+      // checksum or write metrics, never an eager row count or file scan. Measuring a delta would oscillate admission.
+      val deltas = keys.nonEmpty && FeatureGate.maintainedDeltasEnabled(
+        spark,
+        whole.exists { case (g, _, _) =>
+          val conf = spark.sessionState.conf
+          val bytes = Try(StatementSnapshots.latest(DeltaLog.forTable(spark, g.path)).checksumOpt).toOption.flatten
+            .map(_.tableSizeBytes)
+            .filter(_ >= 0L)
+            .orElse(
+              firstCommit(spark, g.path)
+                .flatMap(_.operationMetrics)
+                .flatMap(_.get("numOutputBytes"))
+                .flatMap(n => Try(n.toLong).toOption)
+            )
+          bytes.exists(_ > math.max(conf.filesMaxPartitionBytes, conf.filesOpenCostInBytes))
+        }
+      )
       val base =
         if (deltas)
           layered(fs, dir).view
@@ -1475,11 +1496,7 @@ private[commands] object MaintainedReads extends Logging {
               chainOf(spark, dir, g, delta).map(chain => (g, composed(chain.map(_._2), keys), chain))
             }
             .headOption
-        else
-          list(fs, dir).view
-            .filter(_.version <= version)
-            .flatMap(g => read(spark, g).map(rows => (g, rows, Vector.empty[(Layer, DataFrame)])))
-            .headOption
+        else whole
       // The generation this refresh reads, which no cleanup may remove.
       var current = Option.empty[Path]
       // How this refresh wrote the state, which its outcome records.

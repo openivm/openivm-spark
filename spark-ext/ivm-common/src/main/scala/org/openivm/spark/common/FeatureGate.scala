@@ -793,15 +793,16 @@ object FeatureGate {
 
   /** Also keep per-key aggregates a view's rows don't hold, such as MAX_BY of each key, as maintained summaries
     * under [[AppendStateEnabledKey]]. The first refresh builds them from the inputs' whole accepted history, and each
-    * refresh that changes them writes them whole, unless [[MaintainedDeltasEnabledKey]] is set. Read from the session
-    * conf. Default false.
+    * refresh that changes them writes them whole or as changed-group generations under [[MaintainedDeltasEnabledKey]].
+    * Read from the session conf, then SparkConf. Default true.
     */
   val AppendStateSummariesEnabledKey: String = "spark.openivm.refresh.appendState.summaries.enabled"
 
   /** Write the groups a refresh changes in a grouped maintained summary, of a clock window or of [[AppendState]], as a
     * delta on top of the summary's earlier generations, instead of writing every group again (#529). A read takes each
     * group's newest row, and a refresh writes every group once its deltas grow past their bounds. An engine without
-    * this setting reads only the generations that hold every group. Read from the session conf. Default false.
+    * this feature reads only the generations that hold every group. Read from the session conf, then SparkConf.
+    * When unset, the engine admits large summaries using measured Delta metadata; explicit true/false overrides it.
     */
   val MaintainedDeltasEnabledKey: String = "spark.openivm.refresh.maintainedDeltas.enabled"
 
@@ -1442,11 +1443,11 @@ object FeatureGate {
       .orElse(SparkSessionAccess.contextConf(spark).getOption(AppendStateSummariesEnabledKey))
       .forall(_.trim.equalsIgnoreCase("true"))
 
-  def maintainedDeltasEnabled(spark: SparkSession): Boolean =
+  def maintainedDeltasEnabled(spark: SparkSession, automatic: => Boolean = false): Boolean =
     spark.conf
       .getOption(MaintainedDeltasEnabledKey)
       .orElse(SparkSessionAccess.contextConf(spark).getOption(MaintainedDeltasEnabledKey))
-      .exists(_.trim.equalsIgnoreCase("true"))
+      .fold(automatic)(_.trim.equalsIgnoreCase("true"))
 
   def driverAdmissionEnabled(conf: SparkConf): Boolean =
     boolConf(conf, DriverAdmissionEnabledKey, default = false)
