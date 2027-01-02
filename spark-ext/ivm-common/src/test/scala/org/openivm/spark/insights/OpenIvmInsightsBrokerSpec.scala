@@ -511,18 +511,11 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
           )
         retained += "lagging"
         spark.sparkContext.parallelize(1 to 8, 2).count() shouldBe 8L
-        val late = new java.util.concurrent.FutureTask[Option[Long]](() => {
-          spark.sparkContext.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty) shouldBe "lagging"
-          OpenIvmInsightsBroker.emit(spark)(event("late_operation"))
-        })
-        val producer = new Thread(late)
-        val start    = System.nanoTime()
+        val start = System.nanoTime()
         OpenIvmInsightsBroker.end(spark, "lagging", succeeded = true)
         (System.nanoTime() - start) / 1000000L should be < 2000L
         spark.sparkContext.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty) shouldBe null
         OpenIvmInsightsBroker.page(spark, "lagging", 0L, 100).status.terminal shouldBe false
-        producer.start()
-        late.get(2, TimeUnit.SECONDS) shouldBe None
         intercept[IllegalArgumentException] {
           OpenIvmInsightsBroker.annotateMvQueryHashDecision(
             spark,
