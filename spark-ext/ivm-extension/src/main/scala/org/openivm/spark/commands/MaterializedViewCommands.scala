@@ -3506,7 +3506,12 @@ private[commands] object MvCommandHelper {
     !claimed
   }
 
-  private[commands] def removeCreateData(spark: SparkSession, location: String, expectedId: String, marker: String): Unit = {
+  private[commands] def removeCreateData(
+      spark: SparkSession,
+      location: String,
+      expectedId: String,
+      marker: String
+  ): Unit = {
     val path     = new Path(location)
     val state    = if (marker == "pending") "pending" else "interrupted"
     val metadata = DeltaLog.forTable(spark, path).update().metadata
@@ -5157,7 +5162,9 @@ case class CreateMaterializedViewCommand(
           clusterColumns = clusterColumns.map(mapped.names.physical),
           partitionColumns = partitionColumns.map(mapped.names.physical),
           publicOutputs = mapped.names,
-          authoredQueryText = authoredQueryText.orElse(windowOrder.map(_.authored))
+          authoredQueryText = authoredQueryText
+            .orElse(windowOrder.map(_.authored))
+            .orElse(if (OwnedInnerView.enabled(spark)) Some(originalQueryText) else None)
         )
       }
 
@@ -5171,7 +5178,7 @@ case class CreateMaterializedViewCommand(
       require(
         (name.table.endsWith("__ivm_data") || ownedBinding.nonEmpty) &&
           refreshPolicy == RefreshPolicy.IncrementalStrict &&
-          !ifNotExists && !orReplace && replacing.isEmpty && refreshExisting.isEmpty &&
+          !ifNotExists && (ownedBinding.nonEmpty || (!orReplace && replacing.isEmpty)) && refreshExisting.isEmpty &&
           sourceOptions.isEmpty && !inputDefaults && cut.readsOnlySnapshots && cut.sources.forall(_.tracked),
         "Owned child CREATE requires a fresh internal STRICT target and exact captured inputs"
       )
@@ -5974,6 +5981,44 @@ case class CreateMaterializedViewCommand(
           sourceRules.values.forall(rule => !rule.policy.skip),
         "Owned child inputs differ from the captured exact source cut"
       )
+    }
+    if (
+      OwnedInnerView.enabled(spark) && ownedOwner.isEmpty && ownedBinding.isEmpty && ownedInputCut.isEmpty &&
+      refreshPolicy == RefreshPolicy.IncrementalStrict && pinBinding.resolvedPins.isEmpty &&
+      sourceOptions.forall(input => input.defaulted && !input.policy.skip)
+    ) {
+      val cut = DeltaInputRefresh.aligned(CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, Nil, analyzed))
+      OwnedInnerAggregate
+        .analyze(spark, originalQueryText, analyzed, cut)
+        .orElse(OwnedInnerRank.analyze(spark, originalQueryText, analyzed, cut))
+        .flatMap(plan => OwnedInnerView.prepareCreate(spark, this, plan, cut))
+        .foreach { outer =>
+          val outerPlan    = StatementSnapshots.analyzed(spark, outer.originalQueryText)
+          val outerSources = collectSourceSchemas(outerPlan)._1
+          val catalog      = MvCatalog.list(spark)
+          val sourceKeys   = createSourceLockKeys(spark, outerPlan, outerSources, catalog, admitted = true)
+          val upstreamKeys = upstreamMvsByQualifiedSource(spark, outerSources, catalog).values
+            .map(meta => metaName(meta.name))
+            .toSet
+          val parents = StreamingDependencyWitness.analyzedSources(spark, analyzedDeltaPaths(outerPlan), catalog)
+          return RefreshMutex.withLocks(sourceKeys.toSeq ++ upstreamKeys ++ parents.map(_.parentIdentity), Nil) {
+            outer.runCreate(
+              spark,
+              retry,
+              retained,
+              profile,
+              sqlLog,
+              expectedUpstreamMvLockKeys ++ upstreamKeys,
+              lockedSourceKeys ++ sourceKeys,
+              parents,
+              lockedReplacedPath,
+              archived,
+              approval,
+              recordInsightClassification,
+              metadataPublicationAttempted
+            )
+          }
+        }
     }
     // A non-Delta input has no change feed to validate: INCREMENTAL and INCREMENTAL STRICT refuse it as such.
     if (refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict) {
@@ -9492,6 +9537,7 @@ case class RefreshMaterializedViewCommand(
       try discovery.verifyingOnce(MvCatalog.lookupForRelation(spark, name))
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
     foundMeta.foreach(MaterializedViewLifecycle.requireFeatureLevel)
+    foundMeta.filter(meta => OwnedInnerView.binding(meta).nonEmpty).foreach(OwnedInnerView.requireRefresh(this, _))
     val creationNamespace = foundMeta.map(MvCreationNamespace.resolve(spark, _)).flatten
     creationNamespace match {
       case Some(context) if !context.isCurrent(spark) =>
@@ -9591,14 +9637,21 @@ case class RefreshMaterializedViewCommand(
           }
           .getOrElse(Seq.empty)
       }
-      val writeKeys = viewLockKeys ++ downstreamWriteKeys
+      val ownedChild = initialMeta.flatMap { meta =>
+        OwnedInnerView.binding(meta).map(recorded => OwnedInnerView.requireChild(spark, meta, recorded))
+      }
+      val ownedWriteKeys = ownedChild.toSeq.flatMap(child => mvLockKeys(spark, child.name, Some(child)))
+      val ownedReadKeys = ownedChild.toSeq.flatMap { child =>
+        upstreamMvDependencyLockKeys(spark, child.name, Some(child))._1
+      }
+      val writeKeys = viewLockKeys ++ downstreamWriteKeys ++ ownedWriteKeys
       // The locks cover this view and its direct upstreams, the views the refresh looks up by name.
       def underLocks[A](body: => A): A = {
         val owner   = timeLockPhase("lock_owner_resolution")(metaName(MvCatalog.qualifiedName(spark, name)))
         val epochMs = System.currentTimeMillis()
         val startNs = System.nanoTime()
         RefreshMutex.withLocks(
-          upstreamMvSourceKeys,
+          upstreamMvSourceKeys ++ ownedReadKeys,
           writeKeys,
           viewLockKeys,
           owner
@@ -9625,6 +9678,11 @@ case class RefreshMaterializedViewCommand(
           lockedMeta.foreach(MaterializedViewLifecycle.requireAttached(spark, name, _))
           lockedMeta.foreach { meta =>
             LostOuterSetFilter.requireSupported(spark, meta.name, meta.querySql, meta.refreshType, existing = true)
+            if (OwnedInnerView.binding(meta).nonEmpty) OwnedInnerView.requireRefresh(this, meta)
+            require(
+              OwnedInnerView.binding(meta) == initialMeta.flatMap(OwnedInnerView.binding),
+              "Owned inner binding changed while acquiring refresh locks"
+            )
           }
         }
         val currentMeta = lockedMeta.map(WriterTakeover.fence(spark, _))
@@ -10783,6 +10841,11 @@ case class RefreshMaterializedViewCommand(
           (!full && policyChange.getOrElse(loadedMeta.refreshPolicy) == RefreshPolicy.IncrementalStrict))
       )
         throw MvStateLag.rewritten(sqlIdent(name))
+      val pairedInputCut = ownedInputCut.orElse(
+        OwnedInnerView
+          .binding(loadedMeta)
+          .map(recorded => OwnedInnerView.prepareRefresh(spark, this, loadedMeta, recorded))
+      )
       if (!rewrittenTarget && !PublishedTable.orderedBacking(loadedMeta))
         CreateLoadCompaction.beforeRefresh(spark, registeredTarget)
       // With requireScope, a view without relation-local inputs needs its Delta inputs approved too (#429), for the
@@ -10946,7 +11009,7 @@ case class RefreshMaterializedViewCommand(
         sourceVersionAdvance.isEmpty && loadedMeta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         !loadedMeta.properties.contains(DeltaSourcePolicy.Property) && (interceptReplay || recoverableCdf &&
           loadedMeta.properties.contains(ClockedCdf.Property) && loadedMeta.sourceTables.size > 1)
-      var reviewedCut = ownedInputCut.flatMap { cut =>
+      var reviewedCut = pairedInputCut.flatMap { cut =>
         DeltaInputRefresh.beforeRestore(spark, loadedMeta, profile, approval, resumeInputs, Some(cut))
       }
       def recoverTarget(collected: Seq[ChangeBatch] = Seq.empty, from: MvMetadata = loadedMeta): MvMetadata =
@@ -10957,7 +11020,7 @@ case class RefreshMaterializedViewCommand(
           acknowledgedCursors,
           profile,
           () =>
-            reviewedCut = DeltaInputRefresh.beforeRestore(spark, from, profile, approval, resumeInputs, ownedInputCut),
+            reviewedCut = DeltaInputRefresh.beforeRestore(spark, from, profile, approval, resumeInputs, pairedInputCut),
           interceptCut.filter(_ => interceptReplay).map(InterceptRefreshInput.Replay(_, collected))
         )
       // An acknowledged target has no suffix to restore. Share only the immediate admission read;

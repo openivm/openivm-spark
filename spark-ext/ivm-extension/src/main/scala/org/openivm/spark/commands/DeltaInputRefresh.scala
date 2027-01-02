@@ -922,7 +922,7 @@ private[commands] object DeltaInputRefresh extends Logging {
   }
 
   // The table ID of each input, as a cut records it.
-  private def tableIds(encoded: String): Map[String, String] =
+  private[commands] def tableIds(encoded: String): Map[String, String] =
     json
       .readTree(encoded)
       .get("sources")
@@ -932,7 +932,7 @@ private[commands] object DeltaInputRefresh extends Logging {
       .toMap
 
   // Catalog names of one physical Delta table read it at one captured version.
-  private def aligned(captured: CdfCreateSnapshots.Captured): CdfCreateSnapshots.Captured = {
+  private[commands] def aligned(captured: CdfCreateSnapshots.Captured): CdfCreateSnapshots.Captured = {
     val shared = captured.sources
       .filter(_.tracked)
       .groupBy(s => MvCommandHelper.normalizeDeltaPath(new Path(s.dataPath)))

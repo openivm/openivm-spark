@@ -151,6 +151,15 @@ private[spark] object CdfCreateSnapshots {
       )
     }
 
+    private[commands] def withSnapshot(source: Source): Captured = {
+      require(
+        readsOnlySnapshots && !hasLogicalInputs && source.tracked && source.version >= 0 &&
+          !sources.exists(_.name == source.name),
+        "Cannot append an ambiguous or logical source snapshot"
+      )
+      new Captured(sources :+ source, locked, emptySources, paths = paths)
+    }
+
     private[commands] def emptyExactInput(spark: SparkSession, name: String): Boolean =
       !retained.contains(name) && sources.find(_.name == name).exists(s => readSnapshot(spark, s).isEmpty)
 

@@ -31,14 +31,15 @@ private[commands] trait OwnedInnerPlan {
       spark: SparkSession,
       child: TableIdentifier,
       cut: CdfCreateSnapshots.Captured,
-      owner: Option[OwnedInnerView.Owner] = None
+      owner: Option[OwnedInnerView.Owner] = None,
+      parentProperties: Map[String, String] = Map.empty
   ): MvMetadata = {
     require(cut.sources.contains(source), "Owned inner plan does not belong to the captured cut")
     val childCut = cut.snapshotsFor(Set(source.name))
     CreateMaterializedViewCommand(
       child,
       spark.sessionState.sqlParser.parsePlan(innerSql),
-      childProperties,
+      childProperties ++ OwnedInnerLifecycle.inherited(parentProperties),
       ifNotExists = false,
       provider = None,
       originalQueryText = innerSql,

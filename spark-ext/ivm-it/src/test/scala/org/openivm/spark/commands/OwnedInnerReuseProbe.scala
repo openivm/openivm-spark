@@ -59,7 +59,7 @@ class OwnedInnerReuseProbe extends IvmParitySpecBase("owned-inner-reuse-probe") 
       MvCatalog.qualifiedName(spark, TableIdentifier("oir_plan")),
       java.util.UUID.randomUUID().toString
     )
-    val meta = split.createChild(spark, child, cut, Some(owner))
+    val meta = OwnedInnerLifecycle.internally { split.createChild(spark, child, cut, Some(owner)) }
     OwnedInnerView.owner(meta) shouldBe Some(owner)
     val physical = org.apache.spark.sql.delta.DeltaLog
       .forTable(spark, new org.apache.hadoop.fs.Path(meta.location))
@@ -152,5 +152,61 @@ class OwnedInnerReuseProbe extends IvmParitySpecBase("owned-inner-reuse-probe") 
     val latest    = spark.sql(text)
     finalRows.select("k", "lo", "hi").exceptAll(latest).count() shouldBe 0L
     latest.exceptAll(finalRows.select("k", "lo", "hi")).count() shouldBe 0L
+  }
+
+  it("refreshes the owned pair at one cut and consumes a child committed before an interrupted outer") {
+    sql("CREATE TABLE oir_pair_src (k INT, v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("CREATE TABLE oir_pair_dim (k INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("INSERT INTO oir_pair_src VALUES (1, 2), (1, 7), (2, 4)")
+    sql("INSERT INTO oir_pair_dim VALUES (1), (1), (2)")
+    val text = """WITH daily AS (
+      |SELECT k, MIN(v) AS lo, MAX(v) AS hi FROM oir_pair_src GROUP BY k)
+      |SELECT d.k, SUM(d.hi) AS total FROM daily d JOIN oir_pair_dim r ON d.k = r.k
+      |JOIN oir_pair_src s ON d.k = s.k GROUP BY d.k""".stripMargin
+    val name = "oir_pair_parent"
+    spark.conf.set(OwnedInnerView.EnabledKey, "true")
+    try {
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $text")
+      val parent  = MvCatalog.lookup(spark, TableIdentifier(name)).get
+      val binding = OwnedInnerView.binding(parent).get
+      binding.originalSql shouldBe text
+      OwnedInnerView.requireChild(spark, parent, binding).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+      assertMvCorrect(name, text)
+      val initial = spark.sql(text).localCheckpoint(eager = true)
+      try {
+        sql("INSERT INTO oir_pair_src VALUES (1, 19), (3, 8)")
+        sql("INSERT INTO oir_pair_dim VALUES (1), (3)")
+        val stopped = intercept[IllegalStateException] {
+          OwnedPairFaults.withAfterChildCommit(throw new IllegalStateException("pair stopped")) {
+            refreshMv(name)
+          }
+        }
+        stopped.getMessage shouldBe "pair stopped"
+        spark.table(name).exceptAll(initial).count() shouldBe 0L
+        initial.exceptAll(spark.table(name)).count() shouldBe 0L
+        refreshMv(name)
+        assertMvCorrect(name, text)
+      } finally initial.unpersist()
+
+      sql("INSERT INTO oir_pair_src VALUES (2, 23)")
+      sql("INSERT INTO oir_pair_dim VALUES (2)")
+      val frozen = spark.sql(text).localCheckpoint(eager = true)
+      try {
+        OwnedPairFaults.withAfterChildCommit {
+          sql("INSERT INTO oir_pair_src VALUES (2, 29), (4, 31)")
+          sql("INSERT INTO oir_pair_dim VALUES (2), (4)")
+        } {
+          refreshMv(name)
+        }
+        spark.table(name).exceptAll(frozen).count() shouldBe 0L
+        frozen.exceptAll(spark.table(name)).count() shouldBe 0L
+      } finally frozen.unpersist()
+      spark.conf.unset(OwnedInnerView.EnabledKey)
+      refreshMv(name)
+      assertMvCorrect(name, text)
+      val before = mvDataVersion(name)
+      intercept[IllegalArgumentException] { sql(s"REFRESH MATERIALIZED VIEW $name FULL") }
+      mvDataVersion(name) shouldBe before
+    } finally spark.conf.unset(OwnedInnerView.EnabledKey)
   }
 }
