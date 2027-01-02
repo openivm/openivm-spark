@@ -5,6 +5,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 
 import org.apache.spark.sql.Row
 import org.openivm.spark.commands.CommandConcurrencyInjection
+import org.openivm.spark.telemetry.OpenIvmExecutionSpan
 import org.scalatest.funspec.AnyFunSpec
 
 class StreamingSharedReaderAdmissionSpec extends AnyFunSpec with StreamingSqlTestSupport {
@@ -49,7 +50,12 @@ class StreamingSharedReaderAdmissionSpec extends AnyFunSpec with StreamingSqlTes
           override def call(): Array[Row] = {
             ready.countDown()
             assert(start.await(30, TimeUnit.SECONDS))
-            spark.sql(changed(name, s"${prefix}_src")).collect()
+            val span = OpenIvmExecutionSpan.start(name, "create")
+            try {
+              val rows = spark.sql(changed(name, s"${prefix}_src")).collect()
+              span.complete("created", Thread.currentThread().getName)
+              rows
+            } finally OpenIvmExecutionSpan.finishActive("failed", Thread.currentThread().getName)
           }
         })
       }
@@ -170,7 +176,9 @@ class StreamingSharedReaderAdmissionSpec extends AnyFunSpec with StreamingSqlTes
       val a = workers.submit(new Callable[Row] {
         override def call(): Row = spark.sql(changed(names.head, s"${prefix}_src")).collect().head
       })
-      retry.await(60, TimeUnit.SECONDS) shouldBe true
+      val retried = retry.await(60, TimeUnit.SECONDS)
+      if (!retried && b.isDone) b.get(1, TimeUnit.SECONDS)
+      retried shouldBe true
       b.isDone shouldBe false
       finish.countDown()
       Seq(a, b).foreach { pending =>
