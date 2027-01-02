@@ -156,7 +156,9 @@ without reading or deleting staged Parquet files or Delta's version-zero
 rename temporaries. A temporary file is never treated as a committed version.
 At a managed lakehouse path, the view's constrained CREATE and the reserved
 publication can retry beside OneLake's conversion records and its auto-discovered
-MANAGED Delta entry for that exact path. Other registrations still refuse.
+MANAGED Delta entry for that exact path. Other registrations still refuse,
+even if the intended destination name is absent and a different table claims
+the staged files.
 An occupied destination is still refused at the original CREATE.
 For a new partitioned publication at least one visible output column must be
 unpartitioned. Hidden maintenance columns do not count.

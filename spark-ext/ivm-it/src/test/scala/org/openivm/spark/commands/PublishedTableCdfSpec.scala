@@ -45,6 +45,25 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     Files.readAllBytes(foreign).toSeq shouldBe contents.toSeq
   }
 
+  it("refuses a first publication retry after another table claimed the staged folder") {
+    sql("CREATE TABLE pub_alias_src USING DELTA AS SELECT 1 AS k")
+    val ddl = publish("pub_alias_mv", "pub_alias_out", "SELECT k FROM pub_alias_src")
+      .replace("VIEW ", "VIEW IF NOT EXISTS ")
+    intercept[IllegalStateException] {
+      CommandConcurrencyInjection.withPublicationPoint(committed =>
+        if (!committed) throw new IllegalStateException("first publication interrupted")
+      )(sql(ddl))
+    }.getMessage should include("first publication interrupted")
+    val path =
+      spark.sessionState.catalog.defaultTablePath(spark.sessionState.sqlParser.parseTableIdentifier("pub_alias_out"))
+    sql(s"CREATE TABLE pub_alias_foreign USING PARQUET LOCATION '$path'")
+    val files = spark.table("pub_alias_foreign").inputFiles.toSet
+    files should not be empty
+    intercept[IllegalArgumentException](sql(ddl)).getMessage should include("Missing publication destination")
+    spark.catalog.tableExists("pub_alias_out") shouldBe false
+    spark.table("pub_alias_foreign").inputFiles.toSet shouldBe files
+  }
+
   it("#564 projects public rows, advances an idle receipt without files, and only appends the new rows") {
     sql("CREATE TABLE pub564_src(k INT,v STRING) USING DELTA")
     sql("INSERT INTO pub564_src VALUES (1,'a'),(2,NULL)")

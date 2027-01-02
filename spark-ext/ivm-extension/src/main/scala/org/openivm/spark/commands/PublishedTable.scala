@@ -502,10 +502,14 @@ private[commands] object PublishedTable {
       lazy val managed = emptyStart && LakehouseRoots.managedTablesRoot(spark, target.database).nonEmpty &&
         normalizePath(spark, new Path(mvLocation(spark, target))) == path
       def unclaimed =
-        !MvCatalog.relationExists(spark, sqlIdent(target)) ||
-          (managed && discoveredFirstCommit(spark, target, path).exists { entry =>
-            unclaimedCreateData(spark, target, target, path, includeNested = true, discovery = Some(entry))
-          })
+        unclaimedCreateData(
+          spark,
+          target,
+          target,
+          path,
+          includeNested = true,
+          discovery = if (managed) discoveredFirstCommit(spark, target, path) else None
+        )
       if (fresh) {
         require(
           creating && !first && !props
