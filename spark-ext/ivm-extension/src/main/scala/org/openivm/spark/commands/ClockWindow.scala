@@ -1378,10 +1378,9 @@ private[commands] object ClockWindow extends PredicateHelper {
       case None =>
         val prior = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = head.version))
         if (RecomputeDiff.supports(prior.schema)) {
-          val start   = System.nanoTime()
-          val changed = WindowRankOne.plannedCandidates(RecomputeDiff.changes(rows, prior, prior.schema)).persist()
-          try {
-            // The count fills the cache the write reads next, so it only splits the time between diff and write.
+          val start = System.nanoTime()
+          WindowRankOne.withStagedChanges(RecomputeDiff.changes(rows, prior, prior.schema)) { changed =>
+            // The count fills the same staged RDD the write reads next.
             if (profile.isActive) {
               val count = changed.count()
               profile.appendStep("clock_window_diff", s"changed_rows=$count", (System.nanoTime() - start) / 1000000L)
@@ -1391,7 +1390,7 @@ private[commands] object ClockWindow extends PredicateHelper {
               profile.timeStep("clock_window_merge")(RecomputeDiff.write(spark, meta.location, changed, prior.schema))
             profile.appendStep("clock_window_merged", s"removed_rows=$removed;appended_rows=$appended", 0L)
             inside.map { case (removedInside, appendedInside) => (removed - removedInside, appended - appendedInside) }
-          } finally changed.unpersist()
+          }
         } else {
           profile.timeStep("clock_window_overwrite", "unsupported_columns")(replace())
           None
