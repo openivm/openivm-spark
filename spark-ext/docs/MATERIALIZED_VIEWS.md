@@ -233,8 +233,8 @@ backing images when available; deletes use deletion vectors where supported
 or rewrite touched files. Signed projection replacements and publication deletes
 can skip files using known partition values or supported Delta statistics.
 A limit or expired backing change history can require comparing the current
-backing and public snapshots, preserving row multiplicity and emitting only
-their net changes. Missing history never becomes an empty change set and does
+backing and public snapshots, preserving row multiplicity and reconciling their
+net difference. Missing history never becomes an empty change set and does
 not bypass the destination's external-write guard. Use
 `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1 FULL` for an explicit
 rebuild of the MV itself. If the identity, schema or external

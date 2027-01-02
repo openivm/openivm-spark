@@ -108,9 +108,10 @@ private[commands] object PublishedChanges {
       padStored(txn, LocatedReplace.read(spark, head.deltaLog.dataPath.toString, head, filter))
     lazy val wholeStored                          = read(None)
     def stored(filter: Option[String]): DataFrame = filter.fold(wholeStored)(p => read(Some(p)))
+    val fromFeed =
+      previous >= 0L && meta.backingViewSuffix.isEmpty && CDCReader.isCDCEnabledOnTable(source.metadata, spark)
     val signed =
-      if (previous < 0L || meta.backingViewSuffix.nonEmpty || !CDCReader.isCDCEnabledOnTable(source.metadata, spark))
-        difference(rows, wholeStored)
+      if (!fromFeed) difference(rows, wholeStored)
       else
         try {
           val feed    = CollectedChangeFeed.read(spark, meta.location, previous + 1L, source, byteExact = true)
@@ -123,7 +124,16 @@ private[commands] object PublishedChanges {
           case NonFatal(error) if CdfChangeAvailability.isChangeDataUnavailable(error) =>
             difference(rows, wholeStored)
         }
-    reconcile(spark, txn, schema, stored, signed, explicitCdf = false, exactFeed = exactFeed)
+    reconcile(
+      spark,
+      txn,
+      schema,
+      stored,
+      signed,
+      explicitCdf = false,
+      exactFeed = exactFeed,
+      retry = if (fromFeed) Some(() => actions(spark, meta, source, -1L, txn, schema, rows, exactFeed)) else None
+    )
   }
 
   private def reconcile(
@@ -133,19 +143,28 @@ private[commands] object PublishedChanges {
       stored: Option[String] => DataFrame,
       signed: DataFrame,
       explicitCdf: Boolean,
-      exactFeed: Boolean = false
+      exactFeed: Boolean = false,
+      retry: Option[() => Seq[Action]] = None
   ): Seq[Action] = {
     val head = txn.snapshot
     def observed[A](step: String)(body: => A): A =
       if (explicitCdf) body else RefreshProfile.timeObservedActiveStep(step)(body)
     def write(data: DataFrame): Seq[Action] =
       if (explicitCdf) txn.writeFiles(data) else PublishedTable.write(txn, data)
-    val net = NetProjection.cacheWithAdaptivePartitioning(NetProjection.consolidated(signed))
+    val net = NetProjection.consolidated(signed)
     try {
-      val stats = observed("publish_read") {
-        val sign = col(SignColumn)
-        net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
-      }
+      val stats =
+        try {
+          NetProjection.cacheWithAdaptivePartitioning(net)
+          observed("publish_read") {
+            val sign = col(SignColumn)
+            net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
+          }
+        } catch {
+          case NonFatal(error) if retry.nonEmpty && CdfChangeAvailability.isChangeDataUnavailable(error) =>
+            net.unpersist()
+            return retry.get()
+        }
       if (stats.isNullAt(0)) Nil
       else if (stats.getLong(0) > 0) write(NetProjection.expand(net))
       else {
