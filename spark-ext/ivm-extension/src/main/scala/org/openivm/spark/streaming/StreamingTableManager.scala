@@ -2930,7 +2930,8 @@ object StreamingTableManager {
       spark: SparkSession,
       definition: StreamingTableDefinition
   ): Seq[StreamingDependencySource] = {
-    def normalize(path: String): String = StreamingTableMetadata.normalizePath(spark, path)
+    lazy val conf                       = spark.sessionState.newHadoopConf()
+    def normalize(path: String): String = StreamingTableMetadata.normalizePath(conf, new Path(path))
     lazy val catalog                    = MvCatalog.list(spark)
     lazy val registered                 = catalog.groupBy(meta => normalize(meta.location))
     lazy val pending = catalog
