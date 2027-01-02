@@ -96,7 +96,9 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
       retire(name)
       append(name, "(5,'second append','20260111'),(5,'second append','20260111')")
     }
-    refresh(mv, "2026-01-11").getAs[String]("outcome") shouldBe "incremental_executed"
+    val recovered = refresh(mv, "2026-01-11")
+    recovered.getAs[String]("outcome") shouldBe "incremental_executed"
+    recovered.getAs[String]("reason") shouldBe "retained_calendar_projection"
     check(mv, names, "2026-01-11")
     refresh(reader, "2026-01-11")
     check(reader, names, "2026-01-11")
@@ -149,5 +151,60 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
       refresh(mv, "2026-01-13").getAs[String]("outcome") shouldBe "incremental_executed"
       check(mv, Seq(name), "2026-01-13")
     } finally spark.conf.unset(FeatureGate.RetainedCopyEnabledKey)
+  }
+
+  it("refuses a join without a surviving accepted-input copy and leaves its published bag untouched") {
+    val left  = "rph_join_left"
+    val right = "rph_join_right"
+    val mv    = "rph_join_mv"
+    Seq(left, right).foreach(source(_))
+    create(mv, s"SELECT l.id,l.payload,r.ymd FROM $left $options l JOIN $right $options r ON l.id=r.id")
+    retire(left)
+    val before = state(mv)
+    intercept[Exception](refresh(mv, "2026-01-11"))
+    state(mv) shouldBe before
+    assertMvCorrect(mv, s"SELECT l.id,l.payload,r.ymd FROM ${left}_ledger l JOIN ${right}_ledger r ON l.id=r.id")
+  }
+
+  it("refuses missing accepted append files instead of inferring their multiplicities from the current snapshot") {
+    val name = "rph_append_gap"
+    val mv   = "rph_append_gap_mv"
+    source(name)
+    create(mv, projection(Seq(name)))
+    val before = state(mv)
+    append(name, "(4,'unread append','20260108')")
+    retire(name)
+    intercept[Exception](refresh(mv, "2026-01-11"))
+    state(mv) shouldBe before
+    assertMvCorrect(
+      mv,
+      "SELECT * FROM VALUES (1,CAST(NULL AS STRING),'20260101'),(1,CAST(NULL AS STRING),'20260101')," +
+        "(2,'kept','20260108'),(3,'also kept','20260108') AS t(id,payload,ymd)"
+    )
+  }
+
+  it("still retracts deleted rows from an exact input instead of retaining them") {
+    val name = "rph_exact"
+    val mv   = "rph_exact_mv"
+    source(name)
+    val input = s"SELECT id,payload,ymd FROM $name WITH ('changeFeedMode'='log','skipChangeCommits'='false')"
+    create(mv, input)
+    sql(s"DELETE FROM $name WHERE ymd='20260101'")
+    refresh(mv, "2026-01-11").getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect(mv, s"SELECT id,payload,ymd FROM $name")
+  }
+
+  it("keeps the same calendar bag through catalog projection views") {
+    val names = Seq("rph_catalog_a", "rph_catalog_b")
+    val mv    = "rph_catalog_mv"
+    names.foreach { name =>
+      source(name)
+      sql(s"CREATE VIEW ${name}_view AS SELECT *, 'region' AS region FROM $name")
+    }
+    create(mv, projection(names.map(_ + "_view")))
+    names.foreach(retire)
+    append(names.head, "(7,NULL,'20260111')")
+    refresh(mv, "2026-01-11").getAs[String]("reason") shouldBe "retained_calendar_projection"
+    check(mv, names, "2026-01-11")
   }
 }

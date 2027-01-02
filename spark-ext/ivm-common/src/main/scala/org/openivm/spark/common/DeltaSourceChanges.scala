@@ -221,6 +221,11 @@ object DeltaSourceChanges {
 
     private[spark] def hasSkippedRows: Boolean = skippedChanges.nonEmpty
 
+    private[spark] def acceptedAppendFiles: Option[Vector[AddFile]] =
+      if (overwrites.isEmpty && changes.forall(c => c.insertOnly && c.removed.isEmpty && c.cdc.isEmpty && !c.restores))
+        Some(changes.flatMap(_.added))
+      else None
+
     private def skippedFeed(
         spark: SparkSession,
         selected: Vector[Change],

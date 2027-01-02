@@ -1766,7 +1766,8 @@ private[commands] object DeltaInputRefresh extends Logging {
       )
     if (costFull) cut = cut.copy(overwrite = true, recoveryReason = Some(RefreshCostGuard.Reason))
     val instruction =
-      if (cut.preserveTarget) ClockedCdf.Unchanged
+      if (cut.retainedProjection.nonEmpty) cut.retainedProjection.get
+      else if (cut.preserveTarget) ClockedCdf.Unchanged
       else if (cut.overwrite || (fullSample && !skipping)) fullRecompute(cut)
       else if (cut.projectionOverwrite) fullRecompute(cut, "delta_input_projection_overwrite")
       else if (netZero) ClockedCdf.Unchanged
@@ -1852,6 +1853,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         val (outcome, reason) =
           if (netZero) "cdf_net_zero_skip" -> None
           else if (cut.preserveTarget) "noop_fast_exit" -> Some("inputs_resumed_with_unread_history")
+          else if (cut.retainedProjection.nonEmpty) "noop_fast_exit" -> Some("retained_projection_history")
           else if (cut.intervals.isEmpty) "no_pending_deltas" -> None
           else
             "noop_fast_exit" -> Some(
