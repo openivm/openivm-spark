@@ -1,21 +1,12 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.SparkThrowable
+import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{
-  Alias,
-  And,
-  Attribute,
-  AttributeMap,
-  AttributeSet,
-  Expression,
-  Literal,
-  Or,
-  OuterReference,
-  PredicateHelper,
-  SubqueryExpression
-}
+import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   CTERelationDef,
@@ -23,17 +14,27 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Deduplicate,
   Distinct,
   Filter,
+  Generate,
   Join,
   LocalRelation,
   LogicalPlan,
+  OneRowRelation,
   Project,
+  Range,
   SetOperation,
+  SubqueryAlias,
   Union,
+  View,
   Window,
   WithCTE
 }
 import org.apache.spark.sql.catalyst.trees.TreePattern
+import org.apache.spark.sql.delta.DeltaParquetFileFormat
+import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.execution.LogicalRDD
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.types.{NumericType, StringType}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.storage.StorageLevel
 
@@ -46,7 +47,7 @@ import scala.util.control.NonFatal
   * rows some reference can use: the disjunction of the filters the optimizer pushes onto each reference, found with
   * the references replaced by opaque rows. A CTE read once, or one that only filters and projects, stays inlined.
   */
-private[spark] object SharedCtes extends PredicateHelper {
+private[spark] object SharedCtes extends PredicateHelper with Logging {
 
   /** Runs `use` over `rows` with its repeatedly evaluated CTEs evaluated once, for as long as `use` runs. */
   def withShared[A](rows: DataFrame)(use: DataFrame => A): A = {
@@ -59,7 +60,11 @@ private[spark] object SharedCtes extends PredicateHelper {
         case p if p.expressions.exists(_.containsPattern(TreePattern.CURRENT_LIKE)) => p
       }.nonEmpty
       val shared =
-        if (clocked) plan else plan.transformDownWithSubqueries { case w: WithCTE => share(spark, w, staged) }
+        if (clocked) plan
+        else
+          plan.transformDownWithSubqueries { case w: WithCTE =>
+            share(spark, w, choose(w), staged, !spark.sessionState.conf.ansiEnabled && replayable(w))
+          }
       use(if (staged.isEmpty) rows else StreamingDatasetAccess.ofRows(spark, shared))
     } finally staged.foreach(_.unpersist(blocking = false))
   }
@@ -92,14 +97,125 @@ private[spark] object SharedCtes extends PredicateHelper {
     chosen.toSet
   }
 
-  private def share(spark: SparkSession, w: WithCTE, staged: mutable.Buffer[RDD[InternalRow]]): LogicalPlan = {
-    val chosen = choose(w)
+  // Distinct readers may request different columns without forcing partial computations on each other's rows.
+  // Track total values through CTE references by ordinal, not name: a reference has fresh attributes.
+  private def unconditional(w: WithCTE): Map[Long, Set[Int]] = {
+    val definitions = mutable.Map.empty[Long, Set[Int]]
+    def safe(p: LogicalPlan): AttributeSet = {
+      val inputs = AttributeSet(p.children.flatMap(child => safe(child).toSeq))
+      def total(e: Expression): Boolean = e match {
+        case a: Attribute => inputs.contains(a)
+        case _: Literal   => true
+        case c: Cast =>
+          val from = c.child.dataType
+          val to   = c.dataType
+          c.evalMode != EvalMode.ANSI && (from == StringType || from.isInstanceOf[NumericType]) &&
+          (to == StringType || to.isInstanceOf[NumericType]) && total(c.child)
+        case s: Sum =>
+          SparkCommandCompat.nullableSumOverflow(s) && s.child.dataType.isInstanceOf[NumericType] && total(s.child)
+        case a: AggregateExpression =>
+          !a.isDistinct && a.filter.forall(total) && total(a.aggregateFunction)
+        case _: Alias | _: Count | _: Min | _: Max | _: CaseWhen | _: If | _: Coalesce | _: And | _: Or | _: Not |
+            _: IsNull | _: IsNotNull | _: BinaryComparison | _: CreateNamedStruct | _: GetStructField =>
+          e.children.forall(total)
+        case _ => false
+      }
+      p match {
+        case _: LogicalRelation | _: DataSourceV2Relation | _: LogicalRDD | _: LocalRelation | _: Range =>
+          p.outputSet
+        case r: CTERelationRef =>
+          AttributeSet(r.output.zipWithIndex.collect {
+            case (a, i) if definitions.get(r.cteId).exists(_(i)) => a
+          })
+        case a: Aggregate =>
+          AttributeSet(a.aggregateExpressions.collect {
+            case e if total(e) || a.groupingExpressions.exists(_.semanticEquals(e match {
+                  case x: Alias => x.child
+                  case x        => x
+                })) =>
+              e.toAttribute
+          })
+        case Project(list, _) => AttributeSet(list.filter(total).map(_.toAttribute))
+        case _: SubqueryAlias | _: Filter | _: Join | _: Window | _: Distinct | _: Deduplicate =>
+          inputs.intersect(p.outputSet)
+        case _ => AttributeSet.empty
+      }
+    }
+    w.cteDefs.foreach { d =>
+      val values = safe(d.child)
+      definitions(d.id) = d.output.indices.filter(i => values.contains(d.output(i))).toSet
+    }
+    definitions.toMap
+  }
+
+  // On legacy SQL, try the usual wide read for built-in, side-effect-free calculations. A row-domain error
+  // means the wider projection was not proved: rerun demand discovery without that optimization, before use/write.
+  // Do not attempt this around user code, arbitrary scans, explicit failures, dynamic formats or array lengths.
+  private def replayable(w: WithCTE): Boolean = {
+    def fixed(e: Expression): Boolean = e.isInstanceOf[Literal]
+    def builtin(e: Expression): Boolean = e match {
+      case c: Cast => c.evalMode != EvalMode.ANSI
+      case s: Sum  => SparkCommandCompat.nullableSumOverflow(s)
+      case r: RLike =>
+        fixed(r.right) && scala.util.Try(java.util.regex.Pattern.compile(r.right.eval().toString)).isSuccess
+      case f: DateFormatClass  => fixed(f.right)
+      case f: ParseToTimestamp => f.children.drop(1).forall(fixed)
+      case f: ParseToDate      => f.children.drop(1).forall(fixed)
+      case f: Encode           => f.children.drop(1).forall(fixed)
+      case f: Sequence         => f.children.size == 2
+      case _: AttributeReference | _: Literal | _: Alias | _: Count | _: Min | _: Max | _: AggregateExpression |
+          _: CaseWhen | _: If | _: Coalesce | _: And | _: Or | _: Not | _: IsNull | _: IsNotNull | _: BinaryComparison |
+          _: In | _: CreateNamedStruct | _: GetStructField | _: Length | _: Greatest | _: Least | _: Add | _: Subtract |
+          _: Multiply | _: UnaryMinus | _: DateDiff | _: AddMonths | _: DateSub | _: DateAdd | _: TimeAdd | _: Md5 |
+          _: XxHash64 | _: RowNumber | _: Rank | _: DenseRank | _: Lead | _: Lag | _: WindowExpression |
+          _: WindowSpecDefinition | _: SpecifiedWindowFrame | CurrentRow | UnboundedPreceding | UnboundedFollowing |
+          _: SortOrder | _: ArrayTransform | _: LambdaFunction | _: NamedLambdaVariable | _: Explode | _: Exists |
+          _: OuterReference =>
+        true
+      case _ => false
+    }
+    def known(p: LogicalPlan): Boolean = p match {
+      case l: LogicalRelation =>
+        l.relation match {
+          case f: HadoopFsRelation => f.fileFormat.isInstanceOf[DeltaParquetFileFormat]
+          case _                   => false
+        }
+      case r: DataSourceV2Relation => r.table.isInstanceOf[DeltaTableV2]
+      case _: WithCTE | _: CTERelationDef | _: CTERelationRef | _: Aggregate | _: Join | _: Filter | _: Project |
+          _: Window | _: Union | _: Distinct | _: Deduplicate | _: SubqueryAlias | _: View | _: LocalRelation |
+          _: OneRowRelation | _: Range | _: Generate =>
+        true
+      case _ => false
+    }
+    w.collectWithSubqueries {
+      case p if !known(p) || p.expressions.exists(_.exists(e => !builtin(e))) => p
+    }.isEmpty
+  }
+
+  @scala.annotation.tailrec
+  private def rowDomainError(e: Throwable): Boolean = e match {
+    case s: SparkThrowable if Option(s.getSqlState).exists(_.startsWith("22"))              => true
+    case _: ArithmeticException | _: java.time.DateTimeException | _: NumberFormatException => true
+    case _ if e.getCause != null && (e.getCause ne e) => rowDomainError(e.getCause)
+    case _                                            => false
+  }
+
+  @scala.annotation.tailrec
+  private def share(
+      spark: SparkSession,
+      w: WithCTE,
+      chosen: Set[Long],
+      staged: mutable.Buffer[RDD[InternalRow]],
+      legacy: Boolean
+  ): LogicalPlan = {
     if (chosen.isEmpty) return w
     val output = w.cteDefs.map(d => d.id -> d.output).toMap
+    val total  = unconditional(w)
     // Per chosen definition, the filter at each of its references: None where a reference can use every row.
     val sites = mutable.Map.empty[Long, List[Option[Expression]]].withDefaultValue(Nil)
     // Per chosen definition, the positions of the columns some reference reads.
-    val columns = mutable.Map.empty[Long, Set[Int]].withDefaultValue(Set.empty)
+    val columns      = mutable.Map.empty[Long, Set[Int]].withDefaultValue(Set.empty)
+    val incompatible = mutable.Set.empty[Long]
     def restrict(d: CTERelationDef): LogicalPlan =
       if (sites(d.id).exists(_.isEmpty)) d.child
       else sites(d.id).flatten.reduceOption(Or).fold(d.child)(Filter(_, d.child))
@@ -127,8 +243,11 @@ private[spark] object SharedCtes extends PredicateHelper {
         case s @ (_: Union | _: SetOperation) => s.children.flatMap(_.output)
         case _                                => Nil
       })
-      def reads(id: Long, leaf: LogicalRDD): Unit =
-        columns(id) = columns(id) ++ leaf.output.indices.filter(i => read.contains(leaf.output(i)))
+      def reads(id: Long, leaf: LogicalRDD): Unit = {
+        val used = leaf.output.indices.filter(i => read.contains(leaf.output(i))).toSet
+        if (columns.get(id).exists(prior => (prior -- total(id)) != (used -- total(id)))) incompatible += id
+        columns(id) = columns(id) ++ used
+      }
       roots.flatMap(holder).foreach { case (id, leaf) =>
         sites(id) ::= None
         reads(id, leaf)
@@ -153,14 +272,32 @@ private[spark] object SharedCtes extends PredicateHelper {
     } catch {
       case NonFatal(_) => return w
     }
-    val current = mutable.LinkedHashMap.empty[Long, CTERelationDef]
-    w.cteDefs.foreach { d =>
-      current(d.id) =
-        if (chosen(d.id) && sites(d.id).nonEmpty)
-          d.copy(child = stage(spark, restrict(d), d.output, columns(d.id), needed(d.child, current), staged))
-        else d
+    // A column needed at one site can throw on rows selected only by another. Inline that definition and discover
+    // its input demands again, rather than losing their filters or giving up sharing unrelated definitions.
+    if (incompatible.nonEmpty && !legacy) share(spark, w, chosen -- incompatible, staged, legacy = false)
+    else {
+      val start   = staged.size
+      val current = mutable.LinkedHashMap.empty[Long, CTERelationDef]
+      val complete =
+        try {
+          w.cteDefs.foreach { d =>
+            current(d.id) =
+              if (chosen(d.id) && sites(d.id).nonEmpty)
+                d.copy(child = stage(spark, restrict(d), d.output, columns(d.id), needed(d.child, current), staged))
+              else d
+          }
+          true
+        } catch {
+          case NonFatal(e) if legacy && incompatible.nonEmpty && rowDomainError(e) =>
+            logWarning(
+              "A shared legacy SQL projection failed on its wider row set; retrying with the original reader demands."
+            )
+            while (staged.size > start) staged.remove(staged.size - 1).unpersist(blocking = false)
+            false
+        }
+      if (complete) w.copy(cteDefs = current.values.toSeq)
+      else share(spark, w, chosen -- incompatible, staged, legacy = false)
     }
-    w.copy(cteDefs = current.values.toSeq)
   }
 
   // The conjuncts of a filter on opaque rows `read` that hold for the definition's own `output` columns.
