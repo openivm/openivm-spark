@@ -9,13 +9,16 @@ import org.openivm.spark.common.DeltaTableVersion
 import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
 private[commands] object PendingCreateReceiptStop {
-  val view                     = "dbo.pcr_required"
-  val options                  = " WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
-  def body(root: Path): String = s"SELECT id FROM ${ColdCreateProof.source(root)}"
-  def ddl(root: Path, options: String = ""): String =
+  val view                                             = "dbo.pcr_required"
+  val options                                          = " WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
+  val arrays                                           = "id, array(1) AS a"
+  def body(root: Path, columns: String = "id"): String = s"SELECT $columns FROM ${ColdCreateProof.source(root)}"
+  def ddl(root: Path, options: String = "", columns: String = "id"): String = {
+    val policy = if (columns == "id") "INCREMENTAL STRICT" else "AUTO"
     s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view " +
-      s"""TBLPROPERTIES ('${MvColumnContract.Property}'='["id"]') REFRESH POLICY INCREMENTAL STRICT AS """ +
-      body(root) + options
+      s"""TBLPROPERTIES ('${MvColumnContract.Property}'='["id"]') REFRESH POLICY $policy AS """ +
+      body(root, columns) + options
+  }
 
   def smallFiles(spark: SparkSession): Unit = {
     spark.conf.set("spark.sql.files.maxRecordsPerFile", "1")
@@ -34,16 +37,30 @@ private[commands] object PendingCreateReceiptStop {
     if (!args.drop(1).contains("append")) smallFiles(spark)
     CreateRecoveryProof.withPublicationHook { (path, promoted) =>
       if (promoted && path.getName == cut) Runtime.getRuntime.halt(73)
-    }(spark.sql(ddl(root, if (args.drop(1).contains("options")) options else "")).collect())
+    }(
+      spark
+        .sql(
+          ddl(root, if (args.drop(1).contains("options")) options else "", if (args.contains("array")) arrays else "id")
+        )
+        .collect()
+    )
     throw new IllegalStateException(s"Expected driver loss before constrained commit $cut")
   }
 }
 
 class PendingCreateReceiptSpec extends ColdCreateProofFixture {
   it("fills a cold declared generation from its original cut without removing uncommitted Parquet") {
+    fills("id")
+  }
+
+  it("fills a cold declared generation with an array column the query never makes null") {
+    fills(PendingCreateReceiptStop.arrays, "array")
+  }
+
+  private def fills(columns: String, mode: String*): Unit = {
     import PendingCreateReceiptStop._
     val directory = root("pending-receipt")
-    stopDriver(directory, "org.openivm.spark.commands.PendingCreateReceiptStop")
+    stopDriver(directory, "org.openivm.spark.commands.PendingCreateReceiptStop", mode: _*)
     StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
     session(directory, 1) { spark =>
       FabricLakehouseCatalog.alias(spark, "dbo", Files.readString(directory.resolve("database")))
@@ -60,7 +77,7 @@ class PendingCreateReceiptSpec extends ColdCreateProofFixture {
       spark.sql(s"CREATE TABLE $view USING DELTA LOCATION '$path'")
       spark.sql(s"INSERT INTO ${ColdCreateProof.source(directory)} VALUES (8)")
       smallFiles(spark)
-      spark.sql(ddl(directory)).collect()
+      spark.sql(ddl(directory, columns = columns)).collect()
       val filled = DeltaTableVersion.requireSnapshot(spark, path)
       filled.metadata.id shouldBe old.metadata.id
       filled.version shouldBe 1L
@@ -69,9 +86,9 @@ class PendingCreateReceiptSpec extends ColdCreateProofFixture {
         fs.exists(file) shouldBe true
         filled.allFiles.filter(s"path = '${file.getName}'").isEmpty shouldBe true
       }
-      sameBag(spark.table(view), spark.sql("SELECT 7 AS id UNION ALL SELECT 7"))
+      sameBag(spark.table(view), spark.sql(s"SELECT $columns FROM VALUES (7),(7) AS t(id)"))
       spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
-      sameBag(spark.table(view), spark.sql(body(directory)))
+      sameBag(spark.table(view), spark.sql(body(directory, columns)))
     }
   }
 

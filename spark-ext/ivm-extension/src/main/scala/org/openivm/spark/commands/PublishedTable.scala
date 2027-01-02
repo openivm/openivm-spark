@@ -14,14 +14,15 @@ import org.apache.spark.sql.delta.{
   OptimisticTransaction,
   Snapshot
 }
-import org.apache.spark.sql.delta.actions.{Action, Metadata}
+import org.apache.spark.sql.delta.actions.{Action, CommitInfo, Metadata}
 import org.apache.spark.sql.delta.clustering.ClusteringMetadataDomain
 import org.apache.spark.sql.delta.schema.SchemaUtils
 import org.apache.spark.sql.delta.skipping.clustering.{ClusteredTableUtils, ClusteringColumn, ClusteringColumnInfo}
 import org.apache.spark.sql.delta.stats.StatisticsCollection
 import org.apache.spark.sql.delta.openivm.DeltaOptionsAccess
-import org.apache.spark.sql.types.{DataType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, StringType, StructField, StructType}
 import org.openivm.spark.common.{
+  DeltaSourceChanges,
   DeltaSourcePolicy,
   DeltaTableVersion,
   FeatureGate,
@@ -55,8 +56,22 @@ private[commands] object PublishedTable {
   private val Owner        = "openivm.publication.generation"
   private val Cut          = "openivm.publication.version"
   val Receipt              = "openivm.publication.commit"
+  private val ExactTextTag = ";text=exact-v1"
   private val Stamp        = "openivm.publication.refreshId"
   private val Original     = "openivm.publication.originalVersion"
+
+  private val TextTags =
+    Set(DeltaSourceChanges.NetPublication, DeltaSourceChanges.WholePublication).map(_ + ExactTextTag)
+
+  private def exactTextAt(log: DeltaLog, receipt: Option[String]): Boolean =
+    receipt.flatMap(v => scala.util.Try(v.toLong).toOption).exists { version =>
+      log.getChanges(version, failOnDataLoss = false).take(1).exists { case (found, actions) =>
+        found == version && actions.exists {
+          case info: CommitInfo => info.userMetadata.exists(TextTags)
+          case _                => false
+        }
+      }
+    }
 
   private def strict(spark: SparkSession): Unit = {
     val conf = spark.sessionState.conf
@@ -148,7 +163,7 @@ private[commands] object PublishedTable {
     val released = meta.properties.contains(Previous)
     require(
       MvCatalog.noneRegistered(spark) { other =>
-        def is(id: String) = MvCatalog.generation(other) == id
+        def is(id: String) = other.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(id)
         def waits          = owner.forall(id => Seq(Prior, RetiredOwner).exists(other.properties.get(_).contains(id)))
         !is(own) && (if (owner.exists(is)) !released else intendsDestination(other, path) && waits)
       },
@@ -571,6 +586,10 @@ private[commands] object PublishedTable {
       val previous = if (attached && !retake) state(Cut).toLong else -1L
       require(previous <= source.version, "Published cut is ahead of the restored view")
       if (!creating || !attached || retake || previous != source.version) {
+        val text          = schema.exists(_.dataType == StringType) && PublishedChanges.comparable(schema)
+        val textCertified = text && exactTextAt(log, state.get(Receipt))
+        // A legacy refresh can leave both raw and normalized copies, so locating a matching delete proves nothing.
+        val reconcileText = text && !textCertified && previous >= 0L && previous < source.version && !rebuild
         val stamp = Map(
           Owner   -> owner,
           Cut     -> source.version.toString,
@@ -615,6 +634,8 @@ private[commands] object PublishedTable {
               exactFeed = retired.nonEmpty || schemaChange
             )
           else if (!attached || rebuild) replace(txn, rows)
+          else if (reconcileText)
+            PublishedChanges.actions(spark, meta, source, -1L, txn, schema, rows, exactFeed = true)
           else PublishedChanges.actions(spark, meta, source, previous, txn, schema, rows)
         OpenIvmStateSync.checkWriter(spark)
         if (!fresh)
@@ -647,8 +668,16 @@ private[commands] object PublishedTable {
           }
           replaceable(spark, meta, head, retired)
         }
-        val version =
-          txn.commit(actions, DeltaOperations.Write(SaveMode.Overwrite, Some(txn.metadata.partitionColumns)))
+        val net =
+          first || fresh || !rewriteSchema && PublishedChanges.comparable(schema) && (retake || attached && !rebuild)
+        val wrote     = if (net) DeltaSourceChanges.NetPublication else DeltaSourceChanges.WholePublication
+        val exactText = text && (fresh || textCertified || reconcileText)
+        val operation = DeltaOperations.Write(
+          SaveMode.Overwrite,
+          Some(txn.metadata.partitionColumns),
+          userMetadata = Some(wrote + (if (exactText) ExactTextTag else ""))
+        )
+        val version = txn.commit(actions, operation)
         CommandConcurrencyInjection.publicationCommit(committed = true)
         require(version == head.version + 1L, "Publication version changed during commit")
         spark.catalog.refreshByPath(path)

@@ -7075,11 +7075,10 @@ case class CreateMaterializedViewCommand(
                 "Cannot replay the original declared CREATE load"
               )
               require(cut.versions == originalCut.versions, "Declared CREATE input cursor changed")
-              val rows = cut.initialRows(spark, plan)
+              val rows                        = cut.initialRows(spark, plan)
+              def columns(schema: StructType) = schema.fields.toSeq.map(f => f.name -> f.dataType)
               require(
-                rows.schema.fields
-                  .map(f => f.name -> f.dataType)
-                  .toSeq == t.schema.fields.map(f => f.name -> f.dataType).toSeq &&
+                ClockedCdf.sameColumns(columns(t.schema), columns(rows.schema)) &&
                   rows.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
                 "Cannot replay declared CREATE from changed or cached inputs"
               )
@@ -7583,7 +7582,9 @@ case class CreateMaterializedViewCommand(
     def pendingPublication(receipt: CreateCommitReceipt): Boolean =
       receipt.commits.size == 1 &&
         CreatePublicationLedger.pending(spark, name, dataLocation, receipt.tableId, receipt.commits.head) &&
-        MvCatalog.noneRegistered(spark)(other => MvCatalog.generation(other) == receipt.tableId) &&
+        MvCatalog.noneRegistered(spark)(other =>
+          other.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(receipt.tableId)
+        ) &&
         unclaimedCreateData(
           spark,
           name,
@@ -12095,7 +12096,7 @@ case class RefreshMaterializedViewCommand(
           held,
           inputCut -- held.keySet
         )
-        new ExactTextCdf.Cut(meta, captured)
+        new ExactTextCdf.Cut(meta, captured, refreshStartHeads.head(meta.location))
       }
       // The stored rows of the recorded version, read where proven maintenance kept them after log cleanup (#315).
       lazy val textTargetVersion = MvStateLag.readVersion(meta, refreshStartHeads.head(meta.location))
@@ -12651,8 +12652,10 @@ case class RefreshMaterializedViewCommand(
             source -> (if (rewrittenHistory.contains(source)) "source_identity_changed (source_history_changed)"
                        else s"source_identity_changed (${identityChange(source)})")
           }
-      // A view that rebuilds from current snapshots needs no proof of its rows at a cut whose history is gone (#413).
-      if ((provesTextCut || exactDecimals && provesCut) && lostHistory.isEmpty) proveTextCut(cdfChangeBatches)
+      // A view that rebuilds from current snapshots, as one without recorded settings does, needs no proof of its rows
+      // at the cut it leaves, whose history can be gone (#413).
+      if ((provesTextCut && !sqlSettingsChanged || exactDecimals && provesCut) && lostHistory.isEmpty)
+        proveTextCut(cdfChangeBatches)
       val cdfRebaselineReasons: Map[String, String] = storedRowsChanged ++ unreadableCut ++ lostHistory
       def refuseLostHistory(input: String, error: Throwable): Nothing = {
         decisionReason = Some("cdf_rebaseline")
@@ -25100,7 +25103,9 @@ case class DropMaterializedViewCommand(
           spark,
           meta,
           restrict = !allowCascade,
-          listed = views => listings :+= generations(views)
+          listed = views =>
+            listings :+= generations(views) ++
+              StreamingDependencyCatalog.targets(spark).map(t => (t.identity, "", Option(t.deltaTableId)))
         )
 
       def changedDependencies(): Nothing = {
@@ -25131,7 +25136,11 @@ case class DropMaterializedViewCommand(
             // A first plan that failed names no readers. Only those it listed may be dropped.
             val known = if (listings.size > 1) listings.head else Set.empty[(String, String, Option[String])]
             val later = (listings.last -- known).map(_._1)
-            if (next.descendants.exists(t => later(t.identity))) changedDependencies()
+            if (
+              next.descendants.exists { t =>
+                if (t.kind == "streaming") !known((t.identity, "", Option(t.deltaTableId))) else later(t.identity)
+              }
+            ) changedDependencies()
             next
           }
         }
@@ -25222,14 +25231,13 @@ case class DropMaterializedViewCommand(
             case None if retainedRemoval.nonEmpty =>
               outcome = "drop_unpublished_retained_input"
               retainedRemoval.get
-            case None if allowCascade && !MvCatalog.relationExists(spark, sqlIdent(name)) && candidate.forall {
+            case None if allowCascade && !MvCatalog.relationExists(spark, sqlIdent(name)) && candidate.exists {
                   case (meta, _, _) =>
                     val path = new Path(meta.location)
                     !path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path) &&
                     (!meta.usesBackingDataTable || !MvCatalog.relationExists(spark, sqlIdent(dataTableId(name))))
                 } =>
               outcome = "drop_missing_ignored"
-              if (ifExists && candidate.isEmpty) reclaimMissing()
               OpenIvmStateSync.retryDropBackup(spark)
             case None if ifExists =>
               outcome = "drop_missing_ignored"

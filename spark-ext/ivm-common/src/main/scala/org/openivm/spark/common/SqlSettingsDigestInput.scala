@@ -1,6 +1,7 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.CatalystTypeConverters
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{ApplyFunctionExpression, Expression, SparkVersion}
 import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
@@ -249,14 +250,21 @@ private[spark] object SqlSettingsDigestInput {
   // Recorded only when turned off: digests of this format were taken before it counted.
   private val SecondOffsets = "spark.sql.files.supportSecondOffsetFormat"
 
-  /** The exact Spark version, for `plans` that read it: a patch release changes their rows. */
-  def readVersion(spark: SparkSession, plans: Seq[LogicalPlan]): Map[String, String] =
+  /** The exact Spark version, for `plans` that read it: a patch release changes their rows. Spark 3.5 evaluates VALUES
+    * as it analyzes them, which leaves only the version's text.
+    */
+  def readVersion(spark: SparkSession, plans: Seq[LogicalPlan]): Map[String, String] = {
+    lazy val release = """^\d+\.\d+\.\d+""".r.findFirstIn(spark.version).getOrElse(spark.version)
     if (
       plans.exists(_.collectWithSubqueries {
         case node if node.expressions.exists(_.exists(_.isInstanceOf[SparkVersion])) => node
+        case values: LocalRelation
+            if values.data.exists(CatalystTypeConverters.convertToScala(_, values.schema).toString.contains(release)) =>
+          values
       }.nonEmpty)
     ) Map("spark.sql.version()" -> spark.version)
     else Map.empty
+  }
 
   /** Named semantic keys use effective values; catalog options remain scoped to the query's inputs. */
   def semantic(spark: SparkSession, ignored: Set[String] = Set.empty): Map[String, String] = {

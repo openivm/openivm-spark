@@ -7,8 +7,16 @@ import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 import org.apache.spark.sql.SaveMode
 import org.apache.spark.sql.delta.{DeltaOperations, OptimisticTransaction, Snapshot}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode}
+import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile}
+import org.openivm.spark.common.{
+  DeltaCommitClassifier,
+  DeltaSourceChanges,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  MvMetadata,
+  RefreshTypeCode
+}
 import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBRegistry, RocksDBCodec}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -232,6 +240,10 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
       )(sql(reclaim))
     }.getMessage should include("stop reclaim")
     refusesSecondPublisher("pubclaim_second", out, next)
+    // An unrelated view that an earlier build registered without its table's ID doesn't keep others from publishing.
+    sql("CREATE MATERIALIZED VIEW pubclaim_legacy AS SELECT k FROM pubclaim_src")
+    val legacy = meta("pubclaim_legacy")
+    MvCatalog.upsert(spark, legacy.copy(properties = legacy.properties - MvMetadata.TargetDeltaTableIdKey))
     sql(reclaim)
     assertMvCorrect(out, next)
   }
@@ -335,6 +347,59 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
       "SELECT * FROM VALUES (1,'EFBFBD','delete'),(2,'6F6C64','delete')," +
         "(1,'6E6577','insert'),(2,'6E6577','insert') AS t(k,v,kind)"
     )
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
+  }
+
+  it("rewrites published files with grouping columns disabled") {
+    val out   = "pub_nogroup_out"
+    val view  = "pub_nogroup_mv"
+    val query = "SELECT k FROM pub_nogroup_src"
+    sql("CREATE TABLE pub_nogroup_src (k INT) USING DELTA")
+    sql("INSERT INTO pub_nogroup_src VALUES (1),(2)")
+    // Delta's own DELETE needs the grouping columns to write a deletion vector.
+    val settings =
+      Map("spark.sql.retainGroupColumns" -> "false", DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key -> "false")
+    MvCommandHelper.withSessionConf(spark, settings) {
+      sql(publish(view, out, query))
+      sql(s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableDeletionVectors'='false')")
+      sql("DELETE FROM pub_nogroup_src WHERE k=1")
+      refreshMv(view)
+    }
+    assertMvCorrect(out, query)
+  }
+
+  it("reconciles mixed raw and normalized copies before a legacy text delete") {
+    val out   = "pub_mixed_text_out"
+    val view  = "pub_mixed_text_mv"
+    val query = "SELECT v FROM pub_mixed_text_src"
+    sql(s"CREATE TABLE pub_mixed_text_src (k INT,v STRING) USING DELTA TBLPROPERTIES ($cdfTblProps)")
+    sql("INSERT INTO pub_mixed_text_src VALUES (1,CAST(X'80' AS STRING)),(2,CAST(X'80' AS STRING))")
+    sql(publish(view, out, query))
+    sql(
+      s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true','delta.enableDeletionVectors'='false')"
+    )
+    val start  = head(out)
+    val txn    = new OptimisticTransaction(start.deltaLog, None, start)
+    val legacy = sql("SELECT * FROM VALUES (CAST(X'80' AS STRING)),(CAST(X'EFBFBD' AS STRING)) AS t(v)")
+    txn.updateMetadata(
+      start.metadata.copy(configuration =
+        start.metadata.configuration.updated("openivm.publication.commit", (start.version + 1L).toString)
+      )
+    )
+    txn.commit(PublishedTable.replace(txn, legacy), DeltaOperations.Write(SaveMode.Overwrite))
+    sql("DELETE FROM pub_mixed_text_src WHERE k=1")
+    refreshMv(view)
+    assertMvCorrect(out, query)
+    val after = head(out)
+    after.metadata.configuration.keySet shouldBe start.metadata.configuration.keySet
+    after.deltaLog.getChanges(after.version, failOnDataLoss = true).next()._2.collectFirst { case info: CommitInfo =>
+      info.userMetadata.exists(_.endsWith(";text=exact-v1"))
+    } shouldBe Some(true)
+    val actual = sql(
+      s"SELECT hex(CAST(v AS BINARY)),_change_type FROM table_changes('$out',${after.version},${after.version})"
+    )
+    val expected = sql("SELECT * FROM VALUES ('EFBFBD','delete') AS t(v,kind)")
     actual.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(actual).count() shouldBe 0L
   }
@@ -615,6 +680,48 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     consume(s"$seed,$added")
   }
 
+  Seq("full", "array", "handoff", "net").foreach { kind =>
+    it(s"restarts a skip-listed reader only at a publication that wrote every row again ($kind)") {
+      val (src, out, view) = (s"pubskip_${kind}_src", s"pubskip_${kind}_out", s"pubskip_${kind}_mv")
+      val column           = if (kind == "array") "array(k) AS a" else "k AS a"
+      sql(s"CREATE TABLE $src USING DELTA AS SELECT k, $column FROM VALUES (1),(2),(3) AS t(k)")
+      def query(filter: String) = s"SELECT k, a FROM $src WHERE $filter"
+      sql(publish(view, out, query("k<>3")))
+      val files = head(out).numOfFiles
+      sql(
+        s"CREATE MATERIALIZED VIEW pubskip_${kind}_reader REFRESH POLICY INCREMENTAL STRICT AS " +
+          s"SELECT k FROM $out WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+      )
+      def reads(rows: String): Unit = {
+        refreshMv(s"pubskip_${kind}_reader")
+        assertMvCorrect(s"pubskip_${kind}_reader", s"SELECT * FROM VALUES $rows AS t(k)")
+      }
+      kind match {
+        case "full" =>
+          sql(s"INSERT INTO $src VALUES (4,4)")
+          sql(s"REFRESH MATERIALIZED VIEW $view FULL")
+          reads("(1),(2),(4)")
+        case "array" =>
+          sql(s"INSERT INTO $src VALUES (4,array(4))")
+          refreshMv(view)
+          reads("(1),(2),(4)")
+        case "handoff" =>
+          val owner = head(out).metadata.configuration("openivm.publication.generation")
+          sql(publish(s"${view}_next", out, query("k>1"), s",'openivm.publish.previous'='$owner@${guard(out)}'"))
+          reads("(2),(3)")
+        case _ =>
+          files shouldBe 1L
+          sql(s"UPDATE $src SET k=9 WHERE k=2")
+          refreshMv(view)
+          assertMvCorrect(out, query("k<>3"))
+          reads("(1),(2)")
+          sql(s"INSERT INTO $src VALUES (4,4)")
+          refreshMv(view)
+          reads("(1),(2),(4)")
+      }
+    }
+  }
+
   it("#177 fences an independent writer before advancing the publisher") {
     sql("CREATE TABLE pub177_racesrc(k INT) USING DELTA")
     sql("INSERT INTO pub177_racesrc VALUES (1)")
@@ -686,10 +793,12 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
   }
 
   it("evolves schema on retired-owner reclaim, preserving exact changes for compatible columns") {
-    val input   = "pub_add_src"
-    val out     = "pub_add_out"
-    val view    = "pub_add_mv"
-    val reader  = "pub_add_reader"
+    val input  = "pub_add_src"
+    val out    = "pub_add_out"
+    val view   = "pub_add_mv"
+    val reader = "pub_add_reader"
+    def publication =
+      DeltaCommitClassifier.marker(sql(s"DESCRIBE HISTORY $out LIMIT 1").head().getAs[String]("userMetadata"))
     val replace = ",'openivm.publish.replace'='true'"
     val hash    = "0123456789abcdef0123456789abcdef"
     sql(s"CREATE TABLE $input USING DELTA AS SELECT * FROM VALUES (1,10),(2,20),(2,20) AS t(k,v)")
@@ -720,6 +829,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     after.metadata.id shouldBe before.metadata.id
     spark.table(out).schema.fieldNames.toSeq shouldBe Seq("k", "extra", "v")
     after.schema("extra").nullable shouldBe true
+    publication shouldBe DeltaSourceChanges.NetPublication
     assertMvCorrect(out, next)
     sql(s"SELECT k,extra,v,_change_type FROM table_changes('$out', ${after.version})")
       .createOrReplaceTempView("pub_add_feed")
@@ -740,6 +850,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     layout.metadata.id shouldBe after.metadata.id
     layout.version shouldBe after.version + 1L
     layout.allFiles.collect().toSet shouldBe after.allFiles.collect().toSet
+    publication shouldBe DeltaSourceChanges.NetPublication
     spark.table(out).schema.fieldNames.toSeq shouldBe Seq("v", "extra", "k")
     sql(s"SELECT * FROM table_changes('$out', ${layout.version})").count() shouldBe 0L
     assertMvCorrect(out, reordered)
@@ -761,6 +872,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     replaced.schema.fields.map(f => f.name -> f.dataType.sql).toSeq shouldBe Seq("k" -> "INT", "v" -> "BIGINT")
     replaced.metadata.configuration("delta.dataSkippingStatsColumns") shouldBe "v"
     replaced.metadata.configuration("retained.label") shouldBe "test"
+    publication shouldBe DeltaSourceChanges.WholePublication
     assertMvCorrect(out, changed)
   }
 
