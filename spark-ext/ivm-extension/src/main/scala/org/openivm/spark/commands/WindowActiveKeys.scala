@@ -979,8 +979,13 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         keys.columns.toSeq,
         among
       ) + retained
-      MvCommandHelper.withSessionConf(spark, sizing) {
-        spark.sql(merge).collect()
+      // The MERGE computes its source and joins it to the view: plan its shuffles for what both read.
+      val read = ShuffleSizing.inputBytes(rows.queryExecution.analyzed) +
+        ShuffleSizing.inputBytes(spark.table(target).queryExecution.analyzed)
+      ShuffleSizing.withSized(spark, read) {
+        MvCommandHelper.withSessionConf(spark, sizing) {
+          spark.sql(merge).collect()
+        }
       }
     } finally {
       spark.catalog.dropTempView(current)
