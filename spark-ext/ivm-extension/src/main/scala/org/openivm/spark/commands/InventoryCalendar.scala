@@ -23,7 +23,7 @@ private[commands] object InventoryCalendar {
     term.transformUp { case a: Attribute if mapping.contains(a) => mapping(a) }
   }
 
-  private def daily(g: Generate): Sequence = {
+  def daily(g: Generate): Sequence = {
     require(!g.outer && g.generatorOutput.size == 1 && g.generatorOutput.head.dataType == DateType)
     g.generator match {
       case Explode(seq: Sequence) if seq.start.dataType == DateType && seq.stop.dataType == DateType =>
@@ -39,7 +39,7 @@ private[commands] object InventoryCalendar {
 
   // Trace the interval start through projections and row-preserving windows.
   // Never cross a join that can introduce rows outside the aggregate's input.
-  private def trace(term: Expression, plan: LogicalPlan, stop: LogicalPlan): Expression = {
+  def trace(term: Expression, plan: LogicalPlan, stop: LogicalPlan): Expression = {
     require(term.references.subsetOf(plan.outputSet))
     if (plan eq stop) term
     else
@@ -51,7 +51,15 @@ private[commands] object InventoryCalendar {
       }
   }
 
-  def local(query: LogicalPlan, scalar: Join, calendar: Join, previous: Instant, at: Instant): Option[LogicalPlan] =
+  /** `query` without its calendar. With `sameDay`, only while the calendar ends on the day it ended at `previous`. */
+  def local(
+      query: LogicalPlan,
+      scalar: Join,
+      calendar: Join,
+      previous: Instant,
+      at: Instant,
+      sameDay: Boolean = true
+  ): Option[LogicalPlan] =
     Try {
       require(calendar.joinType == Inner && scalar.joinType == Cross && scalar.condition.isEmpty)
       val EqualTo(day: Attribute, point: Attribute) = calendar.condition.get: @unchecked
@@ -119,7 +127,7 @@ private[commands] object InventoryCalendar {
           term.eval()
         }
         val d = eval(at)
-        require(d != null && d == eval(previous))
+        require(d != null && (!sameDay || d == eval(previous)))
         Literal.create(d, DateType)
       }
       val last  = date(right.stop, hi)

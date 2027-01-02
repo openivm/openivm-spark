@@ -594,7 +594,7 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     // Drive the same typed update across explicit instants without sleeping or
     // changing the session clock. No source commits occur during this sequence.
     val schemas = metadata.sourceTables.map(t => t -> spark.table(t).schema).toMap
-    def move(meta: MvMetadata, to: Instant, local: Boolean = false): MvMetadata = {
+    def move(meta: MvMetadata, to: Instant, step: String = "clocked_window_partition"): MvMetadata = {
       val name     = MvCommandHelper.metaName(meta.name)
       val analyzed = sql(meta.querySql).queryExecution.analyzed
       val program  = ClockedCdf.prepare(spark, meta.querySql, analyzed, meta.sourceTables, to).get
@@ -602,16 +602,17 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
         .refresh(spark, meta, schemas, Nil, Map.empty, insertOnly = false)
         .collect { case u: ClockedCdf.Update => u }
         .get
-      update.step shouldBe (if (local) "clocked_window_local_calendar" else "clocked_window_partition")
+      update.step shouldBe step
       CommandLocalState.withDmlBypass(update.write())
       val reference = meta.querySql.replace("current_timestamp()", s"timestamp_seconds(${to.getEpochSecond})")
       assertMvCorrect(name, reference)
       meta.copy(lastVersion = mvDataVersion(name), properties = meta.properties ++ program.state)
     }
-    val morning  = move(metadata, future.atTime(11, 0).toInstant(ZoneOffset.UTC))
-    val noon     = move(morning, future.atTime(12, 0).toInstant(ZoneOffset.UTC), local = true)
-    val midnight = move(noon, future.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC))
-    move(midnight, future.atTime(11, 59).toInstant(ZoneOffset.UTC))
+    val days     = "clocked_window_days"
+    val morning  = move(metadata, future.atTime(11, 0).toInstant(ZoneOffset.UTC), days)
+    val noon     = move(morning, future.atTime(12, 0).toInstant(ZoneOffset.UTC), days)
+    val midnight = move(noon, future.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC), days)
+    move(midnight, future.atTime(11, 59).toInstant(ZoneOffset.UTC), days)
 
     // Neither a sparse calendar nor one starting after the first event
     // permits removal of the calendar join, even within the same day.

@@ -1,14 +1,15 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.{CollapseProject, InlineCTE}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{StringType, TimestampType}
-import org.openivm.spark.common.RefreshTypeCode
+import org.apache.spark.sql.types.{DateType, StringType, TimestampType}
+import org.openivm.spark.common.{DeltaTableVersion, RefreshTypeCode}
 
 import java.time.Instant
 import scala.util.Try
@@ -21,6 +22,8 @@ import scala.util.Try
   * remaining rows, including their multiplicities, survive unchanged.
   */
 private[commands] object InventorySnapshot extends PredicateHelper {
+  private val RecentDays = 7
+
   private def strip(e: Expression): Expression = e match {
     case a: Alias => a.child
     case _        => e
@@ -37,7 +40,7 @@ private[commands] object InventorySnapshot extends PredicateHelper {
 
   // Follow an expression down the preserved side only. A generated date or
   // a nullable lookup payload cannot serve as the window replacement key.
-  private def lineage(path: Seq[LogicalPlan], e: Expression): Seq[Expression] = {
+  def lineage(path: Seq[LogicalPlan], e: Expression): Seq[Expression] = {
     val terms = path.scanLeft(e) {
       case (expr, p: Project) => substitute(expr, p.output, p.projectList.map(strip))
       case (expr, _)          => expr
@@ -198,7 +201,7 @@ private[commands] object InventorySnapshot extends PredicateHelper {
 
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = {
       if (input.reconcileOwners) return Some(input.reconcile(this, Seq(name)))
-      val local = for {
+      def local(sameDay: Boolean): Option[Snapshot] = for {
         scalar <- scalars.headOption if scalars.size == 1
         // A second time-dependent lookup can reuse these same bounds.
         // Keep the shared aggregate in that case.
@@ -209,16 +212,33 @@ private[commands] object InventorySnapshot extends PredicateHelper {
           path.last.asInstanceOf[Join],
           path(grid.index).asInstanceOf[Join],
           input.previous,
-          at
+          at,
+          sameDay
         )
         fast <- InventorySnapshot.plan(input.spark, rewritten, input.meta.sourceTables, at).collect {
           case s: Snapshot if s.scalars.isEmpty => s
         }
-      } yield input.prepared("clocked_window_local_calendar", () => fast.prepare(input))
-      local.orElse(Some(input.prepared(reason, () => prepare(input))))
+      } yield fast
+      val conf = input.spark.sessionState.conf
+      val byDay =
+        // Days this does not rewrite keep their stored rows, and the others are compared with a second evaluation.
+        if (
+          !input.regional || input.originalTables.nonEmpty || input.agedPrior.nonEmpty ||
+          !RepairLimit.repeatable(input.meta, query) || !RecomputeDiff.supports(query.schema) ||
+          conf.parquetOutputTimestampType == SQLConf.ParquetOutputTimestampType.TIMESTAMP_MILLIS
+        ) None
+        else
+          for {
+            fast <- local(sameDay = false)
+            path = Iterator.iterate(fast.query)(_.children.head).take(fast.keys.size).toVector
+            days <- InventoryDays.prove(path, fast.window, conf.sessionLocalTimeZone)
+          } yield input.prepared("clocked_window_days", () => fast.prepare(input, Some(days)))
+      byDay
+        .orElse(local(sameDay = true).map(s => input.prepared("clocked_window_local_calendar", () => s.prepare(input))))
+        .orElse(Some(input.prepared(reason, () => prepare(input))))
     }
 
-    private def prepare(input: ClockedCdf.Inputs): () => Unit = {
+    private def prepare(input: ClockedCdf.Inputs, days: Option[InventoryDays.Proof] = None): () => Unit = {
       val spark                           = input.spark
       def rows(p: LogicalPlan): DataFrame = StreamingDatasetAccess.ofRows(spark, p)
       def path(p: LogicalPlan)            = Iterator.iterate(p)(_.children.head).take(keys.size).toVector
@@ -255,14 +275,13 @@ private[commands] object InventorySnapshot extends PredicateHelper {
       def condition(time: Instant)                                  = predicate.transformDown(atTime(time))
       // A stable row moves into or out of the window only when it crosses
       // the live cutoff. Both CDF images cover all other membership changes.
-      val moved    = Not(EqualNullSafe(condition(at), condition(input.previous)))
-      val boundary = projected(Filter(moved, current.last), keys.last)
+      val moved = Not(EqualNullSafe(condition(at), condition(input.previous)))
       val direct = input.batches.filter(_.baseTable == source).map { batch =>
         val changes = input.read(batch).queryExecution.analyzed
-        val cols =
+        changes ->
           current.last.output.map(a => changes.output.find(b => b.name == a.name && b.dataType == a.dataType).get)
-        projected(changes, substitute(keys.last, current.last.output, cols))
       }
+      val events = (Filter(moved, current.last) -> current.last.output) +: direct
       // A scalar bound can change a retained interval, e.g. on day rollover.
       // Compare only the expressions that consume the bound for each left row.
       val bounds = scalars.map { scalar =>
@@ -297,8 +316,42 @@ private[commands] object InventorySnapshot extends PredicateHelper {
           Some(projected(matched, keys(lookup.owner)))
         }
       }
-      val affected = (direct ++ bounds ++ affectedLookups).foldLeft(boundary)(_ union _).distinct()
-      val w        = current(window).asInstanceOf[Window]
+      val w = current(window).asInstanceOf[Window]
+      def owned(selection: LogicalPlan): LogicalPlan =
+        Join(w.child, selection, LeftSemi, Some(EqualNullSafe(keys(window), selection.output.head)), JoinHint.NONE)
+      for (proof <- days) return () => {
+        // Older events than these are repaired by their partitions, so that one of them does not widen the days.
+        val recent = proof.dayOf(Seq(at, input.previous).min) - InventorySnapshot.RecentDays
+        def dayIn(columns: Seq[Attribute]) =
+          Cast(substitute(proof.sourceTime, current.last.output, columns), DateType, Some(proof.zone.getId))
+        val Row(first, older) = events
+          .map { case (plan, columns) => rows(Project(Seq(Alias(dayIn(columns), "on_day")()), plan)) }
+          .reduce(_ union _)
+          .selectExpr("datediff(on_day, DATE '1970-01-01') AS day")
+          .selectExpr(s"min(CASE WHEN day >= $recent THEN day END)", s"coalesce(max(day < $recent), false)")
+          .head(): @unchecked
+        val (from, to) = (Seq(at, input.previous).map(proof.dayOf).min, Seq(at, input.previous).map(proof.dayOf).max)
+        // The calendar's end decides only the days after the earlier of the two ends.
+        val floor = (Option(first).map(_.asInstanceOf[Int]).toSeq ++ (if (from < to) Seq(from + 1) else Nil))
+          .reduceOption(_ min _)
+        val late =
+          if (!older.asInstanceOf[Boolean]) Nil
+          else
+            events.map { case (plan, columns) =>
+              projected(
+                Filter(LessThan(dayIn(columns), Literal(recent, DateType)), plan),
+                substitute(keys.last, current.last.output, columns)
+              )
+            }
+        val partitions = (late ++ affectedLookups).reduceOption(_ union _).map(_.distinct())
+        val staged =
+          partitions.map(p => StreamingDatasetAccess.fromInternalRows(spark, p.queryExecution.toRdd, p.schema).persist())
+        try writeDays(input, proof, current.head, w, owned, floor, to, staged.filterNot(_.isEmpty))
+        finally staged.foreach(_.unpersist())
+      }
+      val affected =
+        (events.map { case (plan, columns) => projected(plan, substitute(keys.last, current.last.output, columns)) } ++
+          bounds ++ affectedLookups).reduce(_ union _).distinct()
       def restricted(child: LogicalPlan): DataFrame =
         rows(current.head.transformDown { case n if n eq w => w.copy(child = child) })
       // Rebind the target predicate to the proven driving key below the
@@ -312,10 +365,62 @@ private[commands] object InventorySnapshot extends PredicateHelper {
             restricted(Filter(substitute(probe.condition, probe.child.output, Seq(keys(window))), w.child))
           }
         ) { staged =>
-          val selection = staged.queryExecution.analyzed
-          val selected =
-            Join(w.child, selection, LeftSemi, Some(EqualNullSafe(keys(window), selection.output.head)), JoinHint.NONE)
-          restricted(selected)
+          restricted(owned(staged.queryExecution.analyzed))
+        }
+    }
+
+    /** Replaces the days from `floor` on, and the earlier days of the `staged` partitions, by the rows that differ. */
+    private def writeDays(
+        input: ClockedCdf.Inputs,
+        proof: InventoryDays.Proof,
+        root: LogicalPlan,
+        w: Window,
+        owned: LogicalPlan => LogicalPlan,
+        floor: Option[Int],
+        last: Int,
+        staged: Option[DataFrame]
+    ): Unit = {
+      val spark = input.spark
+      val head  = DeltaTableVersion.requireSnapshot(spark, input.meta.location)
+      require(head.version == input.meta.lastVersion, "Inventory target changed before write")
+      val prior = StatementClockProjection.previousRows(spark, input.meta)
+      def computed(events: LogicalPlan, days: Option[Expression]): DataFrame =
+        StreamingDatasetAccess.ofRows(
+          spark,
+          root.transformUp {
+            case n if n eq w => w.copy(child = events)
+            case g: Generate if days.nonEmpty && g.generatorOutput.exists(_.semanticEquals(proof.day)) =>
+              Filter(days.get, g)
+          }
+        )
+      def stored(first: Int, qualifier: String = "") =
+        proof.stored(first, last, head.metadata.partitionColumns, qualifier)
+      val byDay = floor.map { first =>
+        val events =
+          Filter(GreaterThanOrEqual(proof.time, Literal(proof.earliestEvent(first), TimestampType)), w.child)
+        computed(events, Some(GreaterThanOrEqual(proof.day, Literal(first, DateType)))) -> prior.where(stored(first))
+      }
+      val byPartition = staged.map { keys =>
+        val earlier = floor.fold(prior)(first => prior.where(s"NOT coalesce(${stored(first)}, false)"))
+        computed(
+          owned(keys.queryExecution.analyzed),
+          floor.map(first => LessThan(proof.day, Literal(first, DateType)))
+        ) -> earlier.join(keys, earlier(name).eqNullSafe(keys(name)), "left_semi")
+      }
+      input.profile.appendStep(
+        "clocked_window_day_range",
+        s"from=${floor.fold("none")(java.time.LocalDate.ofEpochDay(_).toString)};partitions=${staged.nonEmpty}",
+        0L
+      )
+      for ((fresh, old) <- (byDay ++ byPartition).reduceOption((a, b) => (a._1.union(b._1), a._2.union(b._2))))
+        WindowRankOne.withStagedChanges(RecomputeDiff.changes(input.asStored(fresh), old, prior.schema)) { changed =>
+          RecomputeDiff.write(
+            spark,
+            input.meta.location,
+            changed,
+            prior.schema,
+            targetScope = if (staged.isEmpty) floor.map(stored(_, "v.")) else None
+          )
         }
     }
   }
