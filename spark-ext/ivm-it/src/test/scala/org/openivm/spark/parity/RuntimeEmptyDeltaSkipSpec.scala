@@ -237,6 +237,17 @@ class RuntimeCdfPresenceSpec extends IvmParitySpecBase("runtime-cdf-presence") w
       sql(s"INSERT OVERWRITE $source VALUES $values")
       refreshMv(view)
       assertMvCorrect(view, query)
+      if (differentCount) {
+        val log = DeltaTableVersion.deltaLogOption(spark, source).get
+        val version = log.update().version
+        val actions = log.getChanges(version, failOnDataLoss = true).next()._2
+        java.nio.file.Files.write(
+          java.nio.file.Paths.get("/tmp/golive-tree/cdf-presence-positive-debug.txt"),
+          (actions.map(_.json).mkString("\n") +
+            "\nprofile=" + presenceSteps(view).mkString(",") + "\n")
+            .getBytes(java.nio.charset.StandardCharsets.UTF_8)
+        )
+      }
       presenceSteps(view) shouldBe Seq(if (differentCount) Proof else Scan)
     }
   }
