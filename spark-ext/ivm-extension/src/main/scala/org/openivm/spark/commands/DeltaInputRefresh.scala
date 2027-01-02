@@ -4,9 +4,9 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.Path
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.{DeltaLog, RowId, Snapshot}
 import org.apache.spark.sql.delta.actions.{
@@ -1708,7 +1708,7 @@ private[commands] object DeltaInputRefresh extends Logging {
     val clock   = program.state(ClockedCdf.Property)
     // An input that only deleted rows and appended them again, as an in-place seed reload does, leaves the view's rows
     // as they were when the change rows the view reads cancel exactly, so nothing is written (#459).
-    val netZero =
+    val reloadUnchanged =
       !cut.overwrite && !cut.insertOnly && cut.recoveryReason.isEmpty && cut.replaced.isEmpty && cut.active.nonEmpty &&
         !EvaluationClock.dependsOn(query) && FeatureGate.netZeroReloadSkipEnabled(spark) &&
         cut.active.groupBy(_.baseTable).forall { case (source, batches) =>
@@ -1727,6 +1727,34 @@ private[commands] object DeltaInputRefresh extends Logging {
             }
           }
         }
+    // A subscription bypasses ClockedCdf.refresh. Net its change images before a lookup can nominate
+    // the entire history of a fact. Keep the original cut for retained rows, evidence and cursors.
+    val netted =
+      if (
+        cut.retracting.nonEmpty && sources.size > 1 && !reloadUnchanged && !cut.overwrite &&
+        !cut.projectionOverwrite && !cut.preserveTarget && !cut.reconcileOwners && cut.originalTables.isEmpty &&
+        cut.recoveryReason.isEmpty && cut.replaced.isEmpty && !(fullSample && !skipping) &&
+        Set("digest_key_repair", "membership_key_repair")(program.plan.reason) &&
+        program.plan.unchanged(previous) && !EvaluationClock.dependsOn(query)
+      ) {
+        val columns = CdfNetChangeGrouping.imageColumns(spark, Seq(program.plan.frozen), sources)
+        val images = cut.retracting.iterator.flatMap { name =>
+          for {
+            feed <- cut.feeds.get(name)
+            read <- columns.get(name) if read.nonEmpty
+          } yield name -> ClockedCdf.probeImages(feed, read, profile, Some(staging))
+        }.toMap
+        if (images.nonEmpty) profile.appendStep("change_images_netted", s"inputs=${images.size}", 0L)
+        images
+      } else Map.empty[String, DataFrame]
+    val netZero = reloadUnchanged || (netted.nonEmpty && cut.active.forall { batch =>
+      netted
+        .get(batch.baseTable)
+        .exists(_.queryExecution.analyzed match {
+          case r: LocalRelation => r.data.isEmpty
+          case _                => false
+        })
+    })
     def fullRecompute(cut: DeltaInputs.Cut, step: String = Reset): ClockedCdf.Update = {
       ClockWindow.requireProbesWithinLimit(meta.name, program.plan)
       val (rows, scanned) = program.plan match {
@@ -1777,7 +1805,7 @@ private[commands] object DeltaInputRefresh extends Logging {
           previous,
           cut.pinned,
           cut.active,
-          b => cut.feeds(b.baseTable),
+          b => netted.getOrElse(b.baseTable, cut.feeds(b.baseTable)),
           cut.insertOnly,
           _ => false,
           profile = profile,

@@ -10,7 +10,7 @@ import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{col, coalesce, count, first, instr, lit, max, min, raise_error, sum, when}
 import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
-import org.apache.spark.sql.types.{DataType, LongType, StringType}
+import org.apache.spark.sql.types.{BinaryType, DataType, LongType, StringType}
 import org.openivm.spark.common.DeltaCommitClassifier
 
 import scala.util.control.NonFatal
@@ -117,7 +117,7 @@ private[commands] object NetProjection {
     val fields = names.flatMap(n => rows.schema.fields.find(_.name.toLowerCase(java.util.Locale.ROOT) == n))
     if (
       names.isEmpty || fields.size != names.size ||
-      !fields.forall(f => CdfNetChangeGrouping.supports(f.dataType))
+      !fields.forall(f => f.dataType.isInstanceOf[StringType] || CdfNetChangeGrouping.supports(f.dataType))
     ) rows
     else {
       val net = Iterator
@@ -126,9 +126,15 @@ private[commands] object NetProjection {
         .find(n => !rows.columns.exists(_.equalsIgnoreCase(n)))
         .get
       val rebuilt = fields.collect {
-        case f if f.dataType == StringType => coalesce(instr(col(quote(f.name)), Replacement) > 0, lit(false))
+        case f if f.dataType.isInstanceOf[StringType] =>
+          coalesce(instr(col(quote(f.name)).cast(StringType), Replacement) > 0, lit(false))
       }
-      val balance = sum(weight).over(Window.partitionBy(fields.map(CdfNetChangeGrouping.key): _*))
+      // Collation equality may erase a spelling change the view projects.
+      val keys = fields.map { f =>
+        if (f.dataType.isInstanceOf[StringType] && f.dataType != StringType) col(quote(f.name)).cast(BinaryType)
+        else CdfNetChangeGrouping.key(f)
+      }
+      val balance = sum(weight).over(Window.partitionBy(keys: _*))
       // A tiny local change feed fits in one scan. Put the coalesce below the
       // partitioned sum. Keep arbitrary signed weights on their original plan.
       val input = pack
