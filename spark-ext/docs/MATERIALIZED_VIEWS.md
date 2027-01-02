@@ -3992,7 +3992,9 @@ every input is bounded:
   each group's newest row. The refresh that would take a chain past 8 deltas
   with rows, 32 deltas, or deltas holding a quarter of its whole table's rows
   writes a new whole table instead, and a refresh also keeps every table the
-  kept ones read. Admission measures the whole base, not the latest delta or
+  kept ones read. When refreshes switch back to whole writes, they reclaim
+  the old layers only after no retained generation needs them.
+  Admission measures the whole base, not the latest delta or
   net group growth; missing size metadata keeps whole writes without an eager
   count or scan. Explicit `spark.openivm.refresh.maintainedDeltas.enabled=true`
   or `false` overrides automatic admission (session configuration, then SparkConf).

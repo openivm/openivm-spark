@@ -147,6 +147,31 @@ class AppendStateSummaryDeltaSpec extends IvmParitySpecBase("append-state-summar
     } finally restartSpark(extraSparkConf)
   }
 
+  it("keeps the previous chain during a switch to whole writes and then reclaims it") {
+    sql(s"CREATE TABLE apsd_switch $events USING DELTA")
+    append("apsd_switch", 0L, 120L, "concat('k', CAST(id % 40 AS STRING))")
+    create("apsd_switch_mv", latest(s"apsd_switch $options"))
+    append("apsd_switch", 120L, 121L, "'k1'")
+    summaries(refresh("apsd_switch_mv")) shouldBe Seq("rebuilt:no_state whole")
+    append("apsd_switch", 121L, 122L, "'k2'")
+    summaries(refresh("apsd_switch_mv")) shouldBe Seq("updated delta:1@1")
+    append("apsd_switch", 122L, 123L, "'k3'")
+    summaries(refresh("apsd_switch_mv")) shouldBe Seq("updated delta:1@2")
+
+    spark.conf.set("spark.sql.files.maxPartitionBytes", "128m")
+    try {
+      append("apsd_switch", 123L, 124L, "'k4'")
+      summaries(refresh("apsd_switch_mv")) shouldBe Seq("updated whole")
+      held("apsd_switch_mv").map(_._1) shouldBe Seq('v', 'd', 'd', 'v')
+      assertMvCorrect("apsd_switch_mv", latest("apsd_switch"))
+
+      append("apsd_switch", 124L, 125L, "'k5'")
+      summaries(refresh("apsd_switch_mv")) shouldBe Seq("updated whole")
+      held("apsd_switch_mv").map(_._1) shouldBe Seq('v', 'v')
+      assertMvCorrect("apsd_switch_mv", latest("apsd_switch"))
+    } finally spark.conf.set("spark.sql.files.maxPartitionBytes", "1024")
+  }
+
   it("keeps small summaries whole and honors session overrides ahead of SparkConf") {
     val off = extraSparkConf + (FeatureGate.MaintainedDeltasEnabledKey -> "FaLsE")
     try {
