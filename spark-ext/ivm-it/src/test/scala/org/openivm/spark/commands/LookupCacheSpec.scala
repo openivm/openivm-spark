@@ -5,7 +5,7 @@ import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{FeatureGate, StatementSnapshots}
 
 import java.io.{File, IOException}
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 
 import scala.jdk.CollectionConverters._
 
@@ -113,6 +113,45 @@ class LookupCacheSpec extends LookupCacheTwins("lookup-cache") {
       StatementSnapshots.refreshing(uses = true)(files) shouldBe expected
       StatementSnapshots.refreshing(uses = true)(LookupCacheTwins.withLateListings(files)) shouldBe expected
     } finally spark.conf.unset(FeatureGate.LookupCacheEnabledKey)
+  }
+
+  it("opens the logs of its inputs, and reads their catalog entries, at the same time") {
+    // Each of the first two to arrive waits for the other.
+    final class Meeting {
+      private val arrived = ConcurrentHashMap.newKeySet[String]()
+      private val both    = new CountDownLatch(2)
+      @volatile var met   = false
+      def arrive(name: String): Unit = if (both.getCount > 0 && arrived.add(name)) {
+        both.countDown()
+        if (both.await(10, TimeUnit.SECONDS)) met = true
+      }
+    }
+    val p = "lc_together"
+    create(p)
+    change(p)
+    DeltaLog.clearCache()
+    val (logs, entries) = (new Meeting, new Meeting)
+    spark.conf.set(FeatureGate.LookupCacheEnabledKey, "true")
+    FabricLakehouseCatalog.missWhile(
+      spark,
+      "default",
+      Some { stack =>
+        if (stack.exists(_.getMethodName.contains("registrations"))) entries.arrive(Thread.currentThread().getName)
+        false
+      }
+    )
+    try
+      LookupCacheTwins.seeing { path =>
+        if (path.getName == "_delta_log" && Seq(s"${p}_fact", s"${p}_dim").contains(path.getParent.getName))
+          logs.arrive(path.getParent.getName)
+      }(refresh(p)) shouldBe "incremental_executed"
+    finally {
+      FabricLakehouseCatalog.missWhile(spark, "default", None)
+      spark.conf.unset(FeatureGate.LookupCacheEnabledKey)
+    }
+    logs.met shouldBe true
+    entries.met shouldBe true
+    assertMvCorrect(s"${p}_view", query(p))
   }
 
   it("reads a commit once for every view over its table, and again where a look ahead failed") {
