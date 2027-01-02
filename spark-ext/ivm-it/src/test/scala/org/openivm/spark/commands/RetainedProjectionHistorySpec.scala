@@ -10,7 +10,8 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.execution.{FileSourceScanExec, QueryExecution, SparkPlan}
-import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
+import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.sql.functions.lit
 import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog}
@@ -87,13 +88,15 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
       )
       .toSet
     def capture(plan: SparkPlan): Unit = plan match {
-      case a: AdaptiveSparkPlanExec => capture(a.executedPlan)
+      case a: AdaptiveSparkPlanExec      => capture(a.executedPlan)
+      case stage: QueryStageExec         => capture(stage.plan)
+      case cached: InMemoryTableScanExec => capture(cached.relation.cachedPlan)
       case scan: FileSourceScanExec if scan.relation.location.rootPaths.exists(p => inputPaths(p.toString)) =>
         def metric(name: String): Long = scan.metrics.get(name).fold(0L)(_.value)
         scans.put(scan.id, (metric("numFiles"), metric("filesSize"), metric("numOutputRows")))
       case other => other.children.foreach(capture)
     }
-    def seal(): Unit = {
+    def seal(): Unit = this.synchronized {
       val evidence = json.createObjectNode()
       evidence.put("runtime", spark.version)
       evidence.put("date", date)
