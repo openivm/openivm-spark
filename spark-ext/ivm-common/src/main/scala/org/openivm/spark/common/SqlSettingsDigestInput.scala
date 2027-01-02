@@ -256,7 +256,10 @@ private[spark] object SqlSettingsDigestInput {
     "optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled"       -> "false",
     "optimizer.decorrelateSubqueryPreventConstantHoldingForCountBug.enabled"  -> "true",
     "optimizer.decorrelateUnionOrSetOpUnderLimit.enabled"                     -> "true",
-    "optimizer.metadataOnly"                                                  -> "false"
+    "optimizer.enableJsonExpressionOptimization"                              -> "true",
+    "optimizer.excludedRules"                                                 -> "",
+    "optimizer.metadataOnly"                                                  -> "false",
+    "optimizer.nestedSchemaPruning.enabled"                                   -> "true"
   ).map { case (key, default) => s"spark.sql.$key" -> default }
 
   /** The exact Spark version, for `plans` that read it: a patch release changes their rows. Spark 3.5 evaluates VALUES

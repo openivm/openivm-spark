@@ -57,7 +57,9 @@ package org.openivm.spark.commands {
         "files.supportSecondOffsetFormat"                                   -> false,
         "optimizer.decorrelateInnerQuery.enabled"                           -> false,
         "optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled" -> true,
-        "optimizer.metadataOnly"                                            -> true
+        "optimizer.enableJsonExpressionOptimization"                        -> false,
+        "optimizer.metadataOnly"                                            -> true,
+        "optimizer.nestedSchemaPruning.enabled"                             -> false
       ) ++ (if (!spark.version.startsWith("4.")) Nil
             else
               Seq(
@@ -65,6 +67,9 @@ package org.openivm.spark.commands {
                 "optimizer.decorrelateSubqueryPreventConstantHoldingForCountBug.enabled"  -> false,
                 "optimizer.decorrelateUnionOrSetOpUnderLimit.enabled"                     -> false
               ))
+      val excluded = "spark.sql.optimizer.excludedRules"
+      under(excluded, "") shouldBe before
+      under(excluded, "org.apache.spark.sql.catalyst.optimizer.OptimizeCsvJsonExprs") should not be before
       changing.foreach { case (key, changed) =>
         withClue(s"$key: ") {
           under(s"spark.sql.$key", (!changed).toString) shouldBe before
@@ -85,6 +90,26 @@ package org.openivm.spark.commands {
       assertMvCorrect("rsf_count", "SELECT * FROM VALUES (1,1L),(2,0L) AS t(k,n)")
       refreshMv("rsf_count")
       assertMvCorrect("rsf_count", "SELECT * FROM VALUES (1,1L),(2,CAST(NULL AS BIGINT)) AS t(k,n)")
+    }
+
+    it("recomputes a FULL view that ran without nested pruning or the JSON simplification") {
+      sql("CREATE TABLE rsf_nested USING DELTA AS SELECT 1 AS id, named_struct('a', 1) AS s")
+      sql("ALTER TABLE rsf_nested ADD COLUMNS (s.b INT)")
+      sql("CREATE TABLE rsf_json USING DELTA AS SELECT 1 AS id, timestamp_micros(1704067200123456) AS ts")
+      Seq(
+        ("nestedSchemaPruning.enabled", "rsf_nested_mv", "SELECT id, s.b AS b FROM rsf_nested WHERE s IS NOT NULL"),
+        (
+          "enableJsonExpressionOptimization",
+          "rsf_json_mv",
+          "SELECT id, from_json(to_json(named_struct('ts', ts)), 'ts TIMESTAMP').ts AS ts FROM rsf_json"
+        )
+      ).foreach { case (flag, view, query) =>
+        MvCommandHelper.withSessionConf(spark, Map(s"spark.sql.optimizer.$flag" -> "false"))(
+          sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY FULL AS $query")
+        )
+        refreshMv(view)
+        withClue(s"$flag: ")(assertMvCorrect(view, query))
+      }
     }
 
     it("ignores new and changed unset defaults and physical settings without changing incremental rows") {
