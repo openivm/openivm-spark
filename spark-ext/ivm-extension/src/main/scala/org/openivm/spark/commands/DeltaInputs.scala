@@ -2035,7 +2035,8 @@ private[commands] object DeltaInputs extends Logging {
       preserveTarget: Boolean = false,
       projectionOverwrite: Boolean = false,
       retracting: Set[String] = Set.empty,
-      appendFiles: Option[Map[String, DeltaSourceChanges.Plan]] = None
+      appendFiles: Option[Map[String, DeltaSourceChanges.Plan]] = None,
+      retainedProjection: Option[ClockedCdf.Result] = None
   )
 
   /** How a refresh read an input that a table replacement reset: as `feed`, the signed difference between the rows its
@@ -3391,6 +3392,56 @@ private[commands] object DeltaInputs extends Logging {
               p.rule.policy.skip
             ).failure("History disappeared during refresh.")
         }
+    }
+    val targetHistory = plan.isInstanceOf[CalendarProjection.Projection] &&
+      !resume && !overwrite && replaced.isEmpty && !reconcile && originalTables.isEmpty &&
+      program.proofQuery.isEmpty && winner.isEmpty && checkWinner.isEmpty &&
+      points.forall(p =>
+        p.rule.policy.skip && p.rule.policy.mode == "log" && !p.rule.managed && p.snapshot &&
+          p.compensation.isEmpty && p.pruned.isEmpty &&
+          p.rule.projection.flatMap(_.floor).flatMap(_.micros).isEmpty &&
+          (p.held || entries.find(_.path("name").asText() == p.name).exists(_.path("skipped_commits").asLong() == 0L))
+      ) && changes.values.forall(c => c.overwrites.isEmpty && (c.accepted.isEmpty || c.insertOnly)) &&
+      (points.exists(_.held) || changes.values.exists(_.missingSkippedFiles.nonEmpty))
+    if (targetHistory) {
+      val active = intervals.filter(b => feeds.contains(b.baseTable))
+      val inputs = ClockedCdf.Inputs(
+        spark,
+        meta.copy(lastVersion = target.version),
+        program.previous(meta.properties),
+        captured,
+        active,
+        b => feeds(b.baseTable),
+        true,
+        _ => false,
+        calendarFeedTarget = Some(target)
+      )
+      val retained = plan match {
+        case projection: CalendarProjection.Projection =>
+          projection.retainedChanges(inputs, prior, points.filterNot(_.held).map(_.name).toSet, changes)
+        case _ => None
+      }
+      retained.foreach { instruction =>
+        val published =
+          points.map(p => p.copy(source = now(p.name), since = p.since.orElse(Some(p.source.version)), held = true))
+        val report = json.createObjectNode().put("definition", signature)
+        previousClock.fold(report.putNull("previous_clock_micros"))(report.put("previous_clock_micros", _))
+        val array = report.putArray("sources")
+        published.foreach(p => array.add(p.entry(view, versions(p.name), changes.get(p.name), fed = true)))
+        return Cut(
+          captured.withInputs(published.flatMap(_.retained(spark, view)).toMap),
+          intervals,
+          active,
+          feeds,
+          true,
+          false,
+          changes.values.exists(_.skipped.nonEmpty),
+          cutJson.writeValueAsString(report),
+          Set.empty,
+          reconcileOwners = false,
+          retainedProjection = Some(instruction)
+        )
+      }
     }
     // Each replaced input's difference, read once: its rows are the input's feed, counted for its evidence.
     val replacements = replaced.toSeq.sorted.map { name =>

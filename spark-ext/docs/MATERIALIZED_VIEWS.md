@@ -1990,6 +1990,26 @@ difference between the copy and the snapshot, so the view reads exactly the
 same rows, and once its cut is committed the refresh removes the copy from the
 view's state.
 
+If a skipped commit's files are already gone, an ordinary refresh can keep a
+projection or `UNION ALL` projection from its own stored rows and readable
+accepted appends. This remains incremental under `INCREMENTAL STRICT`, keeps
+duplicates and NULLs, and reports `retained_projection_append` or
+`retained_calendar_projection` (`retained_projection_history` when no rows
+change). It never substitutes the source's current
+snapshot for accepted history.
+
+For a moving calendar range, this recovery requires the same two-sided
+`yyyyMMdd` STRING bounds on an exposed partition column in every branch.
+The clock and bounds must move forward. Delta file metadata must prove that
+no previously accepted row was beyond the old upper bound, and that no new
+accepted append is beyond the new one. Expired rows come from the view's own
+bag, not from deleted source files. The input cut records `accepted_source=view_rows`.
+Subsequent refreshes use the same proof; an unsupported change refuses before
+publication instead of attempting a snapshot rebuild. Joins, hidden or
+unproven calendar keys, unretained future rows, earlier skipped history without
+a complete basis, and missing accepted append files do not qualify. An
+existing complete retained-input copy remains usable through its normal path.
+
 `ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT` brings a view
 of Delta inputs to their current snapshots under any refresh policy, which it
 keeps. Where a refresh can, it refreshes as `REFRESH` does. Where the refresh

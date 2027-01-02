@@ -8,11 +8,11 @@ import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 
 private[commands] object RetainedProjectionRestartDriver {
   def run(spark: SparkSession, prefix: String, phase: String): Unit = {
-    val source = s"${prefix}_source"
-    val ledger = s"${prefix}_ledger"
-    val parent = s"${prefix}_parent"
-    val child = s"${prefix}_child"
-    val hash = "0123456789abcdef0123456789abcdef"
+    val source  = s"${prefix}_source"
+    val ledger  = s"${prefix}_ledger"
+    val parent  = s"${prefix}_parent"
+    val child   = s"${prefix}_child"
+    val hash    = "0123456789abcdef0123456789abcdef"
     val options = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
     def query(from: String) =
       s"SELECT id,payload,ymd FROM $from WHERE ymd >= date_format(date_sub(current_date(),179),'yyyyMMdd') " +
@@ -24,23 +24,31 @@ private[commands] object RetainedProjectionRestartDriver {
       MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(name)).get
     def head(name: String): Long = DeltaTableVersion.requireLatest(spark, meta(name).location)
     def create(name: String, body: String): Unit =
-      sql(s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-        s"REFRESH POLICY INCREMENTAL STRICT AS $body")
+      sql(
+        s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS $body"
+      )
     def refresh(name: String, date: String): String =
       at(date) {
-        spark.sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS")
-          .head().getAs[String]("outcome")
+        spark
+          .sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS")
+          .head()
+          .getAs[String]("outcome")
       }
     def exact(name: String, date: String): Unit = {
-      val stored = spark.sql(s"SELECT id,payload,ymd FROM $name")
+      val stored   = spark.sql(s"SELECT id,payload,ymd FROM $name")
       val expected = spark.sql(query(ledger).replace("current_date()", s"DATE '$date'"))
-      require(stored.exceptAll(expected).count() == 0L && expected.exceptAll(stored).count() == 0L,
-        s"$name has a different bag after recovery")
+      require(
+        stored.exceptAll(expected).count() == 0L && expected.exceptAll(stored).count() == 0L,
+        s"$name has a different bag after recovery"
+      )
     }
     if (phase == "crash") {
       spark.conf.set("spark.databricks.delta.retentionDurationCheck.enabled", "false")
-      sql(s"CREATE TABLE $source (id INT,payload STRING,ymd STRING) USING DELTA PARTITIONED BY (ymd) " +
-        "TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
+      sql(
+        s"CREATE TABLE $source (id INT,payload STRING,ymd STRING) USING DELTA PARTITIONED BY (ymd) " +
+          "TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"
+      )
       sql(s"INSERT INTO $source VALUES (1,NULL,'20260101'),(1,NULL,'20260101'),(2,'kept','20260108')")
       sql(s"CREATE TABLE $ledger USING DELTA AS SELECT * FROM $source")
       at("2026-01-10") {
@@ -56,9 +64,9 @@ private[commands] object RetainedProjectionRestartDriver {
       }
       sys.error("The refresh did not reach its post-commit crash cut")
     } else {
-      val before = head(parent)
+      val before   = head(parent)
       val parentId = meta(parent).properties(MvMetadata.TargetDeltaTableIdKey)
-      val childId = meta(child).properties(MvMetadata.TargetDeltaTableIdKey)
+      val childId  = meta(child).properties(MvMetadata.TargetDeltaTableIdKey)
       require(before > meta(parent).lastVersion, "No unpublished parent commit survived")
       require(refresh(parent, "2026-01-11") == "no_pending_deltas", "The parent did not adopt its committed cut")
       require(head(parent) == before && meta(parent).lastVersion == before, "Recovery wrote another parent commit")
