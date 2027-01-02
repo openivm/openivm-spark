@@ -509,11 +509,13 @@ private[commands] object UnpublishedRefreshDriver {
         require(retry == Right("no_pending_deltas"), s"Parent retry: $retry; $commits")
         require(!commits.exists(_._2 == "RESTORE"), s"The stopped refresh was restored: $commits")
         require(head(parent) == start.parentHead, s"The retry wrote the parent: ${state()}")
-        if (c.sync) {
+        val evidence = commits.flatMap(commit => Option(commit._3).flatMap(DeltaCommitClassifier.refreshEvidence))
+        if (c.logInput.nonEmpty)
+          require(evidence.exists(RefreshCommitEvidence.intentOf(_).nonEmpty), s"No recorded refresh intent: $commits")
+        else if (c.sync) {
           // The halted driver stamped its final commit with its writer lease's token. This driver took the root's
           // lease after that one expired, under a later token, so it may publish the commit (#366).
-          val stamped = commits
-            .flatMap(commit => Option(commit._3).flatMap(DeltaCommitClassifier.refreshEvidence))
+          val stamped = evidence
             .filter(_.contains(DeltaCommitClassifier.FinalCommitField))
             .flatMap(_.get(DeltaCommitClassifier.WriterTokenField))
           val own = OpenIvmStateSync.writerToken(spark)
