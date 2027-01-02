@@ -939,12 +939,13 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     val changePlan =
       if (raw.output.exists(plan.outputSet.contains)) Project(raw.output.map(a => Alias(a, a.name)()), raw)
       else raw
-    val resolve    = current.sparkSession.sessionState.conf.resolver
-    val pairs      = changePlan.output.map(key => plan.output.find(a => resolve(a.name, key.name)).get -> key)
-    val conditions = pairs.map { case (output, key) => EqualNullSafe(output, key): Expression }
+    val resolve      = current.sparkSession.sessionState.conf.resolver
+    val pairs        = changePlan.output.map(key => plan.output.find(a => resolve(a.name, key.name)).get -> key)
+    val conditions   = pairs.map { case (output, key) => EqualNullSafe(output, key): Expression }
+    val (kept, held) = if (exclude) (plan, None) else prefiltered(plan, keys, changePlan, pairs)
     val replacement = Join(
-      if (exclude) plan else prefiltered(plan, keys, changePlan, pairs),
-      changePlan,
+      kept,
+      held.fold(changePlan)(filter => Filter(KeyHeld(filter, pairs.map(_._2)), changePlan)),
       if (exclude) LeftAnti else LeftSemi,
       Some(conditions.reduce(And(_, _))),
       JoinHint.NONE
@@ -968,31 +969,35 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       .flatMap(v => scala.util.Try(v.trim.toLong).toOption)
       .getOrElse(1L << 30)
 
-  /** `plan` without the rows of keys a filter of the cached `keys` rules out. Catalyst pushes the filter below the windows
-    * the keys partition, the groups they form and the joins that keep them, down to the scans: a few changed keys then
-    * sort their own history, not every key's. The filter is OpenIVM's own expression, built and evaluated in the JVM,
-    * never partly in a native engine, and it passes every key before it is used. A false positive only keeps a row for
-    * the exact semi-join above.
+  /** `plan` without the rows of keys a filter of the cached `keys` rules out, and that filter. Catalyst pushes the
+    * filter below the windows the keys partition, the groups they form and the joins that keep them, down to the scans: a
+    * few changed keys then sort their own history, not every key's. The filter is OpenIVM's own expression, built and
+    * evaluated in the JVM, never partly in a native engine, and it passes every key before it is used. A false positive
+    * only keeps a row for the exact semi-join above, which reads its keys through [[KeyHeld]] of the same filter. The
+    * refresh profile records why an input of at least the threshold is not filtered.
     */
   private def prefiltered(
       plan: LogicalPlan,
       keys: DataFrame,
       changePlan: LogicalPlan,
       pairs: Seq[(Attribute, Attribute)]
-  ): LogicalPlan =
-    if (
-      keys.storageLevel == StorageLevel.NONE || pairs.size > MaxPrefilteredKeyColumns ||
-      !pairs.forall { case (output, key) =>
-        KeyFilter.sameType(output.dataType, key.dataType) && KeyFilter.hashable(key.dataType)
-      } ||
-      !KeyFilter.keepsValues(plan) || ShuffleSizing.inputBytes(plan) < prefilterInputBytes(keys.sparkSession)
-    ) plan
+  ): (LogicalPlan, Option[KeyFilter.Held]) =
+    if (ShuffleSizing.inputBytes(plan) < prefilterInputBytes(keys.sparkSession)) (plan, None)
     else {
-      val count = keys.count()
-      if (count == 0L || count > KeyFilter.MaxKeys) plan
-      else {
-        val held = KeyFilter.of(keys.sparkSession, changePlan, pairs.map(_._2), count)
-        Filter(KeyFilter(held, pairs.map(_._1)), plan)
+      val unfit =
+        if (keys.storageLevel == StorageLevel.NONE) Some("uncached")
+        else if (pairs.size > MaxPrefilteredKeyColumns) Some("columns")
+        else if (!pairs.forall { case (output, key) => KeyFilter.matches(output, key) }) Some("types")
+        else if (!KeyFilter.keepsValues(plan)) Some("values")
+        else None
+      lazy val count = keys.count()
+      unfit.orElse(Some(s"keys=$count").filter(_ => count == 0L || count > KeyFilter.MaxKeys)) match {
+        case Some(reason) =>
+          KeyFilter.skipped("restrict", reason)
+          (plan, None)
+        case None =>
+          val held = KeyFilter.of(keys.sparkSession, changePlan, pairs.map(_._2), count, "restrict")
+          (Filter(KeyFilter(held, pairs.map(_._1)), plan), Some(held))
       }
     }
 }

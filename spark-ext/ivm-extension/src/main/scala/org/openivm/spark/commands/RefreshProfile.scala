@@ -455,6 +455,10 @@ object RefreshProfile {
       case None          => body
     }
 
+  /** Records a step of the active refresh's profile, if a refresh is active on this thread. */
+  private[commands] def appendActiveStep(stepName: String, detail: String, durationMs: Long = 0L): Unit =
+    Option(current.get()).foreach(_.appendStep(stepName, detail, durationMs))
+
   private[commands] def observeStateSync[A](body: => A): A =
     Option(current.get()).filter(_.observesPhases) match {
       case Some(profile) => OpenIvmStateSync.withPhaseObserver(profile.recordObservedInterval)(body)

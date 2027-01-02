@@ -1293,13 +1293,22 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             term -> key
         }
         // The filter is OpenIVM's own expression, built and evaluated in the JVM: a native engine probing a filter
-        // the JVM built fails, and a hash it computed could differ.
-        val hashable = KeyFilter.keepsValues(input) && pairs.forall { case (term, key) =>
-          KeyFilter.sameType(term.dataType, key.dataType) && KeyFilter.hashable(key.dataType)
-        }
-        filterable(keys).filter(_ => pairs.nonEmpty && hashable).fold[LogicalPlan](j) { count =>
-          val held = KeyFilter.of(spark, keys, pairs.map(_._2), count)
-          j.copy(left = Filter(KeyFilter(held, pairs.map(_._1)), input))
+        // the JVM built fails, and a hash it computed could differ. The join reads its keys through the same filter.
+        filterable(keys).filter(_ => pairs.nonEmpty).fold[LogicalPlan](j) { count =>
+          val unfit =
+            if (!pairs.forall { case (term, key) => KeyFilter.matches(term, key) }) Some("types")
+            else if (!KeyFilter.keepsValues(input)) Some("values")
+            else None
+          unfit.fold[LogicalPlan] {
+            val held = KeyFilter.of(spark, keys, pairs.map(_._2), count, "window_probe")
+            j.copy(
+              left = Filter(KeyFilter(held, pairs.map(_._1)), input),
+              right = Filter(KeyHeld(held, pairs.map(_._2)), keys)
+            )
+          } { reason =>
+            KeyFilter.skipped("window_probe", reason)
+            j
+          }
         }
     }
 
