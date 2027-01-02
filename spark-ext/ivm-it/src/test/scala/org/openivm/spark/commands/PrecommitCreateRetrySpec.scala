@@ -80,7 +80,7 @@ private[commands] object PrecommitCreateStop {
     if (rename)
       System.setProperty("spark.hadoop.fs.AbstractFileSystem.file.impl", classOf[FirstCommitStopFs].getName)
     val spark = ColdCreateProof.start(root, epoch)
-    if (args.lift(1).contains("skip")) {
+    if (args.lift(1).exists(Set("skip", "skip-reserved", "skip-published"))) {
       spark.conf.set(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey, skipDb)
       spark.sql(s"CREATE DATABASE $skipDb")
       spark.sql(
@@ -89,8 +89,31 @@ private[commands] object PrecommitCreateStop {
       spark.sql(s"INSERT INTO $skipInput VALUES (7,true),(7,true),(8,false)")
       OpenIvmStateSync.backupNow(spark)
       val target = new HadoopPath(skipLocation(spark))
-      val fs     = target.getFileSystem(spark.sessionState.newHadoopConf()).asInstanceOf[CreateProofPublicationLocalFs]
-      CreateProofPublication.haltOnParquetBelow = Some(fs.pathToFile(target).toPath.toAbsolutePath.normalize())
+      args(1) match {
+        case "skip-reserved" =>
+          StreamingPathFault.install(spark)
+          StreamingPathFault.failAfterRename { destination =>
+            if (destination.endsWith("/pending-v1") && destination.contains("/create-reservations/"))
+              Runtime.getRuntime.halt(73)
+            false
+          }
+        case "skip-published" =>
+          StreamingPathFault.install(spark)
+          StreamingPathFault.failNextDelete { destination =>
+            if (
+              destination.contains("/create-reservations/") &&
+              (destination.endsWith("/pending-v1") || destination.endsWith(".files"))
+            ) {
+              require(MvCatalog.lookupStored(spark, TableIdentifier("pcr765_view", Some("default"))).nonEmpty)
+              OpenIvmStateSync.backupNow(spark)
+              Runtime.getRuntime.halt(73)
+            }
+            false
+          }
+        case _ =>
+          val fs = target.getFileSystem(spark.sessionState.newHadoopConf()).asInstanceOf[CreateProofPublicationLocalFs]
+          CreateProofPublication.haltOnParquetBelow = Some(fs.pathToFile(target).toPath.toAbsolutePath.normalize())
+      }
       spark.sql(skipDdl).collect()
       throw new IllegalStateException("Skipped-input CREATE did not reach Parquet close")
     }
@@ -115,6 +138,56 @@ private[commands] object PrecommitCreateStop {
 
 class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
   import PrecommitCreateStop._
+
+  it("allows an identical explicit CREATE after a stopped empty reservation, but not another declaration") {
+    val directory = root("skip-reserved")
+    stopDriver(directory, "org.openivm.spark.commands.PrecommitCreateStop", "skip-reserved")
+    StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
+    session(directory, 1) { spark =>
+      spark.conf.set(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey, skipDb)
+      ReservedCreate.emptyTarget(spark, new HadoopPath(skipLocation(spark))) shouldBe true
+      intercept[IllegalArgumentException](
+        spark.sql(skipDdl.replace("WHERE ok", "WHERE NOT ok")).collect()
+      ).getMessage should include("does not match an unfinished precommit declaration")
+      spark.sql(skipDdl.replace("IF NOT EXISTS ", "")).collect()
+      sameBag(spark.table(skipView), spark.sql(skipQuery))
+    }
+  }
+
+  it("retires the stopped published reservation on owned DROP before a corrected CREATE") {
+    val directory = root("skip-published")
+    stopDriver(directory, "org.openivm.spark.commands.PrecommitCreateStop", "skip-published")
+    StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
+    session(directory, 1) { spark =>
+      spark.conf.set(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey, skipDb)
+      sameBag(spark.table(skipView), spark.sql(skipQuery))
+      val head  = DeltaTableVersion.requireSnapshot(spark, skipLocation(spark))
+      val token = head.metadata.configuration(CreateCommitReceipt.TokenKey)
+      val root  = new HadoopPath(LakehouseRoots.workRoot(spark), "_ivm/create-reservations")
+      val fs    = root.getFileSystem(spark.sessionState.newHadoopConf()).asInstanceOf[CreateProofPublicationLocalFs]
+      val files = fs.globStatus(new HadoopPath(root, s"*/$token"))
+      files.length shouldBe 1
+      val intent = fs.pathToFile(files.head.getPath).toPath
+      val seal   = Files.readAllBytes(intent)
+      val other  = seal.updated(0, (seal.head ^ 1).toByte)
+      def replaceIntent(bytes: Array[Byte]): Unit = {
+        val out = fs.create(files.head.getPath, true)
+        try out.write(bytes)
+        finally out.close()
+      }
+      replaceIntent(other)
+      try {
+        intercept[IllegalArgumentException](
+          spark.sql(s"DROP MATERIALIZED VIEW $skipView").collect()
+        ).getMessage should include("reservation changed before DROP")
+        Files.readAllBytes(intent).toSeq shouldBe other.toSeq
+      } finally replaceIntent(seal)
+      spark.sql(s"DROP MATERIALIZED VIEW $skipView").collect()
+      val corrected = skipQuery.replace("WHERE ok", "WHERE NOT ok")
+      spark.sql(skipDdl.replace(skipQuery, corrected)).collect()
+      sameBag(spark.table(skipView), spark.sql(corrected))
+    }
+  }
 
   it("rebuilds an identical skipped-input CREATE after the driver dies before Delta version zero") {
     val directory = root("skip-precommit")
