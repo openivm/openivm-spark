@@ -18,6 +18,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.sources.{BaseRelation, Filter, PrunedFilteredScan}
 import org.apache.spark.sql.types.{StructField, StructType}
+import org.openivm.spark.common.DeltaCommits._
 
 import scala.util.control.NonFatal
 
@@ -77,7 +78,7 @@ private[spark] object CollectedChangeFeed {
   def verifyIdentity(spark: SparkSession, end: Snapshot): Unit = {
     val path = end.deltaLog.dataPath
     val log  = DeltaLog.forTable(spark, path)
-    val head = log.update()
+    val head = StatementSnapshots.head(log)
     // A later, connected replacement can still serve a historical range under its original ID.
     val cut =
       if (head.version > end.version && head.metadata.id != end.metadata.id) log.getSnapshotAt(end.version)
@@ -89,9 +90,14 @@ private[spark] object CollectedChangeFeed {
   // Use Delta's clock and the committed timestamp (not the writer's wall clock).
   // This threshold selects a stronger read proof, not a reason to reject history.
   def pastRetention(snapshot: Snapshot, version: Long): Boolean = {
-    val point    = if (version == snapshot.version) snapshot else StatementSnapshots.at(snapshot.deltaLog, version)
+    val committed =
+      if (version == snapshot.version) snapshot.timestamp
+      else
+        StatementSnapshots
+          .committedAt(snapshot, version)
+          .getOrElse(StatementSnapshots.at(snapshot.deltaLog, version).timestamp)
     val duration = DeltaConfigs.TOMBSTONE_RETENTION.fromMetaData(snapshot.metadata)
-    point.timestamp < snapshot.deltaLog.clock.getTimeMillis() - DeltaConfigs.getMilliSeconds(duration)
+    committed < snapshot.deltaLog.clock.getTimeMillis() - DeltaConfigs.getMilliSeconds(duration)
   }
 
   final class IncompatibleSchema private[common] (val first: Long, val last: Long, detail: String, cause: Throwable)
@@ -153,16 +159,7 @@ private[spark] object CollectedChangeFeed {
             DeltaCommitClassifier.stateAt(snapshot.deltaLog, start, snapshot)
         }
     def read(start: Long, end: Long, schema: Snapshot): DataFrame =
-      CDCReader
-        .changesToBatchDF(
-          snapshot.deltaLog,
-          start,
-          end,
-          spark,
-          readSchemaSnapshot = Some(schema),
-          startVersionSnapshot = startState(start)
-        )
-        .select(selected: _*)
+      changesToBatchDF(spark, start, end, schema, startState(start)).select(selected: _*)
 
     try read(first, last, snapshot)
     catch {
@@ -180,6 +177,32 @@ private[spark] object CollectedChangeFeed {
             throw new IncompatibleSchema(first, last, "the complete change history is no longer available", error)
         }
     }
+  }
+
+  // `CDCReader.changesToBatchDF`, over the commits the statement already read when it uses the lookup cache. An engine
+  // whose Delta has another `changesToDF` reads them again.
+  private def changesToBatchDF(
+      spark: SparkSession,
+      start: Long,
+      end: Long,
+      schema: Snapshot,
+      startState: Option[Snapshot]
+  ): DataFrame = {
+    def again =
+      CDCReader.changesToBatchDF(
+        schema.deltaLog,
+        start,
+        end,
+        spark,
+        readSchemaSnapshot = Some(schema),
+        startVersionSnapshot = startState
+      )
+    if (!StatementSnapshots.remembers || end < start) again
+    else
+      try
+        DeltaChangeFeedCompat
+          .changesToDF(spark, schema, start, end, schema.deltaLog.commits(start, end), startState)
+      catch { case _: LinkageError => again }
   }
 
   // Delta rejects an entire batch even when only an unread field changed. Prove the
@@ -230,7 +253,7 @@ private[spark] object CollectedChangeFeed {
     }
 
     val segments = Vector.newBuilder[(Long, Snapshot)]
-    val commits  = log.getChanges(first, failOnDataLoss = true)
+    val commits  = log.commits(first, failOnDataLoss = true)
     var schema   = at(first).metadata.schema
     var start    = first
     for (version <- first to last) {

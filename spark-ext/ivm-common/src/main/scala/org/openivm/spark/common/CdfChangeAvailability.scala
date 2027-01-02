@@ -14,6 +14,7 @@ import org.apache.spark.sql.delta.actions.{
   Protocol,
   RemoveFile
 }
+import org.openivm.spark.common.DeltaCommits._
 
 import java.io.FileNotFoundException
 import java.net.URI
@@ -89,7 +90,7 @@ object CdfChangeAvailability {
 
   private[spark] def readCandidate(log: DeltaLog, batch: CdfChangeBatch): Candidate = {
     val commits = log
-      .getChanges(batch.startVersionExclusive + 1L, failOnDataLoss = true)
+      .commits(batch.startVersionExclusive + 1L, failOnDataLoss = true)
       .takeWhile(_._1 <= batch.endVersionInclusive)
       .map { case (version, actions) => version -> actions.toVector }
       .toVector

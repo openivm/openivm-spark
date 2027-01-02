@@ -120,7 +120,7 @@ private[commands] object AppendOnlyProjection {
       countedSnapshot: Option[String],
       cut: LogicalPlan => LogicalPlan = identity
   ): Option[DataFrame] = try {
-    val input = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed) match {
+    val input = InlineCTE(alwaysInline = true)(StatementSnapshots.plan(spark, query)) match {
       case Distinct(child) => child
       case _               => return None
     }
@@ -287,7 +287,7 @@ private[commands] object AppendOnlyProjection {
       aliases: Map[String, String] = Map.empty
   ): Option[DataFrame] = try {
     val parser   = spark.sessionState.sqlParser
-    val analyzed = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
+    val analyzed = InlineCTE(alwaysInline = true)(StatementSnapshots.plan(spark, query))
     val visible  = analyzed.output.map(_.name)
     val fields   = target.schema.fields.toSeq
     val appends = sources.flatMap { source =>
@@ -354,7 +354,7 @@ private[commands] object AppendOnlyProjection {
   def projectedUnionIsUnchanged(spark: SparkSession, query: String, sources: Seq[String]): Option[Boolean] = {
     val signed =
       try {
-        val analyzed = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
+        val analyzed = InlineCTE(alwaysInline = true)(StatementSnapshots.plan(spark, query))
         @scala.annotation.tailrec
         def stripWrapper(plan: LogicalPlan): LogicalPlan = plan match {
           case p: Project if p.projectList.forall(rowLocal) => stripWrapper(p.child)
@@ -454,7 +454,7 @@ private[commands] object AppendOnlyProjection {
       replacementRows: => DataFrame
   ): Option[DataFrame] = try {
     val delta    = replacementRows
-    val analyzed = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
+    val analyzed = InlineCTE(alwaysInline = true)(StatementSnapshots.plan(spark, query))
     val body = analyzed match {
       case Distinct(child) if distinct => child
       case _ if distinct               => return None
@@ -621,7 +621,7 @@ private[commands] object AppendOnlyProjection {
           val read = StatementRelations.tables(spark, sources, live = false)
           sources.distinct.map(source => source -> read(source)).toMap
         }.toOption
-    known.flatMap(analyzeWithResolvedSources(spark, sql, _)).getOrElse(spark.sql(sql).queryExecution.analyzed)
+    known.flatMap(analyzeWithResolvedSources(spark, sql, _)).getOrElse(StatementSnapshots.analysis(spark, sql))
   }
 
   /** UNION ALL, projections, filters and joins to unchanged right-hand lookups

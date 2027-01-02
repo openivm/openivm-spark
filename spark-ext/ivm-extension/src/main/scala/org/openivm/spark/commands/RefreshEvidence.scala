@@ -148,7 +148,7 @@ object RefreshEvidence extends Logging {
       profile: RefreshProfile,
       meta: MvMetadata
   ): Option[LogicalPlan] =
-    if (profile.recordsEvidence) Try(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed).toOption
+    if (profile.recordsEvidence) Try(StatementSnapshots.plan(spark, meta.querySql)).toOption
     else None
 
   /** Whether every view definition `written` reads is one `recorded` also read. */
@@ -250,7 +250,7 @@ object RefreshEvidence extends Logging {
       view: String,
       refreshId: String
   ): Replay = {
-    lazy val plan = spark.sql(meta.querySql).queryExecution.analyzed
+    lazy val plan = StatementSnapshots.analysis(spark, meta.querySql)
     requireReplayable(spark, meta, row, plan)
     val sources        = row.get("sources").elements().asScala.toSeq
     val local          = meta.properties.contains(DeltaSourcePolicy.Property)
@@ -316,7 +316,7 @@ object RefreshEvidence extends Logging {
   ): Boolean = {
     val meta = lookup(spark, view)
     val row  = json.readTree(evidence(spark, view, refreshId))
-    requireReplayable(spark, meta, row, spark.sql(meta.querySql).queryExecution.analyzed)
+    requireReplayable(spark, meta, row, StatementSnapshots.analysis(spark, meta.querySql))
     val entries = row.get("sources").elements().asScala.filter(n => text(n, "name").contains(source)).toVector
     rdd match {
       case input: RetainedDeltaRows.InputRDD if entries.size == 1 =>
@@ -341,7 +341,7 @@ object RefreshEvidence extends Logging {
       view: String,
       refreshId: String
   ): DataFrame = {
-    requireReplayable(spark, meta, row, spark.sql(meta.querySql).queryExecution.analyzed)
+    requireReplayable(spark, meta, row, StatementSnapshots.analysis(spark, meta.querySql))
     val tableId = DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().metadata.id)
     refuse(
       text(row, "mv_path").contains(meta.location) && tableId.exists(id => text(row, "mv_table_id").contains(id)),
