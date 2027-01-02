@@ -191,7 +191,8 @@ private[commands] object RecomputeDiff {
     )
     // A floating-point column groups by its bits and keeps its value alongside.
     val values = floating.toSeq.map(f => first(col(quote(f.name))).as(f.name))
-    signed
+    StableGrouping
+      .distributed(signed, schema.fieldNames.toSeq)
       .groupBy(keys: _*)
       .agg(counts.head, counts.tail ++ values: _*)
       .where(col(NewRows) =!= col(OldRows))

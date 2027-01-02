@@ -232,9 +232,9 @@ private[commands] object RepairLimit {
       .filter(_ => storedBytes.exists(_ <= MaxComparedBytes))
       .map(_.detail)
 
-  private def floating(t: DataType): Boolean = t == DoubleType || t == FloatType
+  private[commands] def floating(t: DataType): Boolean = t == DoubleType || t == FloatType
 
-  private def addsFloats(f: AggregateFunction): Boolean = f match {
+  private[commands] def addsFloats(f: AggregateFunction): Boolean = f match {
     case _: Min | _: Max | _: Count | _: First | _: Last | _: MaxBy | _: MinBy => false
     case r: RuntimeReplaceableAggregate =>
       r.replacement match {
