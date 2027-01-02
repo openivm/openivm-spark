@@ -11,11 +11,9 @@ class LeftJoinKeyBoundsCdfSpec extends IvmParitySpecBase("left-join-key-bounds")
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey        -> "true",
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
-    // A repair here runs to its end however long CREATE's load took on a busy host.
-    FeatureGate.RepairLimitMinMsKey -> Long.MaxValue.toString,
-    "spark.sql.session.timeZone"    -> "America/Los_Angeles",
-    "spark.sql.shuffle.partitions"  -> "4",
-    "spark.sql.adaptive.enabled"    -> "false"
+    "spark.sql.session.timeZone"         -> "America/Los_Angeles",
+    "spark.sql.shuffle.partitions"       -> "4",
+    "spark.sql.adaptive.enabled"         -> "false"
   )
 
   private val hash = "0123456789abcdef0123456789abcdef"

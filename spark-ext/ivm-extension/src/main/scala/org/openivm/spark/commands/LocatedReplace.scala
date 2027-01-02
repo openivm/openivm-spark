@@ -38,7 +38,8 @@ private[commands] object LocatedReplace extends PredicateHelper {
   private[commands] val Position = "openivm_stored_position"
 
   // The stored rows of the keys are kept beside the recomputed ones, and the file list is collected on the driver.
-  // Beyond these sizes the scans are a small part of the MERGE.
+  // Beyond these sizes the scans are a small part of a MERGE that rewrites its files. Deletion vectors remove rows by
+  // position instead, so a caller that measured that cost may lift the row limit (`anySize`).
   private val MaxRows  = 1L << 20
   private val MaxFiles = 10000L
 
@@ -51,7 +52,7 @@ private[commands] object LocatedReplace extends PredicateHelper {
         !head.metadata.schema.exists(_.metadata.contains("delta.generationExpression"))
     }
 
-  private def useVectors(head: Snapshot, spark: SparkSession): Boolean =
+  private[commands] def useVectors(head: Snapshot, spark: SparkSession): Boolean =
     spark.sessionState.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
       spark.sessionState.conf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&
       DeletionVectorUtils.deletionVectorsWritable(head)
@@ -63,12 +64,13 @@ private[commands] object LocatedReplace extends PredicateHelper {
       recomputed: Long,
       allowDistributed: Boolean = false,
       wholeKeys: Boolean = false,
-      compactCopy: Boolean = false
+      compactCopy: Boolean = false,
+      anySize: Boolean = false
   ): Option[DataFrame] = {
     val spark = stored.sparkSession
     val conf  = spark.sessionState.conf
     val names = Set(File, Position, "_metadata", CDCReader.CDC_TYPE_COLUMN_NAME)
-    val eligible = (allowDistributed || spark.sparkContext.isLocal) && recomputed <= MaxRows &&
+    val eligible = (allowDistributed || spark.sparkContext.isLocal) && (anySize || recomputed <= MaxRows) &&
       head.checksumOpt.fold(head.numOfFiles)(_.numFiles) <= MaxFiles &&
       // A DV-capable table can still contain only ordinary files. The transaction checks every file
       // for a vector before using physical row counts for a whole-key rewrite.
