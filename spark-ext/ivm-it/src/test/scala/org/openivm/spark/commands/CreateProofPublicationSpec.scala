@@ -36,7 +36,7 @@ final class CreateProofPublicationLocalFs extends LocalFileSystem {
     val actual = pathToFile(path).toPath.toAbsolutePath.normalize()
     if (
       path.getName.endsWith(".parquet") && CreateProofPublication.haltOnParquetBelow
-        .exists(root => actual.startsWith(root))
+        .exists { case (roots, _) => roots.exists(root => actual.startsWith(root)) }
     )
       return new FSDataOutputStream(
         new OutputStream {
@@ -45,6 +45,7 @@ final class CreateProofPublicationLocalFs extends LocalFileSystem {
           override def flush(): Unit                                             = stream.flush()
           override def close(): Unit = {
             stream.close()
+            Files.writeString(CreateProofPublication.haltOnParquetBelow.get._2, actual.toString)
             Runtime.getRuntime.halt(73)
           }
         },
@@ -90,7 +91,7 @@ final class CreateProofPublicationLocalFs extends LocalFileSystem {
 private[commands] object CreateProofPublication {
   val finalName                    = "_openivm-direct-create-v1"
   @volatile var armed              = Option.empty[Fault]
-  @volatile var haltOnParquetBelow = Option.empty[Path]
+  @volatile var haltOnParquetBelow = Option.empty[(Seq[Path], Path)]
   final class Fault(val target: Path, val boundary: Option[Int] = None, val closeLoss: Boolean = false) {
     var temporaries = Vector.empty[Path]
     var written     = 0

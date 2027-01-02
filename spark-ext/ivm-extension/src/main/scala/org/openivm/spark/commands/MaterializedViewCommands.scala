@@ -6720,7 +6720,8 @@ case class CreateMaterializedViewCommand(
       require(
         ReservedCreate.emptyTarget(spark, path) || DeltaTable.isDeltaTable(spark, dataLocation) ||
           (ifNotExists && ReservedCreate.retryable(spark, dataLocation)),
-        "Unmarked skipped-input CREATE location"
+        "Unmarked skipped-input CREATE location: data without a committed file inventory is not " +
+          "evidence of ownership. Its files were not modified."
       )
     }
     if (!replacingTarget && archived.isEmpty && recovery.isEmpty && !skipCreate && !unfinishedDeclaration)
@@ -7504,7 +7505,7 @@ case class CreateMaterializedViewCommand(
     }
     val stagedLoad =
       if (
-        freshCdf && requiredColumns.isEmpty &&
+        (skipCreate || (freshCdf && requiredColumns.isEmpty)) &&
         ((managedRoot.nonEmpty && dataIdent == name) || !dataFs.exists(dataPath))
       )
         stageParent
@@ -8064,6 +8065,7 @@ case class CreateMaterializedViewCommand(
                             skipReservation,
                             createBinding,
                             createProof,
+                            stagedLoad,
                             allowRetry = ifNotExists
                           )
                         } else spark.sql(loadSql)
