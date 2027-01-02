@@ -6,9 +6,10 @@ import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PullupCorrelatedPredi
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, JoinType, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.window.WindowRepairPlanning
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{BooleanType, DateType, IntegerType, StringType, TimestampType}
-import org.openivm.spark.common.RefreshTypeCode
+import org.openivm.spark.common.{RefreshPolicy, RefreshTypeCode}
 
 import java.time.{Instant, ZoneId}
 import scala.util.Try
@@ -19,6 +20,9 @@ import scala.util.Try
   */
 private[commands] object CalendarKeyed extends PredicateHelper {
   import ClockedCdf.{Inputs, Plan, Update}
+
+  val OrderedOverwriteStep = "ordered_history_overwrite"
+
   private final case class Boundary(source: String, columns: Seq[Attribute], condition: Expression)
 
   private def at(e: Expression, day: Int): Expression =
@@ -599,6 +603,45 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         extrema.isEmpty && projected.isEmpty && !flag.exists(_.perRefresh) &&
         ((boundaries.isEmpty && flag.isEmpty) || day(previous) == today)
 
+    private def overwriteDenseHistory(input: Inputs, keys: DataFrame): Option[Update] = {
+      val spark = input.spark
+      val meta  = input.meta
+      val conf  = spark.sessionState.conf
+      val eligible = reason == "ordered_partition_repair" && meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
+        !meta.usesBackingDataTable && !input.pinned.hasLogicalInputs &&
+        !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
+        conf.parquetOutputTimestampType != SQLConf.ParquetOutputTimestampType.TIMESTAMP_MILLIS &&
+        RepairLimit.repeatable(meta, frozen)
+      if (!eligible || !(new RepairLimit.Costs(spark, meta)).denseOverwriteCostsLess) return None
+      input.calendarFeedTarget
+        .filterNot(_.metadata.partitionSchema.exists(_.dataType == StringType))
+        .filter { head =>
+          val prior = StatementClockProjection.previousRows(spark, meta)
+          val (affected, total) = input.profile.timeStep("ordered_history_coverage") {
+            (UnionRepairKeys.restrict(prior, keys).count(), prior.count())
+          }
+          val dense = affected > total / 2
+          input.profile.appendStep(
+            "ordered_history_cost",
+            s"affected_rows=$affected;target_rows=$total;decision=${if (dense) "overwrite" else "repair"}",
+            0L
+          )
+          dense
+        }
+        .map { head =>
+          Update(
+            OrderedOverwriteStep,
+            () => {
+              val rows   = input.pinned.initialRows(spark, frozen)
+              val sizing = WriteSizing.loadConf(spark, head.metadata.configuration, rows.queryExecution.optimizedPlan)
+              MvCommandHelper.withSessionConf(spark, sizing) {
+                CompactCdfWrite.publishWindowReplacement(rows, meta, head.version, None)
+              }
+            }
+          )
+        }
+    }
+
     override def byteExactOwnerProbes: Boolean      = ranked && projected.nonEmpty
     override def beforeImagePlans: Seq[LogicalPlan] = grid.toSeq.map(_.bounds)
 
@@ -763,32 +806,34 @@ private[commands] object CalendarKeyed extends PredicateHelper {
           case _       => false
         }
         packed = if (expanded && ranked && ordinal.isEmpty) CompactCdfWrite.forUnionLookupKeys(keys) else None
-      } yield Update(
-        if (packed.isDefined) "union_compact_lookups" else reason,
-        () =>
-          WindowRepairPlanning.scoped(spark, ranked) {
-            ordinal.fold {
-              val probe = packed.getOrElse {
-                if (reuseLookups && keys.queryExecution.analyzed.exists(_.isInstanceOf[Join]))
-                  CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
-                else keys
+      } yield overwriteDenseHistory(input, keys).getOrElse(
+        Update(
+          if (packed.isDefined) "union_compact_lookups" else reason,
+          () =>
+            WindowRepairPlanning.scoped(spark, ranked) {
+              ordinal.fold {
+                val probe = packed.getOrElse {
+                  if (reuseLookups && keys.queryExecution.analyzed.exists(_.isInstanceOf[Join]))
+                    CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
+                  else keys
+                }
+                input.replaceKeys(
+                  probe,
+                  _ => rows,
+                  projected,
+                  keepDistinct = grid.isDefined || expanded,
+                  exactCalendar = exactCalendar
+                ) { staged =>
+                  UnionRepairKeys.restrict(rows, staged)
+                }
+              } { o =>
+                val moved = groupDelta(sources, sourceOf).exists {
+                  _.write(input, signed.map(_._2).reduce(_ unionByName _), sourceOf, bind)(o.write(input, _, _))
+                }
+                if (!moved) o.write(input, keys, rows)
               }
-              input.replaceKeys(
-                probe,
-                _ => rows,
-                projected,
-                keepDistinct = grid.isDefined || expanded,
-                exactCalendar = exactCalendar
-              ) { staged =>
-                UnionRepairKeys.restrict(rows, staged)
-              }
-            } { o =>
-              val moved = groupDelta(sources, sourceOf).exists {
-                _.write(input, signed.map(_._2).reduce(_ unionByName _), sourceOf, bind)(o.write(input, _, _))
-              }
-              if (!moved) o.write(input, keys, rows)
             }
-          }
+        )
       )
     }
   }

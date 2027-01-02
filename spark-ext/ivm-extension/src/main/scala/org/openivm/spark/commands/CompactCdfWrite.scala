@@ -486,10 +486,16 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     if (replaceFromFileList(rows, meta, Some(1), Some(prior -> filter)).isEmpty)
       publish(rows, meta.location, filter)
 
-  /** Replace the proved window region with Delta's normal data/DV actions, but publish only the
-    * net row images. Both sets of files belong to the same optimistic transaction.
-    */
-  def publishWindowImages(rows: DataFrame, images: DataFrame, meta: MvMetadata, version: Long, filter: String): Unit = {
+  /** Replace a proved region with explicit net images, or the entire snapshot with inferred Delta CDF. */
+  def publishWindowImages(rows: DataFrame, images: DataFrame, meta: MvMetadata, version: Long, filter: String): Unit =
+    publishWindowReplacement(rows, meta, version, Some(filter -> images))
+
+  def publishWindowReplacement(
+      rows: DataFrame,
+      meta: MvMetadata,
+      version: Long,
+      scoped: Option[(String, DataFrame)]
+  ): Unit = {
     val spark = rows.sparkSession
     val log = DeltaTableVersion
       .deltaLogOption(spark, meta.location)
@@ -502,20 +508,20 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       )
       require(CDCReader.isCDCEnabledOnTable(txn.metadata, spark), "Window target no longer records changes")
       txn.readWholeTable()
-      val opts = new DeltaOptions(
-        Map(
-          "replaceWhere" -> filter,
-          "userMetadata" -> DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
-        ),
-        spark.sessionState.conf
-      )
+      val filter  = scoped.map(_._1)
+      val options = filter.fold(Map("partitionOverwriteMode" -> "static"))(p => Map("replaceWhere" -> p))
+      val tag     = DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+      val opts    = new DeltaOptions(options.updated("userMetadata", tag), spark.sessionState.conf)
       val data =
         WriteIntoDelta(log, SaveMode.Overwrite, opts, Nil, Map.empty, rows).writeAndReturnCommitData(txn, spark)
-      val changes = txn.writeFiles(images)
-      require(changes.nonEmpty && changes.forall(_.isInstanceOf[AddCDCFile]), "Expected explicit window change files")
+      val actions = scoped.fold(data.actions) { case (_, images) =>
+        val changes = txn.writeFiles(images)
+        require(changes.nonEmpty && changes.forall(_.isInstanceOf[AddCDCFile]), "Expected explicit window change files")
+        data.actions.filterNot(_.isInstanceOf[AddCDCFile]) ++ changes
+      }
       txn.commitIfNeeded(
-        data.actions.filterNot(_.isInstanceOf[AddCDCFile]) ++ changes,
-        DeltaOperations.Write(SaveMode.Overwrite, Some(txn.metadata.partitionColumns), Some(filter), opts.userMetadata),
+        actions,
+        DeltaOperations.Write(SaveMode.Overwrite, Some(txn.metadata.partitionColumns), filter, opts.userMetadata),
         tags = data.stringTags
       )
     }

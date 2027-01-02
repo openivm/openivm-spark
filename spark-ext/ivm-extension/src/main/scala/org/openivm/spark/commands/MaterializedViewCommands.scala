@@ -15076,7 +15076,11 @@ case class RefreshMaterializedViewCommand(
               update.step,
               program.state ++ (
                 if (program.plan.publishesWhole)
-                  RepairLimit.measured(spark, update.step == ClockedCdf.WholeStep, started)
+                  RepairLimit.measured(
+                    spark,
+                    update.step == ClockedCdf.WholeStep || update.step == CalendarKeyed.OrderedOverwriteStep,
+                    started
+                  )
                 else Map.empty
               ),
               repaired = update.repaired()
