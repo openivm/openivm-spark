@@ -34,20 +34,18 @@ private[commands] object RefreshLookups {
         view.sourceTables.flatMap { source =>
           SessionCatalogLookup.sessionIdentifier(spark, spark.sessionState.sqlParser.parseMultipartIdentifier(source))
         }
-    val entries =
-      (Seq(public) ++ backing ++ published).filter(_.catalog.forall(_.equalsIgnoreCase("spark_catalog"))) ++ sources
-    val upstreams = upstreamMvDependencies(metaName(name), Some(view)).map(_.deltaLogDataPath)
-    val tables    = (view.location +: view.properties.get(PublishedTable.Location).toSeq) ++ upstreams
     StatementRelations.lookAhead(
       spark,
       names = (Seq(sqlIdent(name)) ++ published.map(sqlIdent)).distinct,
-      entries = entries.distinct,
-      logs = tables.distinct.map(new Path(_))
+      entries = (Seq(public) ++ backing ++ published).filter(_.catalog.forall(_.equalsIgnoreCase("spark_catalog"))),
+      sources = sources,
+      logs = upstreamMvDependencies(metaName(name), Some(view)).map(_.deltaLogDataPath).distinct.map(new Path(_))
     )
   }
 
   /** Before planning: a query of each relation a refresh in session `spark` reads, which asks for the user's rights to
-    * it as every refresh does, and, for each source, a listing of its commits since the version the view last read.
+    * it as every refresh does, and, for each source, a listing of its commits since the version the view last read. The
+    * query of a view over one source asks for that source alone, so nothing is gained by asking first.
     */
   def planning(
       spark: SparkSession,
@@ -55,7 +53,8 @@ private[commands] object RefreshLookups {
       view: MvMetadata,
       cursors: Map[String, Long]
   ): Unit = ahead(spark) {
-    if (StatementRelations.lookAhead(spark, view.sourceTables.distinct :+ sqlIdent(name))) StatementSnapshots.admit()
+    val sources = view.sourceTables.distinct
+    if (sources.size > 1 && StatementRelations.lookAhead(spark, sources :+ sqlIdent(name))) StatementSnapshots.admit()
     cursors.foreach { case (source, cursor) =>
       DeltaTableVersion
         .deltaLogOption(spark, source)

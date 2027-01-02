@@ -53,9 +53,10 @@ private[spark] object StatementRelations {
       }
   }
 
-  /** Looks at the relations `names`, the catalog entries `entries` and the latest commits of `logs` at the same time,
-    * for a planning statement that is about to ask for them one by one (see [[StatementSnapshots.planning]]). What
-    * fails is looked up again, and fails, where it is asked for.
+  /** Looks at the relations `names`, the catalog entries `entries`, the entries and the latest commits of `sources`, and
+    * the latest commits of `logs` at the same time, for a planning statement that is about to ask for them one by one
+    * (see [[StatementSnapshots.planning]]). Resolving a relation looks at its table's commits as well. What fails is
+    * looked up again, and fails, where it is asked for.
     *
     * @return whether the statement now has a query of each of `names`
     */
@@ -63,6 +64,7 @@ private[spark] object StatementRelations {
       spark: SparkSession,
       names: Seq[String],
       entries: Seq[TableIdentifier] = Nil,
+      sources: Seq[TableIdentifier] = Nil,
       logs: Seq[Path] = Nil
   ): Boolean = {
     val kept                 = StatementSnapshots.relations(spark).fold(Set.empty[TableIdentifier])(_.keySet.toSet)
@@ -71,10 +73,13 @@ private[spark] object StatementRelations {
     val conf                 = spark.sessionState.newHadoopConf()
     def uri(path: Path): URI = path.getFileSystem(conf).makeQualified(path).toUri.normalize()
     val paths                = logs.map(path => uri(path) -> path).toMap
-    val tables = entries.filter(StatementSnapshots.knownEntry(spark, _).isEmpty).map { id =>
+    val tables = (entries ++ sources).distinct.filter(StatementSnapshots.knownEntry(spark, _).isEmpty).map { id =>
       id -> LookupCache.start(spark) {
         val table = SessionCatalogLookup.getTableMetadata(spark, id)
-        if (table.tableType != CatalogTableType.VIEW && !paths.contains(uri(new Path(table.location))))
+        if (
+          sources.contains(id) && table.tableType != CatalogTableType.VIEW &&
+          !paths.contains(uri(new Path(table.location)))
+        )
           DeltaTableVersion.registeredLog(spark, table).foreach(_.update())
         table
       }
