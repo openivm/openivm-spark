@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import java.lang.reflect.InvocationTargetException
+
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, Dataset, SparkSession}
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOptions, OptimisticTransaction}
@@ -20,8 +22,10 @@ private[spark] trait BackingWrite extends OptimisticTransaction {
   abstract override def registerPostCommitHook(hook: PostCommitHook): Unit =
     if (keys.isEmpty || (hook ne AutoCompact)) super.registerPostCommitHook(hook)
 
-  // Fabric 4.1 MERGE calls this overload directly. Its fast copy bypasses ordering and the check.
-  def writeFiles(data: Dataset[_], fastCopy: Boolean): Seq[FileAction] = writeFiles(data)
+  // Fabric 4.1 MERGE calls this overload directly. It copies fast only the rows it leaves unchanged. Those come from the
+  // table, so they need no check, but a fast copy bypasses ordering.
+  def writeFiles(data: Dataset[_], fastCopy: Boolean): Seq[FileAction] =
+    if (fastCopy && keys.isEmpty) BackingWrite.copied(this, data) else writeFiles(data)
 
   // Non-OPTIMIZE writes share this entry point. Fabric moves the four-argument implementation
   // to another trait, so an OSS super call to that overload cannot link there.
@@ -63,6 +67,20 @@ private[spark] object BackingWrite {
     layout(txn)
       .filter(_ => EmptyTextPartitions.columns(txn.snapshot.metadata.partitionSchema).nonEmpty)
       .flatMap(_.refuses)
+
+  // OSS Delta has no such overload to compile against.
+  private lazy val copy = classOf[OptimisticTransaction].getMethod(
+    "writeFiles",
+    classOf[Dataset[_]],
+    classOf[Option[_]],
+    java.lang.Boolean.TYPE,
+    classOf[Seq[_]],
+    java.lang.Boolean.TYPE
+  )
+
+  private def copied(txn: OptimisticTransaction, rows: Dataset[_]): Seq[FileAction] =
+    try copy.invoke(txn, rows, None, Boolean.box(false), Nil, Boolean.box(true)).asInstanceOf[Seq[FileAction]]
+    catch { case error: InvocationTargetException => throw error.getCause }
 
   def applies(txn: OptimisticTransaction): Boolean = keys(txn).nonEmpty || refuses(txn).nonEmpty
 
