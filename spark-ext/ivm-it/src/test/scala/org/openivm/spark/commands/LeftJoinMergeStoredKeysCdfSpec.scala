@@ -16,8 +16,9 @@ import scala.collection.mutable
 class LeftJoinMergeStoredKeysCdfSpec extends IvmParitySpecBase("left-join-merge-stored-keys") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
     Map(
-      FeatureGate.StateSyncAsyncEnabledKey -> "false",
-      FeatureGate.ProfileRefreshKey        -> "true",
+      FeatureGate.StateSyncAsyncEnabledKey   -> "false",
+      FeatureGate.ProfileRefreshKey          -> "true",
+      "spark.databricks.delta.stats.collect" -> "true",
       // Allow Spark's 1 MiB hash page plus the changed keys and index. The stored rows do not.
       "spark.buffer.pageSize"                -> "1m",
       "spark.sql.autoBroadcastJoinThreshold" -> "2097152"
