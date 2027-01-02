@@ -5,7 +5,7 @@ import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.delta.{DeltaLog, OptimisticTransaction}
 import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.functions.lit
-import org.openivm.spark.common.{FeatureGate, MvCatalog}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** Delta stores an empty text partition key as NULL, so a refresh can miss the stored rows it must replace (#819). */
@@ -51,9 +51,10 @@ class EmptyTextPartitionsCdfSpec extends IvmParitySpecBase("empty-text-partition
     ()
   }
 
-  private def state(view: String): (Map[String, _], Long, Seq[Row]) = {
+  private def state(view: String): (MvMetadata, Set[String], Long, Seq[Row]) = {
     val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
-    (meta.changeWatermarks, mvDataVersion(view), spark.table(view).collect().toSeq.sortBy(_.toString))
+    val tables = spark.catalog.listTables().collect().map(_.name).toSet
+    (meta, tables, mvDataVersion(view), spark.table(view).collect().toSeq.sortBy(_.toString))
   }
 
   private def refused(view: String): Unit = {

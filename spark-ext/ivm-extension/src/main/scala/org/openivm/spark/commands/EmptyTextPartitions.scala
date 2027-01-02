@@ -4,7 +4,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, LeafNode, LogicalPlan, Project}
-import org.apache.spark.sql.functions.{col, lit, octet_length, raise_error, when}
+import org.apache.spark.sql.functions.{lit, octet_length, raise_error, when}
 import org.apache.spark.sql.types.{StringType, StructType}
 import org.openivm.spark.common.RefreshTypeCode
 
