@@ -7,7 +7,10 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class OwnedInnerRankSpec extends IvmParitySpecBase("owned-inner-rank") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
-    super.extraSparkConf + (FeatureGate.ProfileRefreshKey -> "true")
+    super.extraSparkConf ++ Map(
+      FeatureGate.ProfileRefreshKey        -> "true",
+      FeatureGate.StateSyncAsyncEnabledKey -> "false"
+    )
 
   it("keeps computed partition keys, exact order and hidden NULL winners behind the rank filter") {
     sql(
