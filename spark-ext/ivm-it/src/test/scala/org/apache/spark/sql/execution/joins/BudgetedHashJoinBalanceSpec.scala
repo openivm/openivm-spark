@@ -247,7 +247,7 @@ class BudgetedHashJoinBalanceSpec extends IvmParitySpecBase("budgeted-join-balan
 
   it("leaves ordinary, disabled, nondeterministic and unmeasured probes on their original reader tasks") {
     check(reader(largeStage), balanced = false, settings = Map(FeatureGate.TextScanGuardScopeKey -> "false"))
-    val conf = SparkSessionAccess.contextConf(spark)
+    val conf     = SparkSessionAccess.contextConf(spark)
     val previous = conf.getOption(FeatureGate.EnabledKey)
     try {
       conf.set(FeatureGate.EnabledKey, "false")
