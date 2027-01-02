@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -10,12 +11,14 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class AppendStateSummaryDeltaSpec extends IvmParitySpecBase("append-state-summary-delta") with CdfMode {
   override protected def sparkMaster: String = "local[2]"
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.ProfileRefreshKey              -> "true",
-    FeatureGate.StateSyncAsyncEnabledKey       -> "false",
-    FeatureGate.DeltaAutoCompactKey            -> "false",
-    FeatureGate.AppendStateSummariesEnabledKey -> "true",
-    FeatureGate.MaintainedDeltasEnabledKey     -> "true",
-    "spark.sql.session.timeZone"               -> "UTC"
+    FeatureGate.ProfileRefreshKey                   -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey            -> "false",
+    FeatureGate.DeltaAutoCompactKey                 -> "false",
+    FeatureGate.AppendStateSummariesEnabledKey      -> "true",
+    "spark.databricks.delta.history.metricsEnabled" -> "true",
+    "spark.sql.files.maxPartitionBytes"             -> "1024",
+    "spark.sql.files.openCostInBytes"               -> "1024",
+    "spark.sql.session.timeZone"                    -> "UTC"
   )
 
   private val json    = new ObjectMapper()
@@ -57,9 +60,9 @@ class AppendStateSummaryDeltaSpec extends IvmParitySpecBase("append-state-summar
   }
 
   /** The generations of the summaries `view` keeps, oldest first: `v` for a whole summary or `d` for a delta, and its
-    * rows.
+    * rows and written bytes.
     */
-  private def held(view: String): Seq[(Char, Long)] = {
+  private def held(view: String): Seq[(Char, Long, Long)] = {
     val location = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get.location
     val root     = MaintainedReads.rootOf(spark, location)
     val fs       = root.getFileSystem(spark.sessionState.newHadoopConf())
@@ -70,7 +73,10 @@ class AppendStateSummaryDeltaSpec extends IvmParitySpecBase("append-state-summar
         .filter(_.isDirectory)
         .flatMap(folder => fs.listStatus(folder.getPath).toSeq.filter(_.isDirectory).map(_.getPath))
         .sortBy(_.getName.substring(1, 21))
-        .map(path => path.getName.head -> spark.read.format("delta").load(path.toString).count())
+        .map { path =>
+          val bytes = MaintainedReads.firstCommit(spark, path).get.operationMetrics.get("numOutputBytes").toLong
+          (path.getName.head, spark.read.format("delta").load(path.toString).count(), bytes)
+        }
   }
 
   private def latest(source: String): String =
@@ -83,22 +89,39 @@ class AppendStateSummaryDeltaSpec extends IvmParitySpecBase("append-state-summar
     sql(s"CREATE TABLE apsd_events $events USING DELTA")
     append("apsd_events", 0L, 1200L, "concat('k', CAST(id % 400 AS STRING))")
     create("apsd_latest", latest(s"apsd_events $options"))
+    create("apsd_whole", latest(s"apsd_events $options"))
+    def whole(): Unit = {
+      spark.conf.set(FeatureGate.MaintainedDeltasEnabledKey, "false")
+      try refresh("apsd_whole")
+      finally spark.conf.unset(FeatureGate.MaintainedDeltasEnabledKey)
+      assertMvCorrect("apsd_whole", latest("apsd_events"))
+    }
     append("apsd_events", 1200L, 1210L, "concat('k', CAST(id % 5 AS STRING))")
     val first = refresh("apsd_latest")
     appendState(first) shouldBe "summarized"
     summaries(first) shouldBe Seq("rebuilt:no_state whole")
     assertMvCorrect("apsd_latest", latest("apsd_events"))
+    whole()
     // Later events of three known keys.
     append("apsd_events", 1210L, 1216L, "concat('k', CAST(10 + id % 3 AS STRING))")
     val second = refresh("apsd_latest")
     appendState(second) shouldBe "summarized"
     summaries(second) shouldBe Seq("updated delta:3@1")
     assertMvCorrect("apsd_latest", latest("apsd_events"))
+    whole()
+    val sparse = held("apsd_latest").last
+    val full   = held("apsd_whole").last
+    sparse._2 shouldBe 3L
+    full._2 shouldBe 400L
+    sparse._3 should be < full._3
     // An event of a known key and one of a new key.
     append("apsd_events", 1216L, 1218L, "CASE WHEN id = 1216 THEN 'k20' ELSE 'k400' END")
     summaries(refresh("apsd_latest")) shouldBe Seq("updated delta:2@2")
     assertMvCorrect("apsd_latest", latest("apsd_events"))
-    held("apsd_latest") shouldBe Seq('v' -> 400L, 'd' -> 3L, 'd' -> 2L)
+    whole()
+    held("apsd_latest").map { case (kind, rows, _) => kind -> rows } shouldBe
+      Seq('v' -> 400L, 'd' -> 3L, 'd' -> 2L)
+    held("apsd_latest").last._3 should be < held("apsd_whole").last._3
   }
 
   it("adds to the deltas an earlier driver wrote") {
@@ -122,5 +145,79 @@ class AppendStateSummaryDeltaSpec extends IvmParitySpecBase("append-state-summar
       summaries(after) shouldBe Seq("updated delta:1@2")
       assertMvCorrect("apsd_restart_mv", latest("apsd_restart"))
     } finally restartSpark(extraSparkConf)
+  }
+
+  it("keeps small summaries whole and honors session overrides ahead of SparkConf") {
+    val off = extraSparkConf + (FeatureGate.MaintainedDeltasEnabledKey -> "FaLsE")
+    try {
+      restartSpark(off)
+      sql(s"CREATE TABLE apsd_policy $events USING DELTA")
+      append("apsd_policy", 0L, 120L, "concat('k', CAST(id % 40 AS STRING))")
+      create("apsd_policy_mv", latest(s"apsd_policy $options"))
+      append("apsd_policy", 120L, 121L, "'k1'")
+      summaries(refresh("apsd_policy_mv")) shouldBe Seq("rebuilt:no_state whole")
+      // Large by the fixture's file budgets, but explicitly disabled in SparkConf.
+      spark.conf.unset(FeatureGate.MaintainedDeltasEnabledKey)
+      append("apsd_policy", 121L, 122L, "'k2'")
+      summaries(refresh("apsd_policy_mv")) shouldBe Seq("updated whole")
+      assertMvCorrect("apsd_policy_mv", latest("apsd_policy"))
+      // Explicit on wins over SparkConf and small-summary admission alike.
+      spark.conf.set("spark.sql.files.maxPartitionBytes", "128m")
+      spark.conf.set(FeatureGate.MaintainedDeltasEnabledKey, "TrUe")
+      append("apsd_policy", 122L, 123L, "'k3'")
+      summaries(refresh("apsd_policy_mv")) shouldBe Seq("updated delta:1@1")
+      assertMvCorrect("apsd_policy_mv", latest("apsd_policy"))
+    } finally restartSpark(extraSparkConf)
+
+    sql(s"CREATE TABLE apsd_small $events USING DELTA")
+    append("apsd_small", 0L, 120L, "concat('k', CAST(id % 40 AS STRING))")
+    create("apsd_small_mv", latest(s"apsd_small $options"))
+    spark.conf.set("spark.sql.files.maxPartitionBytes", "128m")
+    try {
+      append("apsd_small", 120L, 121L, "'k1'")
+      summaries(refresh("apsd_small_mv")) shouldBe Seq("rebuilt:no_state whole")
+      append("apsd_small", 121L, 122L, "'k2'")
+      summaries(refresh("apsd_small_mv")) shouldBe Seq("updated whole")
+      assertMvCorrect("apsd_small_mv", latest("apsd_small"))
+    } finally spark.conf.set("spark.sql.files.maxPartitionBytes", "1024")
+    append("apsd_small", 122L, 123L, "'k3'")
+    summaries(refresh("apsd_small_mv")) shouldBe Seq("updated delta:1@1")
+    assertMvCorrect("apsd_small_mv", latest("apsd_small"))
+  }
+
+  it("keeps whole writes when size metadata is unavailable, then admits a measured base") {
+    def discardCachedChecksums(): Unit = {
+      val location =
+        MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("apsd_unmeasured_mv")).get.location
+      val root = MaintainedReads.rootOf(spark, location)
+      val fs   = root.getFileSystem(spark.sessionState.newHadoopConf())
+      fs.listStatus(root).foreach { folder =>
+        MaintainedReads.list(fs, folder.getPath).foreach(g => DeltaLog.invalidateCache(spark, g.path))
+      }
+    }
+    spark.conf.set("spark.databricks.delta.history.metricsEnabled", "false")
+    spark.conf.set("spark.databricks.delta.writeChecksumFile.enabled", "false")
+    try {
+      sql(s"CREATE TABLE apsd_unmeasured $events USING DELTA")
+      append("apsd_unmeasured", 0L, 120L, "concat('k', CAST(id % 40 AS STRING))")
+      create("apsd_unmeasured_mv", latest(s"apsd_unmeasured $options"))
+      append("apsd_unmeasured", 120L, 121L, "'k1'")
+      summaries(refresh("apsd_unmeasured_mv")) shouldBe Seq("rebuilt:no_state whole")
+      // Delta 4 can retain an in-memory checksum even when writing checksum files is disabled.
+      discardCachedChecksums()
+      append("apsd_unmeasured", 121L, 122L, "'k2'")
+      summaries(refresh("apsd_unmeasured_mv")) shouldBe Seq("updated whole")
+      assertMvCorrect("apsd_unmeasured_mv", latest("apsd_unmeasured"))
+      discardCachedChecksums()
+      spark.conf.set("spark.databricks.delta.history.metricsEnabled", "true")
+      append("apsd_unmeasured", 122L, 123L, "'k3'")
+      summaries(refresh("apsd_unmeasured_mv")) shouldBe Seq("updated whole")
+      append("apsd_unmeasured", 123L, 124L, "'k4'")
+      summaries(refresh("apsd_unmeasured_mv")) shouldBe Seq("updated delta:1@1")
+      assertMvCorrect("apsd_unmeasured_mv", latest("apsd_unmeasured"))
+    } finally {
+      spark.conf.set("spark.databricks.delta.history.metricsEnabled", "true")
+      spark.conf.unset("spark.databricks.delta.writeChecksumFile.enabled")
+    }
   }
 }
