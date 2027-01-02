@@ -173,6 +173,20 @@ package org.openivm.spark.commands {
       }
     }
 
+    it("counts the exact Spark version only for a query that reads it") {
+      def plan(value: String) = spark.sql(s"SELECT $value AS v").queryExecution.analyzed
+      val settings            = FullSourceSnapshot.settings(spark)
+      FullSourceSnapshot.settings(spark, plans = Seq(plan("upper('a')"))) shouldBe settings
+      FullSourceSnapshot.settings(spark, plans = Seq(plan("upper(version())"))) should not be settings
+      def window(value: String) =
+        WindowPartitionKeys
+          .baselineSettings(spark, org.openivm.spark.common.RefreshTypeCode.WindowPartition, false, plan(value), false)
+          .get
+          ._2
+      window("upper(version())") should not be window("upper('a')")
+      WindowPartitionKeys.matchesSettings(spark, window("upper(version())"), plan("upper(version())")) shouldBe true
+    }
+
     it("normalizes patch and vendor builds without accepting another Spark line or prerelease") {
       SparkRelease("4.1.1.5.5.123.1") shouldBe SparkRelease("4.1.1.5.5.456.2")
       SparkRelease("4.1.1.5.5-20270115") shouldBe "4.1"

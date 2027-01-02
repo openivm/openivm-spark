@@ -7387,7 +7387,10 @@ case class CreateMaterializedViewCommand(
       case _    => None
     }
     val stagedLoad =
-      if (freshCdf && requiredColumns.isEmpty && (managedRoot.nonEmpty || !dataFs.exists(dataPath)))
+      if (
+        freshCdf && requiredColumns.isEmpty &&
+        ((managedRoot.nonEmpty && dataIdent == name) || !dataFs.exists(dataPath))
+      )
         stageParent
           .filter { parent =>
             Set("file", "abfs", "abfss")(dataFs.getScheme) &&
@@ -24860,8 +24863,18 @@ case class DropMaterializedViewCommand(
             Map("message" -> s"Materialized view '$viewName' changed during DROP admission")
           )
       }
+      var listings = Vector.empty[Set[(String, String, Option[String])]]
+      def generations(views: Seq[MvMetadata]): Set[(String, String, Option[String])] = views.map { view =>
+        val identity = StreamingDependencyCatalog.materializedIdentity(metaName(view.name))
+        (identity, view.location, view.properties.get(MvMetadata.TargetDeltaTableIdKey))
+      }.toSet
       def discover(meta: MvMetadata): StreamingTableManager.CascadePlan =
-        StreamingTableManager.resolveMaterializedCascadePlan(spark, meta, restrict = !allowCascade)
+        StreamingTableManager.resolveMaterializedCascadePlan(
+          spark,
+          meta,
+          restrict = !allowCascade,
+          listed = views => listings :+= generations(views)
+        )
 
       def changedDependencies(): Nothing = {
         planned = None
@@ -24888,6 +24901,10 @@ case class DropMaterializedViewCommand(
             checkGeneration(meta)
             val next = discover(meta)
             planned.foreach(requireSameGenerations(_, next))
+            // A first plan that failed names no readers. Only those it listed may be dropped.
+            val known = if (listings.size > 1) listings.head else Set.empty[(String, String, Option[String])]
+            val later = (listings.last -- known).map(_._1)
+            if (next.descendants.exists(t => later(t.identity))) changedDependencies()
             next
           }
         }

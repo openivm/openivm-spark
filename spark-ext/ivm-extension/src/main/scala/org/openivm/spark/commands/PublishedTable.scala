@@ -99,6 +99,28 @@ private[commands] object PublishedTable {
 
   private def generation(meta: MvMetadata): String = meta.properties(MvMetadata.TargetDeltaTableIdKey)
 
+  /** Refuses to take the destination of `meta` from another registered view that owns it or declared it before it
+    * published there, as a handoff or a reclaim that stopped does: that view could never publish again. A handoff
+    * guard releases the owner it names, and a view whose table was handed on since declares nothing.
+    */
+  private def requireUnclaimed(
+      spark: SparkSession,
+      meta: MvMetadata,
+      own: String,
+      path: String,
+      owner: Option[String]
+  ): Unit = {
+    val released = meta.properties.contains(Previous)
+    require(
+      MvCatalog.noneRegistered(spark) { other =>
+        def is(id: String) = MvCatalog.generation(other) == id
+        def waits          = owner.forall(id => Seq(Prior, RetiredOwner).exists(other.properties.get(_).contains(id)))
+        !is(own) && (if (owner.exists(is)) !released else intendsDestination(other, path) && waits)
+      },
+      "Cannot replace another publisher's table"
+    )
+  }
+
   def schemaMatches(table: TableIdentifier, expected: StructType, actual: StructType): Unit =
     require(
       DataType.equalsIgnoreNullability(expected, actual),
@@ -163,6 +185,8 @@ private[commands] object PublishedTable {
       plain(spark, meta, head)
       val id    = head.metadata.id
       val owner = head.metadata.configuration.get(Owner)
+      if (old.isEmpty)
+        requireUnclaimed(spark, meta, DeltaTableVersion.requireSnapshot(spark, meta.location).metadata.id, path, owner)
       val prior = old match {
         case Some(view) =>
           require(!changesDestination(view, props), "Replacement changes publication destination")
@@ -173,12 +197,7 @@ private[commands] object PublishedTable {
           continuous(head)
           owner
         case None =>
-          if (replaces(props))
-            require(
-              owner.forall(MvCatalog.generationUnregistered(spark, _)),
-              "Cannot replace another publisher's table"
-            )
-          else
+          if (!replaces(props))
             require(
               owner.isEmpty && props.get(Takeover).contains(s"$id@${head.version}"),
               "Takeover requires the original unowned Delta UUID@version"
@@ -245,7 +264,7 @@ private[commands] object PublishedTable {
       )
     }
     require(
-      owner.forall(o => o == generation(meta) || retired.contains(o) && MvCatalog.generationUnregistered(spark, o)),
+      owner.forall(o => o == generation(meta) || retired.contains(o)),
       "Cannot replace another publisher's table"
     )
     validateCatalogRegistration(
@@ -414,6 +433,8 @@ private[commands] object PublishedTable {
           "Publisher backing table changed before commit"
         )
         CommandConcurrencyInjection.publicationCommit(committed = false)
+        if (creating && !fresh && !attached && (retake || first || props.contains(Previous)))
+          requireUnclaimed(spark, meta, owner, path, state.get(Owner))
         if (retake) {
           val latest = log.update()
           require(

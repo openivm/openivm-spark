@@ -126,8 +126,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         baseline.startsWith(s"${spark.version}:${scope.tag}:")
     )
 
-  private def effectiveInputs(spark: SparkSession, ignored: Set[String], semantic: Boolean): List[Map[String, String]] =
-    if (semantic) List(SqlSettingsDigestInput.semantic(spark, ignored ++ Physical))
+  private def effectiveInputs(
+      spark: SparkSession,
+      ignored: Set[String],
+      semantic: Boolean,
+      plan: LogicalPlan
+  ): List[Map[String, String]] =
+    if (semantic)
+      List(
+        SqlSettingsDigestInput.semantic(spark, ignored ++ Physical) ++
+          SqlSettingsDigestInput.readVersion(spark, Seq(plan))
+      )
     else SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput.effective(spark, ignored ++ Physical))
 
   // Spark reads spark.sql.binaryOutputStyle where it renders bytes as text (casts, pretty
@@ -191,7 +200,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val scope   = recorded(spark, baseline)
     // Old cuts hashed display strings, including the zone and lazily registered defaults.
     val inputs =
-      if (scope.isDefined) effectiveInputs(spark, ignored, baseline.contains(":semantic:"))
+      if (scope.isDefined) effectiveInputs(spark, ignored, baseline.contains(":semantic:"), plan)
       else SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark, ignored))
     def accepts(input: Map[String, String]) = scope match {
       case Some(proof) => proof.matches(spark, input, baseline, plan)
@@ -253,7 +262,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // renders binary values as text, so the full digest still matches.
       val plans   = query +: repairQuery.toList
       val ignored = SqlSettingsDigestInput.unusedCatalogOptions(spark, plans)
-      val input   = SqlSettingsDigestInput.semantic(spark, ignored ++ Physical)
+      val input = SqlSettingsDigestInput.semantic(spark, ignored ++ Physical) ++
+        SqlSettingsDigestInput.readVersion(spark, plans)
       scopes.find(scope => plans.forall(scope.permits)).map(scope => key -> scope.digest(spark, input, exact = true))
     }
 
@@ -4778,7 +4788,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       effectiveInputs(
         spark,
         SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan)),
-        semantic
+        semantic,
+        plan
       ).flatMap { input =>
         if (
           scope.raw && formatsBinary(plan) &&

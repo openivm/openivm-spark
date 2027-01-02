@@ -1317,7 +1317,7 @@ private[commands] object MaintainedReads extends Logging {
       if (inputs.size != summary.inputs.size) unavailable(summary, "no_replay_policy", -1L)
       else {
         def folder(release: String): String = signature(spark, input.meta, index, summary, inputs, release)
-        val current = folder(if (exactBuildForTesting) spark.version else SparkRelease(spark.version))
+        val current = folder(if (exactBuildForTesting) spark.version else SparkRelease.of(spark, summary.node))
         // An earlier engine signed the exact Spark build. Its folder stays in use in place, since not every store
         // renames a folder atomically.
         val kept =

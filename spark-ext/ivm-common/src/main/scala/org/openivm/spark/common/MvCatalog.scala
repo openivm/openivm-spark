@@ -1119,7 +1119,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       .sortBy(m => serializeName(m.name))
   }
 
-  def generationUnregistered(spark: SparkSession, generation: String): Boolean = {
+  def noneRegistered(spark: SparkSession, matches: MvMetadata => Boolean): Boolean = {
     OpenIvmStateSync.maybeRestore(spark)
     OpenIvmStatePaths.mvDbPathsForOwnershipProof(spark).forall { path =>
       val stored = OpenIvmStateBarrier.withMetadataRead(path) {
@@ -1136,7 +1136,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
               else throw new java.io.IOException(s"Cannot read MV registration at $path")
             }
       }
-      stored.forall(MvCatalog.hasDifferentGeneration(_, generation))
+      !stored.exists(matches)
     }
   }
 
@@ -2128,16 +2128,16 @@ object MvCatalog {
   def listReadOnly(spark: SparkSession): Seq[MvMetadata] =
     committedCatalog(spark).fold(backend(spark).listReadOnly(spark))(_.views)
 
-  private[common] def hasDifferentGeneration(meta: MvMetadata, generation: String): Boolean = {
-    val stored = meta.properties.get(MvMetadata.TargetDeltaTableIdKey).filter(_.nonEmpty).getOrElse {
+  /** The Delta table ID a registration names, which every registration records. */
+  private[spark] def generation(meta: MvMetadata): String =
+    meta.properties.get(MvMetadata.TargetDeltaTableIdKey).filter(_.nonEmpty).getOrElse {
       throw new IllegalStateException(s"Missing Delta generation for ${meta.name}")
     }
-    stored != generation
-  }
 
-  private[spark] def generationUnregistered(spark: SparkSession, generation: String): Boolean =
-    if (FeatureGate.deltaCatalogEnabled(spark)) DeltaMvCatalogBackend.generationUnregistered(spark, generation)
-    else RocksDbMvCatalogBackend.generationUnregistered(spark, generation)
+  /** Whether no registration matches, proven from every one of them: an unreadable registration fails. */
+  private[spark] def noneRegistered(spark: SparkSession)(matches: MvMetadata => Boolean): Boolean =
+    if (FeatureGate.deltaCatalogEnabled(spark)) DeltaMvCatalogBackend.noneRegistered(spark, matches)
+    else RocksDbMvCatalogBackend.noneRegistered(spark, matches)
 
   def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata] =
     OpenIvmStateBarrier.withMutation(spark, writer = false) { backend(spark).viewsForSource(spark, table) }

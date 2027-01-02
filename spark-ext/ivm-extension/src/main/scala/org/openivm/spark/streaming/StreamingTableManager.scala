@@ -751,7 +751,7 @@ object StreamingTableManager {
     val drop        = planned.get
     val target      = drop.target
     val manifest    = drop.manifest
-    val plan        = resolveCascadePlan(spark, dropNode(drop), forDrop = true)
+    val plan        = resolveCascadePlan(spark, dropNode(drop), forDrop = true, new MaterializedCascadeSources(spark))
     val descendants = plan.descendants
     insight.selectBranch(org.openivm.spark.insights.OpenIvmInsightsContract.BranchCode.S8)
     StreamingInsightEvents.branch(
@@ -788,7 +788,12 @@ object StreamingTableManager {
           StreamingTableRegistry.withTargetLocks(spark, streamingLockKeys, admissionDeadline) {
             if (StreamingDropRecovery.resolve(spark, name) != planned)
               StreamingTableErrors.invalid(s"Target ${target.sqlIdentifier} changed during DROP admission")
-            val verifiedPlan = resolveCascadePlan(spark, dropNode(drop), forDrop = true, plan.observed)
+            val verifiedPlan = resolveCascadePlan(
+              spark,
+              dropNode(drop),
+              forDrop = true,
+              new MaterializedCascadeSources(spark, plan.observed)
+            )
             if (verifiedPlan != plan)
               StreamingTableErrors.invalid(
                 s"Downstream dependencies for ${target.sqlIdentifier} changed during DROP admission"
@@ -804,7 +809,12 @@ object StreamingTableManager {
             ) {
               if (
                 StreamingDropRecovery.resolve(spark, name) != planned ||
-                resolveCascadePlan(spark, dropNode(drop), forDrop = true, plan.observed) != plan
+                resolveCascadePlan(
+                  spark,
+                  dropNode(drop),
+                  forDrop = true,
+                  new MaterializedCascadeSources(spark, plan.observed)
+                ) != plan
               )
                 StreamingTableErrors.invalid(
                   s"Target or dependencies of ${target.sqlIdentifier} changed after stopping"
@@ -1988,7 +1998,13 @@ object StreamingTableManager {
         .copy(dependencySources = StreamingDependencyWitness.materializedSources(spark, meta)),
       formatVersion = 1
     )
-    val descendants = resolveCascadePlan(spark, root, forDrop = false, restrict = true).descendants
+    val descendants = resolveCascadePlan(
+      spark,
+      root,
+      forDrop = false,
+      new MaterializedCascadeSources(spark),
+      restrict = true
+    ).descendants
     descendants.foreach { target =>
       require(target.kind == "materialized", "A streaming dependent requires a separate recovery plan")
       val name = tableIdentifier(target.name)
@@ -2014,12 +2030,15 @@ object StreamingTableManager {
       spark: SparkSession,
       meta: MvMetadata,
       observed: MaterializedCascadeSources.Observed = MaterializedCascadeSources.Observed.Empty,
-      restrict: Boolean = false
+      restrict: Boolean = false,
+      listed: Seq[MvMetadata] => Unit = _ => ()
   ): CascadePlan = {
+    val sources = new MaterializedCascadeSources(spark, observed)
+    listed(sources.registered)
     val root = materializedNode(spark, meta)
     val recovering = targetAbsent(spark, root.target) &&
       StreamingDropRecovery.materializedRootArchive(spark, root.target).nonEmpty
-    resolveCascadePlan(spark, root.copy(unlinked = recovering), forDrop = true, observed, restrict)
+    resolveCascadePlan(spark, root.copy(unlinked = recovering), forDrop = true, sources, restrict)
   }
 
   private final case class CascadeNode(
@@ -2107,20 +2126,19 @@ object StreamingTableManager {
       root: CascadeNode,
       forDrop: Boolean = false
   ): Seq[StreamingTableCascadeTarget] =
-    resolveCascadePlan(spark, root, forDrop).descendants
+    resolveCascadePlan(spark, root, forDrop, new MaterializedCascadeSources(spark)).descendants
 
   private def resolveCascadePlan(
       spark: SparkSession,
       root: CascadeNode,
       forDrop: Boolean,
-      observed: MaterializedCascadeSources.Observed = MaterializedCascadeSources.Observed.Empty,
+      sources: MaterializedCascadeSources,
       restrict: Boolean = false
   ): CascadePlan = {
     val visiting = mutable.Set.empty[String]
     val visited  = mutable.Set.empty[String]
     val ordered  = mutable.ArrayBuffer.empty[StreamingTableCascadeTarget]
     val parents  = mutable.Map.empty[String, mutable.Map[String, StreamingTableCascadeTarget]]
-    val sources  = new MaterializedCascadeSources(spark, observed)
 
     val parked = mutable.ArrayBuffer.empty[String]
     def visit(parent: CascadeNode, cause: Option[String]): Unit = {
