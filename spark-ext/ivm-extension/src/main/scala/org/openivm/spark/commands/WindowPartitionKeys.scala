@@ -5497,12 +5497,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (most && writeWhole("owners")) return
       val optimized = ranged(scoped)
       // A ranked view writes these rows too when no suffix restages them, so they are measured either way.
-      val selected = planner.stage(
+      def select = planner.stage(
         optimized.getOrElse(scoped),
         s"${kind}_selected_rows",
         forWrite = ordinal.isEmpty,
         measure = true
       )
+      // Constraint propagation copies a condition on all columns of a row for every subset that a projection renames.
+      val selected = if (planner.keyedByRow) MvCommandHelper.withBoundedWritePlanning(spark)(select) else select
       def marked(name: String, added: Boolean) =
         selected.rows.where(selected.rows.col(name) === added).drop(name)
       // The rows of the added input rows. The rows read again for the owners in `keys` hold them too.

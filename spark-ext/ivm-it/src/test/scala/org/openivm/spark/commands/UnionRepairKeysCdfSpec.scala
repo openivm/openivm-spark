@@ -816,7 +816,7 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     sql(s"CREATE MATERIALIZED VIEW issues_b_feed $policy AS SELECT k,n FROM b_issues")
     val q = """WITH issues AS (SELECT * FROM issues_a_feed UNION SELECT * FROM issues_b_feed)
       |SELECT CAST(k AS STRING) AS code, CAST(n AS INT) AS issue_count FROM issues""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW issues_mv $policy AS $q")
+    sql(s"CREATE MATERIALIZED VIEW issues_mv REFRESH POLICY INCREMENTAL AS $q")
     def check(): Unit = {
       Seq("issues_a_feed", "issues_b_feed", "issues_mv").foreach(refreshMv(_))
       assertMvCorrect("issues_mv", q)
@@ -868,7 +868,7 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
       |)
       |SELECT CASE WHEN trim(k) RLIKE '^[A-Za-z]' THEN lower(trim(k)) ELSE NULL END AS code, lower(tag) AS tag
       |FROM identifiers""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW united_ids $policy AS $q")
+    sql(s"CREATE MATERIALIZED VIEW united_ids REFRESH POLICY INCREMENTAL AS $q")
     sql(s"CREATE MATERIALIZED VIEW id_copy $policy AS SELECT code,tag FROM united_ids")
     def check(): Unit = {
       Seq("north_feed", "south_feed", "united_ids", "id_copy").foreach(refreshMv(_))

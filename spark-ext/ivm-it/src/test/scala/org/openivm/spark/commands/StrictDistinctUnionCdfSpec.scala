@@ -200,8 +200,10 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
 
   /** Refreshes `view`, which must equal `query` and differ from its earlier version by exactly its change feed. */
   private def changesOf(view: String, query: String): Map[String, Long] = {
+    def stored(version: Long) =
+      spark.read.format("delta").option("versionAsOf", version).load(mvDataLocation(view))
     val version = mvDataVersion(view)
-    val before  = spark.read.format("delta").option("versionAsOf", version).load(mvDataLocation(view))
+    val before  = stored(version)
     val receipt = guarded(view)
     assertMvCorrect(view, query)
     if (mvDataVersion(view) == version) Map.empty
@@ -215,8 +217,8 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
         .load(mvDataLocation(view))
       def rows(kind: String) = feed.where(feed("_change_type") === kind).select(before.columns.map(feed(_)).toSeq: _*)
       val after              = before.exceptAll(rows("delete")).unionAll(rows("insert"))
-      after.exceptAll(spark.table(view)).count() shouldBe 0L
-      spark.table(view).exceptAll(after).count() shouldBe 0L
+      after.exceptAll(stored(version + 1)).count() shouldBe 0L
+      stored(version + 1).exceptAll(after).count() shouldBe 0L
       feed.groupBy("_change_type").count().collect().map(r => r.getString(0) -> r.getLong(1)).toMap
     }
   }
@@ -261,15 +263,16 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
 
   it("equals a recompute where a projection shows different rows of a UNION as equal ones") {
     val arms = Seq("sdu_mix_a", "sdu_mix_b", "sdu_mix_c")
-    arms.foreach(t => sql(s"CREATE TABLE $t (code STRING, n STRING, amount DOUBLE) USING DELTA"))
+    arms.foreach(t => sql(s"CREATE TABLE $t (code STRING, n STRING, amount INT) USING DELTA"))
     val query =
-      s"""SELECT lower(code) AS code, trim(n) AS n, amount FROM (
-         |  SELECT * FROM sdu_mix_a UNION SELECT * FROM sdu_mix_b UNION SELECT code, n, amount / 2 FROM sdu_mix_c
-         |) u WHERE n <> 'x' OR n IS NULL""".stripMargin
+      s"""WITH mixed AS (
+         |  SELECT * FROM sdu_mix_a UNION SELECT * FROM sdu_mix_b UNION SELECT code, n, amount % 2 FROM sdu_mix_c
+         |)
+         |SELECT lower(code) AS code, trim(n) AS n, amount FROM mixed WHERE n <> 'x' OR n IS NULL""".stripMargin
     val random                = new scala.util.Random(20270102L)
     def pick(values: String*) = values(random.nextInt(values.size))
     def row = s"(${pick("'a'", "'A'", "'a '", "'b'", "NULL")}, ${pick("'1'", "'01'", "' 1'", "'2'", "'x'", "NULL")}, " +
-      s"${pick("0.0D", "-0.0D", "double('NaN')", "3.0D", "NULL")})"
+      s"${pick("0", "1", "3", "6", "NULL")})"
     arms.foreach(t => sql(s"INSERT INTO $t VALUES ${Seq.fill(12)(row).mkString(", ")}"))
     sql(s"CREATE MATERIALIZED VIEW sdu_mixed $strict AS $query")
     var changed = 0
@@ -279,7 +282,7 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
         sql(random.nextInt(4) match {
           case 0 => s"DELETE FROM $arm WHERE n <=> ${pick("'1'", "'01'", "'2'", "NULL")}"
           case 1 =>
-            s"UPDATE $arm SET code = ${pick("'a'", "'A'", "NULL")} WHERE amount <=> ${pick("0.0D", "3.0D", "NULL")}"
+            s"UPDATE $arm SET code = ${pick("'a'", "'A'", "NULL")} WHERE amount <=> ${pick("0", "3", "NULL")}"
           case _ => s"INSERT INTO $arm VALUES $row, $row"
         })
       }

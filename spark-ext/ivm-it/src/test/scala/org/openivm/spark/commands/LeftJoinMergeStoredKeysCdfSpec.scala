@@ -19,13 +19,14 @@ class LeftJoinMergeStoredKeysCdfSpec extends IvmParitySpecBase("left-join-merge-
       FeatureGate.StateSyncAsyncEnabledKey   -> "false",
       FeatureGate.ProfileRefreshKey          -> "true",
       "spark.databricks.delta.stats.collect" -> "true",
+      // Without row positions only a MERGE can use deletion vectors.
+      "spark.databricks.delta.deletionVectors.useMetadataRowIndex" -> "false",
       // Allow Spark's 1 MiB hash page plus the changed keys and index. The stored rows do not.
       "spark.buffer.pageSize"                -> "1m",
       "spark.sql.autoBroadcastJoinThreshold" -> "2097152"
     )
 
   private val hash = "0123456789abcdef0123456789abcdef"
-  // Located replacement needs an unpartitioned target; keep deletion vectors on for Delta's MERGE.
   private val strict =
     s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') PARTITIONED BY (hkey) REFRESH POLICY INCREMENTAL STRICT"
 
