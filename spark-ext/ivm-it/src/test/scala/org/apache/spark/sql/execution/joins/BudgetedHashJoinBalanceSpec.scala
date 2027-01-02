@@ -30,6 +30,7 @@ import org.apache.spark.sql.execution.adaptive.{
   ShuffleQueryStageExec
 }
 import org.apache.spark.sql.execution.exchange.EnsureRequirements
+import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
 import org.apache.spark.sql.types.{BooleanType, StructField, StructType}
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common.FeatureGate
@@ -178,8 +179,8 @@ class BudgetedHashJoinBalanceSpec extends IvmParitySpecBase("budgeted-join-balan
       val expectedRows = native.execute().map(_.copy())
       val before       = partitionCounts(expectedRows)
       val schema       = StructType(join.output.map(a => StructField(a.name, a.dataType, a.nullable)))
-      val actual       = spark.internalCreateDataFrame(actualRows, schema)
-      val expected     = spark.internalCreateDataFrame(expectedRows, schema)
+      val actual       = StreamingDatasetAccess.fromInternalRows(spark, actualRows, schema)
+      val expected     = StreamingDatasetAccess.fromInternalRows(spark, expectedRows, schema)
       actual.exceptAll(expected).count() shouldBe 0L
       expected.exceptAll(actual).count() shouldBe 0L
       before.sum should be > 0L
@@ -245,11 +246,14 @@ class BudgetedHashJoinBalanceSpec extends IvmParitySpecBase("budgeted-join-balan
   }
 
   it("leaves ordinary, disabled, nondeterministic and unmeasured probes on their original reader tasks") {
-    Seq(
-      Map(FeatureGate.TextScanGuardScopeKey -> "false"),
-      Map(FeatureGate.EnabledKey            -> "false")
-    ).foreach { settings =>
-      withClue(s"$settings: ") { check(reader(largeStage), balanced = false, settings = settings) }
+    check(reader(largeStage), balanced = false, settings = Map(FeatureGate.TextScanGuardScopeKey -> "false"))
+    val conf = SparkSessionAccess.contextConf(spark)
+    val previous = conf.getOption(FeatureGate.EnabledKey)
+    try {
+      conf.set(FeatureGate.EnabledKey, "false")
+      check(reader(largeStage), balanced = false)
+    } finally {
+      previous.fold(conf.remove(FeatureGate.EnabledKey))(conf.set(FeatureGate.EnabledKey, _))
     }
     check(reader(largeStage), balanced = false, deterministic = false)
     val read = reader(largeStage)
