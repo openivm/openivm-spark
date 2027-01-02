@@ -38,7 +38,11 @@ private[spark] final class MaterializedCascadeSources(
   import MvCommandHelper._
 
   /** Every registered view, as this pass reads them. */
-  lazy val registered: Seq[MvMetadata] = MvCatalog.list(spark)
+  lazy val registered: Seq[MvMetadata] = {
+    val views = MvCatalog.list(spark)
+    CommandConcurrencyInjection.sampleStage.value.foreach(_("cascade_registered"))
+    views
+  }
 
   private lazy val views = registered.map(new Inputs(_))
   private val logs       = mutable.Map.empty[String, DeltaLog]
