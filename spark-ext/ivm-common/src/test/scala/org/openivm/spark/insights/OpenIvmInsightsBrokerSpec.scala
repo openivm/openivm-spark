@@ -360,16 +360,16 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
 
     it("degrades malformed or raw-SQL-shaped details without leaking their value") {
       begin("bad-details")
-      val secret = "SELECT secret_insight_value FROM private_table"
+      val hiddenText = "SELECT secret_insight_value FROM private_table"
       noException should be thrownBy {
         OpenIvmInsightsBroker.emit(spark) {
-          event("bad_details", details = Some(OpenIvmInsightJson.obj("sql_text" -> secret)))
+          event("bad_details", details = Some(OpenIvmInsightJson.obj("sql_text" -> hiddenText)))
         }
       }
       val page = OpenIvmInsightsBroker.page(spark, "bad-details", 0L, 100)
       page.status.captureStatus shouldBe CaptureStatus.Degraded
       page.status.code shouldBe Some(FailureCode.EmitFailed)
-      page.events.flatMap(_.detailsJson).mkString should not include secret
+      page.events.flatMap(_.detailsJson).mkString should not include hiddenText
     }
 
     it("requires an active matching materialized-view context for typed annotations") {
@@ -422,7 +422,7 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
           event(s"${operation}_event").copy(operation = operation)
         }
       }
-      val secret = "SELECT secret_value FROM private_table"
+      val hiddenText = "SELECT secret_value FROM private_table"
       intercept[IllegalArgumentException] {
         OpenIvmInsightsBroker.annotateMvQueryHashDecision(
           spark,
@@ -432,7 +432,7 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
             "fedcba9876543210fedcba9876543210",
             MvQueryHashDecision.RebuildPolicy,
             MvQueryHashDecision.RebuildDecision,
-            secret
+            hiddenText
           )
         )
       }.getMessage should include(FailureCode.ConfigInvalid)
@@ -441,14 +441,14 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
           spark,
           requestId,
           succeeded = false,
-          Some(FailureIdentity("org.example.Failure", secret))
+          Some(FailureIdentity("org.example.Failure", hiddenText))
         )
       }.getMessage should include(FailureCode.ConfigInvalid)
 
       val page = OpenIvmInsightsBroker.page(spark, requestId, 0L, 100)
       page.status.captureStatus shouldBe CaptureStatus.Running
       page.events.map(_.operation) should contain allOf (Operation.Streaming, Operation.RegularSpark)
-      page.events.flatMap(_.detailsJson).mkString should not include secret
+      page.events.flatMap(_.detailsJson).mkString should not include hiddenText
     }
 
     it("emits R1 with correlated Spark metrics for a successful table materialization") {
@@ -586,7 +586,7 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
 
     it("emits R3 with safe failure identity and no exception-message leakage") {
       val requestId = "regular-spark-failure"
-      val secret    = "secret-r3-message"
+      val hiddenText    = "secret-r3-message"
       OpenIvmInsightsBroker.begin(
         spark,
         requestId,
@@ -598,7 +598,7 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
       retained += requestId
 
       an[Exception] should be thrownBy {
-        spark.sql(s"SELECT id, raise_error('$secret') FROM range(0, 4, 1, 2)").collect()
+        spark.sql(s"SELECT id, raise_error('$hiddenText') FROM range(0, 4, 1, 2)").collect()
       }
       OpenIvmInsightsBroker.end(
         spark,
@@ -630,8 +630,8 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
       val requestDetails = mapper.readTree(requestFailed.detailsJson.get)
       requestDetails.path(DetailField.ErrorClass).asText() shouldBe "org.apache.spark.SparkException"
       requestDetails.path(DetailField.ErrorCode).asText() shouldBe "REGULAR_MODEL_FAILED"
-      event.detailsJson.get should not include secret
-      pageText(requestId) should not include secret
+      event.detailsJson.get should not include hiddenText
+      pageText(requestId) should not include hiddenText
       OpenIvmInsightsBroker.activeMetricRequestCount(spark) shouldBe 0
     }
 
