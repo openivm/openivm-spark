@@ -48,7 +48,11 @@ class DensePublicationCdfSpec extends IvmParitySpecBase("dense-publication") wit
     files.map(_.numPhysicalRecords.get).sum should be > 120L
     files.map(_.numLogicalRecords.get).sum shouldBe 100L
     val readerQuery = s"SELECT k,sum(v) AS total FROM $out GROUP BY k"
-    sql(s"CREATE MATERIALIZED VIEW $consumer REFRESH POLICY INCREMENTAL STRICT AS $readerQuery")
+    val hash        = "0123456789abcdef0123456789abcdef"
+    sql(
+      s"CREATE MATERIALIZED VIEW $consumer TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $readerQuery"
+    )
     sql(s"UPDATE $source SET v=v+10 WHERE k<30")
     intercept[IllegalStateException] {
       CommandConcurrencyInjection.withPublicationPoint(committed =>
@@ -77,7 +81,9 @@ class DensePublicationCdfSpec extends IvmParitySpecBase("dense-publication") wit
     prior.exceptAll(deleted).count() shouldBe 0L
     inserted.exceptAll(current).count() shouldBe 0L
     current.exceptAll(inserted).count() shouldBe 0L
-    sql(s"REFRESH MATERIALIZED VIEW $consumer").head().getAs[String]("outcome") shouldBe "incremental_executed"
+    sql(s"REFRESH MATERIALIZED VIEW $consumer EXPECT QUERY HASH '$hash' IF EXISTS")
+      .head()
+      .getAs[String]("outcome") shouldBe "incremental_executed"
     assertMvCorrect(consumer, readerQuery)
   }
 }
