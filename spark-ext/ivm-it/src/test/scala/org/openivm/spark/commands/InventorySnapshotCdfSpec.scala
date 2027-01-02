@@ -175,7 +175,6 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     ("partition", "STRING", "''", "PARTITIONED BY (tag)"),
     ("padded", "CHAR(5)", "'a'", ""),
     ("signed_zero", "DOUBLE", "-0.0D", ""),
-    ("millis", "TIMESTAMP", "TIMESTAMP '2024-02-01 00:00:00.123456'", ""),
     ("nested", "ARRAY<DOUBLE>", "array(-0.0D)", "")
   ).foreach { case (kind, dataType, value, layout) =>
     it(s"checks stored rows after CREATE with $kind output") {
@@ -187,26 +186,55 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
       sql(s"CREATE TABLE ${prefix}owners(id STRING,tag $dataType) USING DELTA")
       sql(s"INSERT INTO ${prefix}events VALUES ('a',1,TIMESTAMP '2024-02-01',false,'one')")
       sql(s"INSERT INTO ${prefix}owners VALUES ('one',$value)")
-      val conf =
-        if (kind == "millis") Map("spark.sql.parquet.outputTimestampType" -> "TIMESTAMP_MILLIS")
-        else Map.empty[String, String]
-      MvCommandHelper.withSessionConf(spark, conf) {
-        EvaluationClock.withFixedClock(start) {
-          sql(s"CREATE MATERIALIZED VIEW $mv $layout REFRESH POLICY INCREMENTAL STRICT AS $body")
-        }
-        val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
-        meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe false
-        ExactTextCdf.forgetProofsForTesting()
-        val refresh = scala.util.Try(EvaluationClock.withFixedClock(start.plusSeconds(3600)) { refreshMv(mv) })
-        RefreshProfileCatalog
-          .scanAll(spark)
-          .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof") shouldBe 1
-        if (kind == "partition" || kind == "millis") {
-          refresh.isFailure shouldBe true
-          MvCatalog.lookup(spark, meta.name).get.changeWatermarks shouldBe meta.changeWatermarks
-        } else refresh.get
+      EvaluationClock.withFixedClock(start) {
+        sql(s"CREATE MATERIALIZED VIEW $mv $layout REFRESH POLICY INCREMENTAL STRICT AS $body")
       }
+      val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+      meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe false
+      ExactTextCdf.forgetProofsForTesting()
+      val refresh = scala.util.Try(EvaluationClock.withFixedClock(start.plusSeconds(3600)) { refreshMv(mv) })
+      RefreshProfileCatalog
+        .scanAll(spark)
+        .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof") shouldBe 1
+      if (kind == "partition") {
+        refresh.isFailure shouldBe true
+        MvCatalog.lookup(spark, meta.name).get.changeWatermarks shouldBe meta.changeWatermarks
+      } else refresh.get
     }
+  }
+
+  it("preserves microsecond lookup rows when the caller writes milliseconds") {
+    val mv       = "inv_millis_days"
+    val body     = query.replace("inventory_", "inv_millis_")
+    val start    = Instant.parse("2024-02-05T12:00:00Z")
+    val next     = start.plusSeconds(3600)
+    val encoding = "spark.sql.parquet.outputTimestampType"
+    def command(when: Instant, statement: String): Unit =
+      MvCommandHelper.withSessionConf(spark, Map(encoding -> "TIMESTAMP_MILLIS")) {
+        EvaluationClock.withFixedClock(when)(sql(statement))
+        spark.conf.get(encoding) shouldBe "TIMESTAMP_MILLIS"
+      }
+    def exactAt(when: Instant, tag: String): Unit = {
+      assertMvCorrect(mv, body.replace("current_timestamp()", s"timestamp_seconds(${when.getEpochSecond})"))
+      sql(s"SELECT DISTINCT tag FROM $mv").collect().map(_.getTimestamp(0).toInstant).toSeq shouldBe Seq(
+        Instant.parse(tag)
+      )
+    }
+    sql("CREATE TABLE inv_millis_events(id STRING,n INT,occurred TIMESTAMP,deleted BOOLEAN,owner STRING) USING DELTA")
+    sql("CREATE TABLE inv_millis_owners(id STRING,tag TIMESTAMP) USING DELTA")
+    sql("INSERT INTO inv_millis_events VALUES ('a',1,TIMESTAMP '2024-02-01',false,'one')")
+    sql("INSERT INTO inv_millis_owners VALUES ('one',TIMESTAMP '2024-02-01 00:00:00.123456')")
+    command(start, s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $body")
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    meta.properties(ExactTextCdf.ClockedGroupRowsProperty) should startWith("create:")
+    exactAt(start, "2024-02-01T00:00:00.123456Z")
+    ExactTextCdf.forgetProofsForTesting()
+    sql("UPDATE inv_millis_owners SET tag = TIMESTAMP '2024-02-01 00:00:00.654321' WHERE id = 'one'")
+    command(next, s"REFRESH MATERIALIZED VIEW $mv")
+    exactAt(next, "2024-02-01T00:00:00.654321Z")
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof") shouldBe 0
   }
 
   it("keeps the clock and the next event incremental across property and target maintenance") {
