@@ -15914,6 +15914,19 @@ case class RefreshMaterializedViewCommand(
       lazy val compiledProgram = !keyRepaired && strictCdf && ordinaryCdfCut && canBindCdf && targetHasCdf &&
         cdfRebaselineReasons.isEmpty && meta.refreshType != RefreshTypeCode.FullRefresh
       lazy val floatSums = RepairLimit.returnsFloatSums(signedPlan)
+      // A dense cumulative grid has a compact representation independent of
+      // optional grouped-projection repairs. Require a fully locked CDF cut.
+      lazy val grid =
+        if (
+          partitionedWindow && !meta.usesBackingDataTable && meta.queryHasJoin && hasUnion &&
+          !staticSettingsChanged && wrapperResets.isEmpty && cdfAppendAllowed && changedInputs.nonEmpty &&
+          resolvedCdf.keySet == meta.sourceTables.toSet && signedPlan.exists(_.isInstanceOf[Generate])
+        )
+          CumulativeGridJoin.rewrite(
+            org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, signedPlan),
+            DeltaTableVersion.deltaLogOption(spark, meta.location).exists(_.update().metadata.partitionColumns.isEmpty)
+          )
+        else None
       // Computed once and compared, whichever writer the repair would have used.
       def computed(costs: => Option[String]): Option[(String, DataFrame, StructType)] =
         if (
@@ -15939,10 +15952,11 @@ case class RefreshMaterializedViewCommand(
               (!meta.properties.contains(RepairLimit.RoundingProperty) && refreshPinnedIdentities.isEmpty)
             if Try(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery)).isSuccess
             (rows, target) <- recomputeDiffPlan(detail)
-          } yield (detail, rows, target)
+          } yield (detail, grid.fold(rows)(_.rows), target)
       def storedBytes: Option[Long] =
         DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().sizeInBytes)
-      computed(RepairLimit.computeFirst(spark, meta, compiledProgram, storedBytes)) match {
+      // The repair of a grid is as compact as its load. A computation follows only one that took longer.
+      computed(RepairLimit.computeFirst(spark, meta, compiledProgram || grid.isDefined, storedBytes)) match {
         case Some((costs, rows, target)) =>
           profile.appendStep(
             s"${WindowPartitionKeys.kind(meta.refreshType)}_repair_limit",
@@ -16187,19 +16201,6 @@ case class RefreshMaterializedViewCommand(
         singleDirectInput && changedInputs.keys.count(resolvedCdf.contains) <= 1 &&
         changedInputs.keys.exists(s => !resolvedCdf.contains(s)) &&
         originalAnalyzed.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate])
-      // A dense cumulative grid has a compact representation independent of
-      // optional grouped-projection repairs. Require a fully locked CDF cut.
-      lazy val grid =
-        if (
-          partitionedWindow && !meta.usesBackingDataTable && meta.queryHasJoin && hasUnion &&
-          !staticSettingsChanged && wrapperResets.isEmpty && cdfAppendAllowed && changedInputs.nonEmpty &&
-          resolvedCdf.keySet == meta.sourceTables.toSet && signedPlan.exists(_.isInstanceOf[Generate])
-        )
-          CumulativeGridJoin.rewrite(
-            org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, signedPlan),
-            DeltaTableVersion.deltaLogOption(spark, meta.location).exists(_.update().metadata.partitionColumns.isEmpty)
-          )
-        else None
       val projectedUnion = meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.queryHasJoin &&
         !meta.usesBackingDataTable && !batchInsertOnly && hasUnion && feedRepairAllowed
       val dateUnion = projectedUnion && originalAnalyzed.output.exists(_.dataType == DateType)

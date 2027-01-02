@@ -2,13 +2,14 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.expressions.XxHash64
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, OneRowRelation, Window}
-import org.openivm.spark.common.{MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with CdfMode {
   override protected def sparkMaster: String = "local[2]"
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.openivm.profile.refresh" -> "true",
+    FeatureGate.RepairLimitMinMsKey -> Long.MaxValue.toString,
     "spark.sql.ansi.enabled"        -> "false"
   )
 
@@ -131,7 +132,10 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
     }
     sql("UPDATE grid_h SET k='b',ord=8 WHERE k='a' AND ord=2")
     refreshMv("grid_edges")
-    check()
+    // The first refresh that could measure either repairs the grid, though its load allows a computation.
+    spark.conf.set(FeatureGate.RepairLimitMinMsKey, "1")
+    try check()
+    finally spark.conf.set(FeatureGate.RepairLimitMinMsKey, Long.MaxValue.toString)
     sql("DELETE FROM grid_h WHERE k='b'")
     sql("UPDATE grid_f SET tag='new' WHERE k='a' AND z='u'")
     sql("INSERT INTO grid_f VALUES ('c','u',1,'empty')")
