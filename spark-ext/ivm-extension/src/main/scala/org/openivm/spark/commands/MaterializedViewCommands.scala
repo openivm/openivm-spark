@@ -5114,7 +5114,7 @@ case class CreateMaterializedViewCommand(
   override def run(spark: SparkSession): Seq[Row] =
     EvaluationClock.scoped(spark) {
       org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext) {
-        UniqueKeys.duringCreate {
+        CreateKeyPublication.scoped {
           LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
         }
       }

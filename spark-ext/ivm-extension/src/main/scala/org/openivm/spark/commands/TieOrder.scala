@@ -1442,6 +1442,26 @@ private[commands] final class UniqueKeys(
   }
 }
 
+// CREATE can re-enter after resolving its input declarations. Share only the publication veto and
+// diagnostic names across the statement; key derivation and its reads belong to individual proof memos.
+private[commands] object CreateKeyPublication {
+  final class Recording {
+    var failedRead = false
+    val missing    = mutable.HashSet.empty[TableIdentifier]
+  }
+  private val active = new ThreadLocal[Recording]
+
+  def recording: Recording = Option(active.get()).getOrElse(new Recording)
+
+  def scoped[A](body: => A): A =
+    if (active.get() != null) body
+    else {
+      active.set(new Recording)
+      try body
+      finally active.remove()
+    }
+}
+
 private[commands] object UniqueKeys {
   // Combinations of branch keys a UNION ALL is checked for, and how deep a column's constants are traced.
   private val logger                           = org.slf4j.LoggerFactory.getLogger(getClass)
@@ -1456,22 +1476,6 @@ private[commands] object UniqueKeys {
   /** Tags the aggregate that only marks a proven key of its input (see `withKeys`). */
   val Marker: TreeNodeTag[Unit] = TreeNodeTag[Unit]("openivm.uniqueKeys.marker")
 
-  private final class Recording {
-    var failedRead = false
-    val missing    = mutable.HashSet.empty[TableIdentifier]
-  }
-  private val createRecording = new ThreadLocal[Recording]
-
-  // CREATE can re-enter after resolving its input declarations. Share only the veto and diagnostic names, never
-  // the planning memo's catalog reads or key proofs, with its locked admission and publication.
-  def duringCreate[A](body: => A): A =
-    if (createRecording.get() != null) body
-    else {
-      createRecording.set(new Recording)
-      try body
-      finally createRecording.remove()
-    }
-
   /** What one check reads once and reuses: each upstream view's keys and the views whose keys are being derived, the
     * view each reader's name finds, each definition analyzed, the published views, and how many rows each plan node
     * can have. Admission checks share a memo; order preparation and per-window retries have their own. `declared` is
@@ -1479,7 +1483,7 @@ private[commands] object UniqueKeys {
     * and every refresh.
     */
   final class Memo(val declared: Seq[String] = Nil, val storedMapOrder: Boolean = false) {
-    private val recording                  = Option(createRecording.get()).getOrElse(new Recording)
+    private val recording                  = CreateKeyPublication.recording
     val upstream                           = mutable.HashMap.empty[TableIdentifier, Option[Seq[Seq[String]]]]
     val visiting                           = mutable.HashSet.empty[TableIdentifier]
     val views                              = mutable.HashMap.empty[TableIdentifier, Option[MvMetadata]]
