@@ -1,12 +1,13 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.OpenIvmCostCountBus
-import org.apache.spark.sql.catalyst.expressions.aggregate.{BloomFilterAggregate, Partial}
+import org.apache.spark.sql.catalyst.expressions.{And, Expression}
+import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
 import org.apache.spark.sql.catalyst.plans.LeftSemi
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BudgetedHashJoinExec}
-import org.apache.spark.sql.execution.{QueryExecution, SparkPlan}
+import org.apache.spark.sql.execution.{FilterExec, QueryExecution, SparkPlan}
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -26,6 +27,11 @@ class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broa
   private object Plans extends AdaptiveSparkPlanHelper
 
   private def norm(column: String) = s"regexp_replace(lower($column), '^[a-z]+://', '')"
+
+  private def conjuncts(condition: Expression): Seq[Expression] = condition match {
+    case And(left, right) => conjuncts(left) ++ conjuncts(right)
+    case other            => Seq(other)
+  }
 
   private def ranked(prefix: String, lookup: String, joinOn: String): String =
     s"""WITH $lookup
@@ -218,13 +224,12 @@ class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broa
       assertMvCorrect("wdb4_v", query)
     }
 
-    it("builds the filter of keys too large to broadcast in one task") {
-      // Keys staged in 16 partitions sent 16 whole filters to the one task that merged them.
+    it("filters the input by keys too large to broadcast in the JVM, with no Spark Bloom filter") {
+      // A native engine fails probing a Spark Bloom filter the JVM built: the filter is OpenIVM's own expression.
       val settings = Map(
         org.openivm.spark.optimizer.BroadcastBoundedSides.BudgetKey -> "1",
         "spark.sql.shuffle.partitions"                              -> "16",
-        "spark.sql.adaptive.coalescePartitions.enabled"             -> "false",
-        "spark.sql.optimizer.runtime.bloomFilter.maxNumBits"        -> "1000"
+        "spark.sql.adaptive.coalescePartitions.enabled"             -> "false"
       )
       MvCommandHelper.withSessionConf(spark, settings) {
         sql("CREATE TABLE wdb5_d (k STRING, path STRING, seen TIMESTAMP) USING DELTA")
@@ -244,25 +249,17 @@ class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broa
             "TIMESTAMP '2026-06-01 00:00:00' FROM range(150)"
         )
         sql("INSERT INTO wdb5_e SELECT id + 5000, CONCAT('http://h', CAST(id * 7 % 450 AS STRING)) FROM range(120)")
-        val builders = refresh("wdb5_v", _ => true).flatMap { plan =>
-          Plans
-            .collectWithSubqueries(plan) { case a: BaseAggregateExec =>
-              a.aggregateExpressions.filter(_.mode == Partial).map(_.aggregateFunction).collect {
-                case bloom: BloomFilterAggregate =>
-                  a.metrics("numOutputRows").value -> bloom.createAggregationBuffer().bitSize()
-              }
-            }
-            .flatten
+        val plans = refresh("wdb5_v", _ => true)
+        def probed(plan: SparkPlan) = Plans.collectWithSubqueries(plan) {
+          case f: FilterExec if conjuncts(f.condition).exists(_.isInstanceOf[KeyFilter]) => f
         }
-        builders.map(_._1).distinct shouldBe Seq(1L)
-        // Microsoft 3.5 reads back only whole 256-bit blocks. The configured cap must not split the last one.
-        builders.foreach { case (_, width) =>
-          withClue(s"Bloom filter width $width: ") {
-            width should be > 0L
-            width should be <= 1000L
-            width % 256L shouldBe 0L
-          }
+        def sparkBloom(plan: SparkPlan) = Plans.collectWithSubqueries(plan) {
+          case a: BaseAggregateExec
+              if a.aggregateExpressions.exists(_.aggregateFunction.isInstanceOf[BloomFilterAggregate]) =>
+            a
         }
+        plans.exists(probed(_).nonEmpty) shouldBe true
+        plans.exists(sparkBloom(_).nonEmpty) shouldBe false
         assertMvCorrect("wdb5_v", query)
       }
     }

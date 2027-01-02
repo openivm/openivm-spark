@@ -55,6 +55,7 @@ import org.apache.spark.sql.types.{
   StructType,
   TimestampType
 }
+import org.apache.spark.storage.StorageLevel
 import scala.util.control.NonFatal
 
 /** Derive repair keys for UNION ALL queries and joined window partitions.
@@ -943,7 +944,12 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
 
   // The staged tuple can contain both a digest and its inputs. Move the entire null-safe match, never
   // invert the digest. Moving it past a filter must not evaluate a partial expression on rejected rows.
-  private def restrictPartitions(plan: LogicalPlan, terms: Seq[Expression], keys: LogicalPlan): Option[LogicalPlan] = {
+  private def restrictPartitions(
+      plan: LogicalPlan,
+      terms: Seq[Expression],
+      keys: LogicalPlan,
+      staged: DataFrame
+  ): Option[LogicalPlan] = {
     def safe(e: Expression): Boolean = e match {
       case _: Attribute | _: Literal        => true
       case _: Md5 | _: Coalesce | _: Concat => e.children.forall(safe)
@@ -967,15 +973,26 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
               partitionLocal(w, e, expandProject = false)
           ) && w.child.outputSet.intersect(keys.outputSet).isEmpty =>
         // A lag may cross days. Continue to an inner rank only if the same tuple also preserves its partitions.
-        Some(w.copy(child = descend(w.child, on).getOrElse(matchKeys(w.child, on, keys, exclude = false))))
+        Some(w.copy(child = descend(w.child, on).getOrElse(matchKeys(w.child, on, keys, staged, exclude = false))))
       case _ => None
     }
     descend(plan, terms)
   }
 
-  private def matchKeys(plan: LogicalPlan, terms: Seq[Expression], keys: LogicalPlan, exclude: Boolean): LogicalPlan = {
-    val conditions = terms.zip(keys.output).map { case (term, key) => EqualNullSafe(term, key): Expression }
-    Join(plan, keys, if (exclude) LeftAnti else LeftSemi, Some(conditions.reduce(And(_, _))), JoinHint.NONE)
+  private def matchKeys(
+      plan: LogicalPlan,
+      terms: Seq[Expression],
+      keys: LogicalPlan,
+      staged: DataFrame,
+      exclude: Boolean
+  ): LogicalPlan = {
+    val pairs      = terms.zip(keys.output)
+    val conditions = pairs.map { case (term, key) => EqualNullSafe(term, key): Expression }
+    // Below a rank, probe only raw key columns. Compute the digest for survivors and still
+    // compare the complete tuple: neither the filter nor the digest proves equality.
+    val direct = pairs.collect { case (a: Attribute, key) => a -> key }
+    val input  = if (exclude || direct.isEmpty) plan else prefiltered(plan, staged, keys, direct)
+    Join(input, keys, if (exclude) LeftAnti else LeftSemi, Some(conditions.reduce(And(_, _))), JoinHint.NONE)
   }
 
   def restrict(
@@ -993,7 +1010,54 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       else raw
     val resolve = current.sparkSession.sessionState.conf.resolver
     val terms   = changePlan.output.map(key => plan.output.find(a => resolve(a.name, key.name)).get)
-    val pushed  = if (rankedLookup && !exclude) restrictPartitions(plan, terms, changePlan) else None
-    StreamingDatasetAccess.ofRows(current.sparkSession, pushed.getOrElse(matchKeys(plan, terms, changePlan, exclude)))
+    val pushed  = if (rankedLookup && !exclude) restrictPartitions(plan, terms, changePlan, keys) else None
+    StreamingDatasetAccess.ofRows(
+      current.sparkSession,
+      pushed.getOrElse(matchKeys(plan, terms, changePlan, keys, exclude))
+    )
   }
+
+  /** The key columns a key filter tests at most. Catalyst keeps the filter as a constraint and copies it for every key
+    * column a projection renames, doubling the copies with each column (#831).
+    */
+  private val MaxPrefilteredKeyColumns = 4
+
+  /** The bytes a restricted plan must read before a Bloom filter of its keys pays off: 1 GiB unless the session sets
+    * another. A smaller input sorts as quickly as the keys are counted and the filter is built.
+    */
+  val PrefilterInputBytesKey = "spark.openivm.refresh.keyPrefilterInputBytes"
+
+  private def prefilterInputBytes(spark: SparkSession): Long =
+    spark.conf
+      .getOption(PrefilterInputBytesKey)
+      .flatMap(v => scala.util.Try(v.trim.toLong).toOption)
+      .getOrElse(1L << 30)
+
+  /** `plan` without the rows of keys a filter of the cached `keys` rules out. Catalyst pushes the filter below the windows
+    * the keys partition, the groups they form and the joins that keep them, down to the scans: a few changed keys then
+    * sort their own history, not every key's. The filter is OpenIVM's own expression, built and evaluated in the JVM,
+    * never partly in a native engine, and it passes every key before it is used. A false positive only keeps a row for
+    * the exact semi-join above.
+    */
+  private def prefiltered(
+      plan: LogicalPlan,
+      keys: DataFrame,
+      changePlan: LogicalPlan,
+      pairs: Seq[(Attribute, Attribute)]
+  ): LogicalPlan =
+    if (
+      keys.storageLevel == StorageLevel.NONE || pairs.size > MaxPrefilteredKeyColumns ||
+      !pairs.forall { case (output, key) =>
+        KeyFilter.sameType(output.dataType, key.dataType) && KeyFilter.hashable(key.dataType)
+      } ||
+      !KeyFilter.keepsValues(plan) || ShuffleSizing.inputBytes(plan) < prefilterInputBytes(keys.sparkSession)
+    ) plan
+    else {
+      val count = keys.count()
+      if (count == 0L || count > KeyFilter.MaxKeys) plan
+      else {
+        val held = KeyFilter.of(keys.sparkSession, changePlan, pairs.map(_._2), count)
+        Filter(KeyFilter(held, pairs.map(_._1)), plan)
+      }
+    }
 }

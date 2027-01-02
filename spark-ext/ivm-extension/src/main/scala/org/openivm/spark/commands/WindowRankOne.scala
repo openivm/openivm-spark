@@ -384,25 +384,21 @@ private[commands] object WindowRankOne {
   // Keep the full null-safe comparison below. A false positive can only
   // admit an extra stored row to the join, never an extra winner.
   def filterStored(stored: DataFrame, incoming: DataFrame, shape: Shape): DataFrame = {
-    import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, ScalarSubquery, XxHash64}
-    import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
-    import org.apache.spark.sql.catalyst.plans.logical.Aggregate
-
     val current                 = stored.queryExecution.analyzed
     val batch                   = incoming.queryExecution.analyzed
     def keys(plan: LogicalPlan) = shape.keys.flatMap(k => plan.output.filter(_.name == k))
     val sourceKeys              = keys(batch)
     val targetKeys              = keys(current)
     if (
-      sourceKeys.size != shape.keys.size || targetKeys.size != shape.keys.size ||
-      sourceKeys.map(_.dataType) != targetKeys.map(_.dataType)
+      shape.keys.isEmpty || sourceKeys.size != shape.keys.size || targetKeys.size != shape.keys.size ||
+      sourceKeys.map(_.dataType) != targetKeys.map(_.dataType) ||
+      !sourceKeys.forall(key => KeyFilter.hashable(key.dataType)) || !KeyFilter.keepsValues(current)
     ) return stored
-    val bloom = new BloomFilterAggregate(new XxHash64(sourceKeys)).toAggregateExpression()
-    val sub   = ScalarSubquery(Aggregate(Nil, Seq(Alias(bloom, "openivm_rank_filter")()), batch))
-    StreamingDatasetAccess.ofRows(
-      stored.sparkSession,
-      Filter(BloomFilterMightContain(sub, new XxHash64(targetKeys)), current)
-    )
+    // The filter is OpenIVM's own expression, built and evaluated in the JVM, never partly in a native engine.
+    val count = incoming.count()
+    if (count == 0L || count > KeyFilter.MaxKeys) return stored
+    val held = KeyFilter.of(stored.sparkSession, batch, sourceKeys, count)
+    StreamingDatasetAccess.ofRows(stored.sparkSession, Filter(KeyFilter(held, targetKeys), current))
   }
 
   // The change input already contains only the top rows of each incoming partition, including ties.
