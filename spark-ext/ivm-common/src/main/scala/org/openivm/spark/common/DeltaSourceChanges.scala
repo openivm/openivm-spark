@@ -1184,9 +1184,17 @@ object DeltaSourceChanges {
   /** [[neutralMetadata]] for a view's own table, whose contract keeps every source-only property, the checkpoint policy
     * included: the two differ only in read-neutral properties.
     */
-  private[spark] def neutralTargetMetadata(before: Metadata, after: Metadata): Boolean = {
+  private[spark] def neutralTargetMetadata(before: Metadata, after: Metadata): Boolean =
+    sameMetadataExcept(before, after, ReadNeutralProperties)
+
+  private val AdaptiveWriteProperties = Set(AdaptiveFileSize.toLowerCase(Locale.ROOT))
+
+  private[common] def adaptiveWriteMetadata(before: Metadata, after: Metadata): Boolean =
+    sameMetadataExcept(before, after, AdaptiveWriteProperties)
+
+  private def sameMetadataExcept(before: Metadata, after: Metadata, allowed: Set[String]): Boolean = {
     def contract(m: Metadata) = m.copy(configuration = m.configuration.filterNot { case (key, _) =>
-      ReadNeutralProperties(key.toLowerCase(Locale.ROOT))
+      allowed(key.toLowerCase(Locale.ROOT))
     })
     contract(before) == contract(after)
   }
