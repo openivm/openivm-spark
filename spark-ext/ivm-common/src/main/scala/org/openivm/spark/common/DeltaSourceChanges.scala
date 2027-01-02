@@ -716,21 +716,24 @@ object DeltaSourceChanges {
       else {
         val commit    = info.getOrElse(throw new IllegalStateException(s"Missing Delta commit info at $version"))
         val operation = operationName(commit)
-        val publication = operation == "WRITE" && entries.exists {
-          case m: Metadata =>
-            compatible(current, m, readColumns) &&
-            m.configuration.get("openivm.publication.commit").contains(version.toString) &&
-            Seq("generation", "version", "refreshId").forall { key =>
-              m.configuration.get("openivm.publication." + key).exists(_.nonEmpty)
-            }
-          case _ => false
+        val receipt = entries.collectFirst {
+          case m: Metadata
+              if operation == "WRITE" && compatible(current, m, readColumns) &&
+                m.configuration.get("openivm.publication.commit").contains(version.toString) &&
+                Seq("generation", "version", "refreshId").forall { key =>
+                  m.configuration.get("openivm.publication." + key).exists(_.nonEmpty)
+                } =>
+            m.configuration
         }
-        // A skipping reader restarts at a publication that replaced every row. An earlier build's doesn't say so: only
-        // files it kept or masked rows of, or change files, prove that it wrote no more than its changes.
-        def replacedAll = tombstones.nonEmpty && (commit.userMetadata.map(DeltaCommitClassifier.marker) match {
+        val publication = receipt.isDefined
+        // A skipping reader restarts at a publication that replaced every row or what another writer left. An earlier
+        // build's doesn't say so: only files it kept or masked rows of, or change files, prove that it wrote no more
+        // than its changes, and a receipt that names the version before it as its original repaired another's write.
+        def replacedAll = !noRows && (commit.userMetadata.map(DeltaCommitClassifier.marker) match {
           case Some(NetPublication)   => false
           case Some(WholePublication) => true
           case _ =>
+            receipt.exists(_.get("openivm.publication.originalVersion").contains((version - 1L).toString)) ||
             tombstones.size >= before && cdc.isEmpty && tombstones.map(_.path).intersect(files.map(_.path)).isEmpty
         })
         // A reader that cannot compare the rows of two files, or that lacks an expired file to replay, restarts at a
@@ -849,7 +852,9 @@ object DeltaSourceChanges {
   private[spark] val AdaptiveFileSize = "delta.targetFileSize.adaptive"
   private[spark] val CheckpointPolicy = "delta.checkpointpolicy"
 
-  /** What a publication's commit says it wrote: its rows' net changes, or every row again. More can follow a `;`. */
+  /** What a publication's commit says it wrote: the net changes of its own last rows, or a table that no longer
+    * follows from them. More can follow a `;`.
+    */
   private[spark] val NetPublication   = "openivm.publication.net"
   private[spark] val WholePublication = "openivm.publication.whole"
 
