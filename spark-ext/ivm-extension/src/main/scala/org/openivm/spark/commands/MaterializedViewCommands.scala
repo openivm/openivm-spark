@@ -9417,7 +9417,18 @@ case class RefreshMaterializedViewCommand(
     val dependencyKey = initialMeta.map(meta => metaName(meta.name)).getOrElse(viewMeta)
     val viewLockKeys  = mvLockKeys(spark, name, initialMeta)
     if (expectedQueryHash.isEmpty) OpenIvmExecutionSpan.start(spark, viewMeta, "refresh")
-    val lockT0             = System.nanoTime()
+    val lockT0     = System.nanoTime()
+    val lockPhases = scala.collection.mutable.ArrayBuffer.empty[RefreshProfile.ObservedPhase]
+    def timeLockPhase[A](phase: String)(body: => A): A = {
+      val epochMs   = System.currentTimeMillis()
+      val startNs   = System.nanoTime()
+      var succeeded = false
+      try {
+        val result = body
+        succeeded = true
+        result
+      } finally lockPhases += RefreshProfile.ObservedPhase(phase, epochMs, startNs, System.nanoTime(), succeeded)
+    }
     var commandCompleted   = false
     var absent             = false
     var targetTableId      = Option.empty[String]
@@ -9435,139 +9446,160 @@ case class RefreshMaterializedViewCommand(
       // acquired locks (validateUpstreamMvDependenciesUnderLock).
       // Unless recovery rewrote the row, the lookup above is the row a second read would return.
       val (upstreamMvSourceKeys, upstreamMvDeps) =
-        if (initialMeta eq foundMeta) upstreamMvDependencyLockKeys(spark, name, foundMeta)
-        else resolveUpstreamMvDependencyLockKeys(spark, name)
-      val downstreamWriteKeys = sourceVersionAdvance
-        .map { _ =>
-          // The advance path additionally holds its downstream consumer keys so the
-          // pinned-source-advance cascade into them stays atomic. Consumers are
-          // discovered by the SAME authoritative dependency map (each candidate's
-          // persisted map referencing this MV's key) — never a lexical source-name
-          // scan. A catalog read failure fails the advance closed.
-          (try MvCatalog.list(spark)
-          catch {
-            case NonFatal(readFailure) =>
-              mvDependencyMapFailClosed(
-                viewMeta,
-                s"downstream consumers could not be enumerated for the source-version-advance cascade " +
-                  s"(${readFailure.getMessage})"
-              )
-          })
-            .filter(meta => metaName(meta.name) != dependencyKey)
-            .filter(candidate => dependsOnUpstreamKey(candidate, dependencyKey))
-            .map(meta => metaName(meta.name))
+        timeLockPhase("lock_dependency_resolution") {
+          if (initialMeta eq foundMeta) upstreamMvDependencyLockKeys(spark, name, foundMeta)
+          else resolveUpstreamMvDependencyLockKeys(spark, name)
         }
-        .getOrElse(Seq.empty)
+      val downstreamWriteKeys = timeLockPhase("lock_downstream_resolution") {
+        sourceVersionAdvance
+          .map { _ =>
+            // The advance path additionally holds its downstream consumer keys so the
+            // pinned-source-advance cascade into them stays atomic. Consumers are
+            // discovered by the SAME authoritative dependency map (each candidate's
+            // persisted map referencing this MV's key) — never a lexical source-name
+            // scan. A catalog read failure fails the advance closed.
+            (try MvCatalog.list(spark)
+            catch {
+              case NonFatal(readFailure) =>
+                mvDependencyMapFailClosed(
+                  viewMeta,
+                  s"downstream consumers could not be enumerated for the source-version-advance cascade " +
+                    s"(${readFailure.getMessage})"
+                )
+            })
+              .filter(meta => metaName(meta.name) != dependencyKey)
+              .filter(candidate => dependsOnUpstreamKey(candidate, dependencyKey))
+              .map(meta => metaName(meta.name))
+          }
+          .getOrElse(Seq.empty)
+      }
       val writeKeys = viewLockKeys ++ downstreamWriteKeys
       // The locks cover this view and its direct upstreams, the views the refresh looks up by name.
-      def underLocks[A](body: => A): A =
+      def underLocks[A](body: => A): A = {
+        val owner   = timeLockPhase("lock_owner_resolution")(metaName(MvCatalog.qualifiedName(spark, name)))
+        val epochMs = System.currentTimeMillis()
+        val startNs = System.nanoTime()
         RefreshMutex.withLocks(
           upstreamMvSourceKeys,
           writeKeys,
           viewLockKeys,
-          metaName(MvCatalog.qualifiedName(spark, name))
-        )(MvCatalog.verifyingLegacyRegistrationsOnce(body))
+          owner
+        ) {
+          lockPhases += RefreshProfile.ObservedPhase("lock_mutex_wait", epochMs, startNs, System.nanoTime(), true)
+          MvCatalog.verifyingLegacyRegistrationsOnce(body)
+        }
+      }
       val rows = underLocks {
         StatementSnapshots.planning()
-        groupCommitArrival.ready()
-        val currentMeta = MvCatalog.lookupForRelation(spark, name)
-        currentMeta.foreach(MaterializedViewLifecycle.requireFeatureLevel)
-        if (currentMeta.exists(meta => !viewLockKeys.contains(metaName(meta.name))))
-          throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} changed while acquiring locks")
-        currentMeta.foreach(RefreshLookups.held(spark, name, _))
-        declaration.foreach { cmd =>
-          val live =
-            currentMeta.getOrElse(throw new IllegalStateException(s"CREATE OR REFRESH lost registration $name"))
-          MaterializedViewReplacement.requireEquivalent(spark, cmd, live)
-        }
-        currentMeta.foreach(MaterializedViewLifecycle.requireAttached(spark, name, _))
-        currentMeta.filter(_.properties.contains(PublishedTable.Table)).foreach(PublishedTable.beforeRefresh(spark, _))
-        if (expectedQueryHash.isEmpty && sourceVersionAdvance.isEmpty && policyChange.isEmpty) {
-          // The direct map includes both the lock keys and the physical identities they protect.
-          if (upstreamMvDependencies(viewMeta, currentMeta) != upstreamMvDeps)
-            throw new IllegalStateException(
-              s"Materialized view ${sqlIdent(name)} dependencies changed while acquiring locks"
-            )
-          // A queued REFRESH may see newer cursors, but not a new CREATE with the same dependencies.
-          def incarnation(meta: MvMetadata) =
-            (
-              meta.name,
-              meta.location,
-              meta.createdAt,
-              meta.properties.get(MvMetadata.CreateRefreshIdKey),
-              meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
-            )
-          if (initialMeta.map(incarnation) != currentMeta.map(incarnation))
+        timeLockPhase("lock_group_commit")(groupCommitArrival.ready())
+        val currentMeta = timeLockPhase("lock_catalog_lookup")(MvCatalog.lookupForRelation(spark, name))
+        timeLockPhase("lock_registration_check") {
+          currentMeta.foreach(MaterializedViewLifecycle.requireFeatureLevel)
+          if (currentMeta.exists(meta => !viewLockKeys.contains(metaName(meta.name))))
             throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} changed while acquiring locks")
+          currentMeta.foreach(RefreshLookups.held(spark, name, _))
+          declaration.foreach { cmd =>
+            val live =
+              currentMeta.getOrElse(throw new IllegalStateException(s"CREATE OR REFRESH lost registration $name"))
+            MaterializedViewReplacement.requireEquivalent(spark, cmd, live)
+          }
+          currentMeta.foreach(MaterializedViewLifecycle.requireAttached(spark, name, _))
         }
-        if (interceptWitnessEnabled(spark)) {
-          currentMeta.filterNot(_.properties.contains(StagingCatalog.CompletedRefreshTokenKey)).foreach { legacy =>
-            val id = deltaIdentityAt(spark, legacy.location)
-              .flatMap(_._1)
-              .filter(_.nonEmpty)
-              .getOrElse(
-                throw new IllegalStateException(s"Cannot identify legacy materialized view ${sqlIdent(name)}")
+        timeLockPhase("lock_publication_check") {
+          currentMeta
+            .filter(_.properties.contains(PublishedTable.Table))
+            .foreach(PublishedTable.beforeRefresh(spark, _))
+        }
+        timeLockPhase("lock_dependency_check") {
+          if (expectedQueryHash.isEmpty && sourceVersionAdvance.isEmpty && policyChange.isEmpty) {
+            // The direct map includes both the lock keys and the physical identities they protect.
+            if (upstreamMvDependencies(viewMeta, currentMeta) != upstreamMvDeps)
+              throw new IllegalStateException(
+                s"Materialized view ${sqlIdent(name)} dependencies changed while acquiring locks"
               )
-            OpenIvmStateBarrier.withMutation(spark) {
-              val stored = StagingCatalog.completedRefreshWitness(spark, metaName(legacy.name))
-              val witness = stored.getOrElse(
-                StagingCatalog.CompletedRefreshWitness(UUID.randomUUID().toString, legacy.lastVersion, id)
+            // A queued REFRESH may see newer cursors, but not a new CREATE with the same dependencies.
+            def incarnation(meta: MvMetadata) =
+              (
+                meta.name,
+                meta.location,
+                meta.createdAt,
+                meta.properties.get(MvMetadata.CreateRefreshIdKey),
+                meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
               )
-              if (witness.dataVersion != legacy.lastVersion || witness.tableId != id)
-                throw new IllegalStateException(s"Legacy materialized view ${sqlIdent(name)} has inconsistent state")
-              StagingCatalog.recordCompletedRefresh(
-                spark,
-                metaName(legacy.name),
-                witness.token,
-                witness.dataVersion,
-                witness.tableId
-              )
-            }
-            OpenIvmStateSync.backupNow(spark)
+            if (initialMeta.map(incarnation) != currentMeta.map(incarnation))
+              throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} changed while acquiring locks")
           }
-          currentMeta.filterNot(_.properties.contains(DeltaSourcePolicy.Property)).foreach { meta =>
-            val viewKey = metaName(meta.name)
-            // A row still at its CREATE's publication with a witness under another token, or none, was left by a
-            // CREATE that stopped before its witness or by a dropped generation. Record a stale witness for this
-            // generation, so the refresh recomputes rather than trusting state its CREATE never witnessed.
-            StagingCatalog
-              .createdWitness(meta)
-              .filter(created =>
-                StagingCatalog.completedRefreshWitness(spark, viewKey).forall(_.token != created.token)
-              )
-              .filter(created => deltaIdentityAt(spark, meta.location).flatMap(_._1).contains(created.tableId))
-              .foreach { created =>
-                OpenIvmStateBarrier.withMutation(spark) {
-                  StagingCatalog.recordCompletedRefresh(
-                    spark,
-                    viewKey,
-                    UUID.randomUUID().toString,
-                    created.dataVersion,
-                    created.tableId
-                  )
-                }
-                OpenIvmStateSync.backupNow(spark)
+        }
+        timeLockPhase("lock_witness_check") {
+          if (interceptWitnessEnabled(spark)) {
+            currentMeta.filterNot(_.properties.contains(StagingCatalog.CompletedRefreshTokenKey)).foreach { legacy =>
+              val id = deltaIdentityAt(spark, legacy.location)
+                .flatMap(_._1)
+                .filter(_.nonEmpty)
+                .getOrElse(
+                  throw new IllegalStateException(s"Cannot identify legacy materialized view ${sqlIdent(name)}")
+                )
+              OpenIvmStateBarrier.withMutation(spark) {
+                val stored = StagingCatalog.completedRefreshWitness(spark, metaName(legacy.name))
+                val witness = stored.getOrElse(
+                  StagingCatalog.CompletedRefreshWitness(UUID.randomUUID().toString, legacy.lastVersion, id)
+                )
+                if (witness.dataVersion != legacy.lastVersion || witness.tableId != id)
+                  throw new IllegalStateException(s"Legacy materialized view ${sqlIdent(name)} has inconsistent state")
+                StagingCatalog.recordCompletedRefresh(
+                  spark,
+                  metaName(legacy.name),
+                  witness.token,
+                  witness.dataVersion,
+                  witness.tableId
+                )
               }
-          }
-          // Without state sync or guarded SQL nothing restores a lost witness. An intercept view without one
-          // lost the receipts it vouched for: seed a token the catalog does not match, so the refresh recomputes.
-          // A Delta subscription commits its source cut with the catalog advance, so its witness follows the
-          // catalog, as the view did before the witness covered this configuration.
-          if (!durableInterceptWitness(spark)) currentMeta.foreach { meta =>
-            meta.properties.get(StagingCatalog.CompletedRefreshTokenKey).foreach { token =>
-              val subscription = meta.properties.contains(DeltaSourcePolicy.Property)
-              val stored       = StagingCatalog.completedRefreshWitness(spark, metaName(meta.name))
-              val reseed =
-                if (subscription) !stored.exists(w => w.token == token && w.dataVersion == meta.lastVersion)
-                else stored.isEmpty
-              if (reseed) {
-                val id = deltaIdentityAt(spark, meta.location)
-                  .flatMap(_._1)
-                  .filter(_.nonEmpty)
-                  .getOrElse(throw new IllegalStateException(s"Cannot identify materialized view ${sqlIdent(name)}"))
-                val seeded = if (subscription) token else UUID.randomUUID().toString
-                OpenIvmStateBarrier.withMutation(spark) {
-                  StagingCatalog.recordCompletedRefresh(spark, metaName(meta.name), seeded, meta.lastVersion, id)
+              OpenIvmStateSync.backupNow(spark)
+            }
+            currentMeta.filterNot(_.properties.contains(DeltaSourcePolicy.Property)).foreach { meta =>
+              val viewKey = metaName(meta.name)
+              // A row still at its CREATE's publication with a witness under another token, or none, was left by a
+              // CREATE that stopped before its witness or by a dropped generation. Record a stale witness for this
+              // generation, so the refresh recomputes rather than trusting state its CREATE never witnessed.
+              StagingCatalog
+                .createdWitness(meta)
+                .filter(created =>
+                  StagingCatalog.completedRefreshWitness(spark, viewKey).forall(_.token != created.token)
+                )
+                .filter(created => deltaIdentityAt(spark, meta.location).flatMap(_._1).contains(created.tableId))
+                .foreach { created =>
+                  OpenIvmStateBarrier.withMutation(spark) {
+                    StagingCatalog.recordCompletedRefresh(
+                      spark,
+                      viewKey,
+                      UUID.randomUUID().toString,
+                      created.dataVersion,
+                      created.tableId
+                    )
+                  }
+                  OpenIvmStateSync.backupNow(spark)
+                }
+            }
+            // Without state sync or guarded SQL nothing restores a lost witness. An intercept view without one
+            // lost the receipts it vouched for: seed a token the catalog does not match, so the refresh recomputes.
+            // A Delta subscription commits its source cut with the catalog advance, so its witness follows the
+            // catalog, as the view did before the witness covered this configuration.
+            if (!durableInterceptWitness(spark)) currentMeta.foreach { meta =>
+              meta.properties.get(StagingCatalog.CompletedRefreshTokenKey).foreach { token =>
+                val subscription = meta.properties.contains(DeltaSourcePolicy.Property)
+                val stored       = StagingCatalog.completedRefreshWitness(spark, metaName(meta.name))
+                val reseed =
+                  if (subscription) !stored.exists(w => w.token == token && w.dataVersion == meta.lastVersion)
+                  else stored.isEmpty
+                if (reseed) {
+                  val id = deltaIdentityAt(spark, meta.location)
+                    .flatMap(_._1)
+                    .filter(_.nonEmpty)
+                    .getOrElse(throw new IllegalStateException(s"Cannot identify materialized view ${sqlIdent(name)}"))
+                  val seeded = if (subscription) token else UUID.randomUUID().toString
+                  OpenIvmStateBarrier.withMutation(spark) {
+                    StagingCatalog.recordCompletedRefresh(spark, metaName(meta.name), seeded, meta.lastVersion, id)
+                  }
                 }
               }
             }
@@ -9582,30 +9614,45 @@ case class RefreshMaterializedViewCommand(
           MaterializedDropPolicy.requireNotCascaded(spark, name)
           absent = true
           Seq(Row("absent", expectedQueryHash.get, sqlIdent(name), null, null, null, null))
-        } else
+        } else {
+          val stateWaitEpochMs = System.currentTimeMillis()
+          val stateWaitNs      = System.nanoTime()
           OpenIvmStateBarrier.withMeasuredMutation(spark)(RefreshProfile.recordActiveStateBarrier) {
-            if (expectedQueryHash.isDefined) {
-              if (FeatureGate.stateSyncAsyncEnabled(spark))
-                throw new IllegalStateException(
-                  "Guarded refresh requires synchronous state synchronization"
-                )
-              val (currentKeys, currentDeps) = resolveUpstreamMvDependencyLockKeys(spark, name)
-              if (currentKeys != upstreamMvSourceKeys || currentDeps != upstreamMvDeps)
-                throw new IllegalStateException(
-                  s"Materialized view ${sqlIdent(name)} dependencies changed while acquiring locks"
-                )
-              OpenIvmExecutionSpan.start(spark, viewMeta, "refresh")
+            lockPhases += RefreshProfile.ObservedPhase(
+              "lock_state_admission",
+              stateWaitEpochMs,
+              stateWaitNs,
+              System.nanoTime(),
+              true
+            )
+            timeLockPhase("lock_guard_check") {
+              if (expectedQueryHash.isDefined) {
+                if (FeatureGate.stateSyncAsyncEnabled(spark))
+                  throw new IllegalStateException(
+                    "Guarded refresh requires synchronous state synchronization"
+                  )
+                val (currentKeys, currentDeps) = resolveUpstreamMvDependencyLockKeys(spark, name)
+                if (currentKeys != upstreamMvSourceKeys || currentDeps != upstreamMvDeps)
+                  throw new IllegalStateException(
+                    s"Materialized view ${sqlIdent(name)} dependencies changed while acquiring locks"
+                  )
+                OpenIvmExecutionSpan.start(spark, viewMeta, "refresh")
+              }
             }
             // Under the acquired upstream locks, re-verify each upstream MV still has
             // the exact physical Delta identity the map recorded at CREATE; a rebind,
             // vanished upstream, or catalog read failure fails the refresh closed.
-            val upstreamCuts = validateUpstreamMvDependenciesUnderLock(
-              spark,
-              name,
-              upstreamMvDeps,
-              currentMeta.toSeq.flatMap(_.sourceTables)
-            )
-            currentMeta.foreach(meta => requireReadableStreamingSources(spark, viewMeta, meta.sourceTables))
+            val upstreamCuts = timeLockPhase("lock_upstream_identity_check") {
+              validateUpstreamMvDependenciesUnderLock(
+                spark,
+                name,
+                upstreamMvDeps,
+                currentMeta.toSeq.flatMap(_.sourceTables)
+              )
+            }
+            timeLockPhase("lock_streaming_check") {
+              currentMeta.foreach(meta => requireReadableStreamingSources(spark, viewMeta, meta.sourceTables))
+            }
             val lockAcqMs = (System.nanoTime() - lockT0) / 1000000L
             OpenIvmMetrics.RefreshInflight.incrementAndGet()
             try {
@@ -9628,6 +9675,7 @@ case class RefreshMaterializedViewCommand(
                           cloned,
                           currentMeta,
                           lockAcqMs,
+                          lockPhases.toVector,
                           id => targetTableId = Some(id),
                           (id, outcome, reason) => completedRefresh = Some((id, outcome, reason)),
                           (stored, from, to, properties) => recordedFingerprint = Some((stored, from, to, properties)),
@@ -9656,6 +9704,7 @@ case class RefreshMaterializedViewCommand(
               }
             } finally OpenIvmMetrics.RefreshInflight.decrementAndGet()
           }
+        }
       }
       if (absent) {
         commandCompleted = true
@@ -10244,6 +10293,7 @@ case class RefreshMaterializedViewCommand(
       spark: SparkSession,
       lockedMeta: Option[MvMetadata],
       lockAcqMs: Long,
+      lockPhases: Seq[RefreshProfile.ObservedPhase],
       recordTargetId: String => Unit,
       recordOutcome: (String, String, Option[String]) => Unit,
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
@@ -10386,6 +10436,9 @@ case class RefreshMaterializedViewCommand(
     // post-cleanup, and drop-cleanup get clean sequential row ids.
     val qlogOrder = new java.util.concurrent.atomic.AtomicInteger(0)
     profile.appendStep("acquire_locks", s"thread=$threadName", lockAcqMs)
+    lockPhases.foreach { phase =>
+      profile.recordObservedInterval(phase.name, phase.startEpochMs, phase.startNs, phase.endNs, phase.succeeded)
+    }
     RefreshProjectionCandidateLimit.record(profile, RefreshProjectionCandidateLimit(spark))
     RefreshPerf.emit(refreshId, viewLabel, "start", s"thread='$threadName'")
     var endEmitted                                                  = false
