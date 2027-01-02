@@ -7077,13 +7077,14 @@ case class CreateMaterializedViewCommand(
                 "Cannot replay declared CREATE from changed or cached inputs"
               )
               cut.verify(spark)
-              replayReceipt = Some(
-                if (backingKeys.isEmpty) reservationProof.finishDeclaredLoad(t, Some(rows))
-                else
-                  withSessionConf(spark, BackingWrite.settings) {
-                    reservationProof.finishDeclaredLoad(t, Some(BackingWrite.load(rows, backingKeys)))
-                  }
-              )
+              replayReceipt =
+                Some(ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(rows.queryExecution.analyzed)) {
+                  if (backingKeys.isEmpty) reservationProof.finishDeclaredLoad(t, Some(rows))
+                  else
+                    withSessionConf(spark, BackingWrite.settings) {
+                      reservationProof.finishDeclaredLoad(t, Some(BackingWrite.load(rows, backingKeys)))
+                    }
+                })
           }
           if (clocked.isEmpty && emptyDeclaration.nonEmpty) fillDeclaration(initialCountPlan, originalCut)
           require(
@@ -7800,7 +7801,7 @@ case class CreateMaterializedViewCommand(
 
       CommandLocalState.withDmlBypass {
         try {
-          try {
+          def initialLoad(): Unit = {
             profile.timeStep(
               "create_mv_initial_load",
               s"refresh_type=${compiled.refreshTypeName};init_sql_bytes=${dataWriteSql.length}"
@@ -8180,7 +8181,10 @@ case class CreateMaterializedViewCommand(
                 }
               }
             }
-          } finally {
+          }
+          // Size before bootstrap and writer preparation: either can materialize the pinned query.
+          try ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(initialCountPlan))(initialLoad())
+          finally {
             profile.appendStep(
               "create_ctas_data_write",
               s"reused_delta_path=$reusedDeltaPath$dataWriteDetail",

@@ -389,10 +389,16 @@ private[commands] object PublishedTable {
     def keys(rows: DataFrame): DataFrame = rows.select(rows.schema.fields.toSeq.map(CdfNetChangeGrouping.key): _*)
     val expected                         = keys(a)
     val actual                           = keys(b)
-    require(
-      expected.exceptAll(actual).isEmpty && actual.exceptAll(expected).isEmpty,
-      "Takeover row parity failed (EXCEPT ALL); original retained"
-    )
+    ShuffleSizing.withSized(
+      a.sparkSession,
+      ShuffleSizing.inputBytes(a.queryExecution.analyzed) +
+        ShuffleSizing.inputBytes(b.queryExecution.analyzed)
+    ) {
+      require(
+        expected.exceptAll(actual).isEmpty && actual.exceptAll(expected).isEmpty,
+        "Takeover row parity failed (EXCEPT ALL); original retained"
+      )
+    }
   }
 
   private def displacedPublication(head: Snapshot, expected: Long): Option[Long] =

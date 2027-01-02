@@ -19,7 +19,7 @@ import scala.util.Try
   * may grow to, never fewer than the session plans. Adaptive execution merges the small ones again, so a statement
   * whose input the session's partitions hold keeps its plan exactly.
   *
-  * A refresh runs on its own clone of the session, so the setting reaches no other statement.
+  * CREATE and REFRESH run on their own clones of the session, so the setting reaches no other statement.
   */
 private[commands] object ShuffleSizing {
 

@@ -29,9 +29,8 @@ import scala.util.control.NonFatal
 
 /** The Spark-side shape a CREATE's initial load ran with, for its profile row.
   *
-  * The load runs under the session's own shuffle settings; this only reports
-  * the task slots, the partition counts those settings resolve to, and what
-  * the load's jobs did.
+  * Reports the task slots, the effective partition counts inside the load's
+  * shuffle-sizing scope and what the load's jobs did.
   */
 private[commands] object CreateLoadShape {
 
