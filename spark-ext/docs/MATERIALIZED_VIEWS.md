@@ -348,6 +348,35 @@ table ID, and drop only the private MV once its dependents are safe. Use
 if the original rows are needed. Recheck consumers and parity before restarting
 the original writer. Never delete a folder or write through a shortcut.
 
+### Publish after the refresh has returned
+
+Writing the public table can take longer than refreshing the view, and the
+views that read the view don't need it. With
+`spark.openivm.publish.background.enabled=true` (default `false`) a `REFRESH`
+returns once the view and OpenIVM's state are written, and the public table is
+written in the background. At the end of a run, call:
+
+```sql
+WAIT FOR PUBLICATIONS;
+```
+
+It waits for every publication of the driver, tries each that failed once more
+and fails if one failed again, with the names of the views. Without this
+statement a failure is only logged. In dbt, set the option in `on-run-start`
+and make the statement the first `on-run-end` hook, which also runs after a
+model failed.
+
+- Refreshes that read the view run while it is published. The next refresh of
+  the view, `DROP` and `CREATE OR REPLACE` wait.
+- A reader of the public table sees its last complete version until the new one
+  is committed. A refresh that reads the public table waits for it.
+- `OPTIMIZE` and `VACUUM` in the same driver wait for all publications.
+- If a publication fails or the driver stops, the next refresh of the view
+  publishes what the table lacks, even if nothing else changed.
+
+`CREATE`, `REFRESH ... FULL`, `ALTER`, first publications and takeovers publish
+before they return, as without the option.
+
 ## Engine compatibility
 
 New materialized views record the OpenIVM feature level they need. A JAR

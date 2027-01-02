@@ -5114,12 +5114,17 @@ case class CreateMaterializedViewCommand(
   override val output: Seq[Attribute] =
     if (ifNotExists) MaterializedViewCommandResult.output else Seq.empty
 
-  override def run(spark: SparkSession): Seq[Row] =
+  override def run(spark: SparkSession): Seq[Row] = {
+    val tables = (name.table +: properties.get(PublishedTable.Table).toSeq).map(_.toLowerCase(java.util.Locale.ROOT))
+    BackgroundPublication.finish(spark, s"CREATE MATERIALIZED VIEW ${MvCommandHelper.sqlIdent(name)}") {
+      publication => tables.exists(Seq(publication.view.split('.').last, publication.table).map(_.toLowerCase(java.util.Locale.ROOT)).contains)
+    }
     EvaluationClock.scoped(spark) {
       org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext) {
         LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
       }
     }
+  }
 
   private[commands] def windowOrderProperties: Map[String, String] =
     windowOrder.map(b => StrictWindowBinding.Property -> b.value).toMap
@@ -9375,6 +9380,7 @@ case class RefreshMaterializedViewCommand(
       try discovery.verifyingOnce(MvCatalog.lookupForRelation(spark, name))
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
     foundMeta.foreach(MaterializedViewLifecycle.requireFeatureLevel)
+    foundMeta.foreach(meta => BackgroundPublication.awaitTables(spark, meta.sourceTables))
     val creationNamespace = foundMeta.map(MvCreationNamespace.resolve(spark, _)).flatten
     creationNamespace match {
       case Some(context) if !context.isCurrent(spark) =>
@@ -9698,16 +9704,20 @@ case class RefreshMaterializedViewCommand(
       publication.foreach { expected =>
         val id =
           completedRefresh.map(_._1).getOrElse(throw new IllegalStateException("Missing publisher refresh proof"))
-        RefreshProfile.timeObservedActiveStep("publish") {
-          PublishedTable.publish(
-            spark,
-            name,
-            declaration = None,
-            refreshId = id,
-            rebuild = full || resumeInputs || policyChange.nonEmpty,
-            expected = Some(expected)
-          )
-        }
+        val rebuild = full || resumeInputs || policyChange.nonEmpty
+        if (!rebuild && FeatureGate.backgroundPublicationEnabled(spark) && PublishedTable.ordinary(expected))
+          BackgroundPublication.start(spark, name, expected, id)
+        else
+          RefreshProfile.timeObservedActiveStep("publish") {
+            PublishedTable.publish(
+              spark,
+              name,
+              declaration = None,
+              refreshId = id,
+              rebuild = rebuild,
+              expected = Some(expected)
+            )
+          }
       }
       commandCompleted = true
       onCompleted.foreach { observe =>
@@ -25420,7 +25430,10 @@ case class DropMaterializedViewCommand(
     AttributeReference("kind", StringType, nullable = false)()
   )
 
-  override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark)(dropView(spark))
+  override def run(spark: SparkSession): Seq[Row] = {
+    BackgroundPublication.finish(spark, s"DROP MATERIALIZED VIEW ${MvCommandHelper.sqlIdent(name)}")(_ => true)
+    LakehouseRoots.command(spark)(dropView(spark))
+  }
 
   private def dropView(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._

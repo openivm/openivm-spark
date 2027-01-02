@@ -18,6 +18,7 @@ import org.openivm.spark.commands.ResumeMaterializedViewInputsCommand
 import org.openivm.spark.commands.ShowMaterializedViewRefreshSqlCommand
 import org.openivm.spark.commands.ShowQueryLogCommand
 import org.openivm.spark.commands.ShowRefreshProfileCommand
+import org.openivm.spark.commands.WaitForPublicationsCommand
 import org.openivm.spark.commands.ShowRefreshEligibilityCommand
 import org.openivm.spark.commands.ShowStreamingTablesCommand
 import org.openivm.spark.commands.StopStreamingTableCommand
@@ -232,6 +233,9 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       ctx: IvmSqlBaseParser.ShowOpenivmQueryLogContext
   ): AnyRef =
     ShowQueryLogCommand()
+
+  override def visitWaitForPublications(ctx: IvmSqlBaseParser.WaitForPublicationsContext): LogicalPlan =
+    WaitForPublicationsCommand()
 
   override def visitBeginOpenivmInsightsRequest(
       ctx: IvmSqlBaseParser.BeginOpenivmInsightsRequestContext

@@ -1149,6 +1149,14 @@ object FeatureGate {
   def lookupCacheEnabled(spark: SparkSession): Boolean =
     sessionConf(spark, LookupCacheEnabledKey).exists(_.trim.equalsIgnoreCase("true"))
 
+  /** Write a view's published table after its refresh has returned (default `false`). `WAIT FOR PUBLICATIONS` waits for
+    * every such write and fails if one of them did.
+    */
+  val BackgroundPublicationEnabledKey: String = "spark.openivm.publish.background.enabled"
+
+  def backgroundPublicationEnabled(spark: SparkSession): Boolean =
+    sessionConf(spark, BackgroundPublicationEnabledKey).exists(_.trim.equalsIgnoreCase("true"))
+
   /** The entries of [[DeltaInputsSkipChangeCommitsDatabasesKey]], in order and without blanks or repeats. */
   def deltaInputsSkipChangeCommitsDatabases(spark: SparkSession): Seq[String] =
     spark.conf

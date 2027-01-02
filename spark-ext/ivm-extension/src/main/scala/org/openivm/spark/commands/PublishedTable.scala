@@ -507,13 +507,33 @@ private[commands] object PublishedTable {
     schemaMatches(sibling(spark, meta), schema, head.metadata.schema)
   }
 
+  /** Whether the next publication of `meta` only adds what its table lacks, and changes none of OpenIVM's state. */
+  def ordinary(meta: MvMetadata): Boolean =
+    meta.properties.contains(Table) && !Seq(InitialCut, EmptyStart, RetiredOwner).exists(meta.properties.contains)
+
+  /** Whether the table that `meta` publishes lacks a version that the view's refreshes have registered. */
+  def behind(spark: SparkSession, meta: MvMetadata): Boolean =
+    ordinary(meta) && {
+      val head  = DeltaLog.forTable(spark, new Path(meta.properties(Location))).update()
+      val state = head.metadata.configuration
+      head.version >= 0L && state.get(Owner).contains(generation(meta)) &&
+      state.get(Cut).forall(_.toLong < meta.lastVersion)
+    }
+
+  /** A publication that shares the view's lock with the refreshes that read the view needs that lock for itself. */
+  private[commands] object NeedsViewLock extends scala.util.control.ControlThrowable
+
+  /** Publishes the version of `name` that is registered now. With `shared`, refreshes that read the view can run
+    * meanwhile, and a publication that is not [[ordinary]] ends with [[NeedsViewLock]] before it changes anything.
+    */
   def publish(
       spark: SparkSession,
       name: TableIdentifier,
       declaration: Option[CreateMaterializedViewCommand],
       refreshId: String,
       rebuild: Boolean,
-      expected: Option[MvMetadata] = None
+      expected: Option[MvMetadata] = None,
+      shared: Boolean = false
   ): Unit = {
     val creating = declaration.nonEmpty
     val found = expected
@@ -522,7 +542,9 @@ private[commands] object PublishedTable {
       .getOrElse(throw new IllegalStateException(s"Missing publisher registration for $name"))
     MaterializedViewLifecycle.requireFeatureLevel(found)
     if (FeatureGate.stateSyncAsyncEnabled(spark)) OpenIvmStateSync.backupNow(spark)
-    RefreshMutex.withLocks(mvLockKeys(spark, name, Some(found)) :+ deltaPathLockKey(found.properties(Location))) {
+    val view        = mvLockKeys(spark, name, Some(found))
+    val destination = deltaPathLockKey(found.properties(Location))
+    RefreshMutex.withLocks(if (shared) view else Nil, if (shared) Seq(destination) else view :+ destination) {
       var meta = MvCatalog
         .lookupForRelation(spark, name)
         .filter(_ == found)
@@ -552,6 +574,7 @@ private[commands] object PublishedTable {
       val retake = replaces(props) && !fresh &&
         !state.get(Owner).exists(o => props.get(Prior).contains(o)) &&
         (head.metadata.id != props(Destination) || !attached || receipt.isEmpty)
+      if (shared && (retake || !attached || !ordinary(meta))) throw NeedsViewLock
       val first  = !attached && props.get(Prior).isEmpty && props.contains(Takeover)
       val source = StatementSnapshots.head(DeltaLog.forTable(spark, new Path(meta.location)))
       MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, meta, source)

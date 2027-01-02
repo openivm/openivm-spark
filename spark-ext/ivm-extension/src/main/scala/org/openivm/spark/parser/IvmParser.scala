@@ -32,7 +32,7 @@ import org.openivm.spark.parser.gen.IvmSqlBaseParser
  *    `ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS`, `SET REFRESH POLICY` or
  *    `RESUME INPUTS FROM CURRENT SNAPSHOT`,
  *    `DROP MATERIALIZED VIEW`, `VERIFY MATERIALIZED VIEW`, `SHOW OPENIVM REFRESH PROFILE`, or
- *    `SHOW OPENIVM QUERY LOG`, the request-scoped OpenIVM INSIGHTS statements,
+ *    `SHOW OPENIVM QUERY LOG`, `WAIT FOR PUBLICATIONS`, the request-scoped OpenIVM INSIGHTS statements,
  *    plus the streaming-table lifecycle statements
  *    while the OpenIVM feature gate is enabled
  *    (case-insensitive) → parsed by [[IvmSqlBaseParser]] / [[IvmAstBuilder]].
@@ -197,6 +197,7 @@ private object IvmParser {
       "show\\s+openivm\\s+refresh\\s+eligibility|" +
       "show\\s+openivm\\s+query\\s+log|" +
       "show\\s+openivm\\s+insights|" +
+      "wait\\s+for\\s+publications|" +
       "openivm\\s+insights\\s+(?:begin|end|annotate|release|for)" +
       ")\\b",
     Pattern.CASE_INSENSITIVE

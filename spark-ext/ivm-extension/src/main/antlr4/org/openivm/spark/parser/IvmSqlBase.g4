@@ -31,6 +31,8 @@
  *
  *   SHOW OPENIVM QUERY LOG
  *
+ *   WAIT FOR PUBLICATIONS
+ *
  *   OPENIVM INSIGHTS BEGIN REQUEST '<request-id>' RUN '<run-id>' NODE '<dbt-node-id>'
  *     [MATERIALIZATION '<value>' TARGET '<relation>']
  *
@@ -92,6 +94,7 @@ ivmStatement
       | showOpenivmRefreshEligibility
       | showOpenivmRefreshProfile
       | showOpenivmQueryLog
+      | waitForPublications
       | beginOpenivmInsightsRequest
       | scopedInsightsStatement
       | showOpenivmInsights
@@ -182,6 +185,10 @@ showOpenivmRefreshProfile
 
 showOpenivmQueryLog
     : SHOW OPENIVM QUERY LOG
+    ;
+
+waitForPublications
+    : WAIT FOR PUBLICATIONS
     ;
 
 beginOpenivmInsightsRequest
@@ -289,7 +296,7 @@ nonReserved
     | DETACHED | INSIGHTS | BEGIN | REQUEST | RUN | NODE | AFTER | LIMIT | END | STATUS | SUCCEEDED | FAILED | RELEASE
     | MATERIALIZATION | TARGET | ERROR_CLASS | ERROR_CODE | ANNOTATE | HASH | OLD | NEW | POLICY | DECISION | REASON
     | ELIGIBILITY | ID | SET | AUTO | FULL | INCREMENTAL | STRICT | OR | REPLACE | VERIFY | AT
-    | RESUME | INPUTS | FROM | CURRENT | SNAPSHOT | VALIDATE | ONLY | RESTRICT | CASCADE
+    | RESUME | INPUTS | FROM | CURRENT | SNAPSHOT | WAIT | PUBLICATIONS | VALIDATE | ONLY | RESTRICT | CASCADE
     ;
 
 CREATE        : [Cc][Rr][Ee][Aa][Tt][Ee];
@@ -334,6 +341,8 @@ EXPLAIN       : [Ee][Xx][Pp][Ll][Aa][Ii][Nn];
 CLUSTER       : [Cc][Ll][Uu][Ss][Tt][Ee][Rr];
 SQL           : [Ss][Qq][Ll];
 FOR           : [Ff][Oo][Rr];
+WAIT          : [Ww][Aa][Ii][Tt];
+PUBLICATIONS  : [Pp][Uu][Bb][Ll][Ii][Cc][Aa][Tt][Ii][Oo][Nn][Ss];
 STREAMING     : [Ss][Tt][Rr][Ee][Aa][Mm][Ii][Nn][Gg];
 TABLE         : [Tt][Aa][Bb][Ll][Ee];
 ID            : [Ii][Dd];
