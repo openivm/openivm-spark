@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.openivm.ParquetScanMetrics
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -675,6 +677,9 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE readings_src(k STRING, zone STRING, v INT) USING DELTA")
     sql("INSERT INTO readings_src VALUES ('other','west',0),('sibling','east',1),('unknown',NULL,2)")
+    sql(
+      "INSERT INTO readings_src SELECT 'untouched', concat('zone-', CAST(id AS STRING)), 0 FROM range(16)"
+    )
     val q = """WITH ranges AS (
       |  SELECT k, zone, MAX(v) AS hi, MIN(v) AS lo, COUNT(*) AS n FROM readings_src GROUP BY k, zone
       |) SELECT k, zone, concat_ws('/',hi,lo) AS span, n FROM ranges""".stripMargin
@@ -683,8 +688,15 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     )
     val consumer = "SELECT k, zone, span FROM readings_mv"
     sql(s"CREATE MATERIALIZED VIEW readings_copy $policy AS $consumer")
+    val backing = DeltaLog.forTable(spark, mvDataLocation("readings_mv"))
     def check(): Unit = {
-      refreshMv("readings_mv")
+      val before = backing.update()
+      before.numOfFiles should be >= 19L
+      val (files, _) = ParquetScanMetrics.measure(spark, backing.dataPath) {
+        refreshMv("readings_mv")
+      }
+      files should be > 0L
+      files should be < before.numOfFiles
       refreshMv("readings_copy")
       assertMvCorrect("readings_mv", q)
       assertMvCorrect("readings_copy", consumer)
@@ -695,7 +707,7 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     check()
     RefreshProfileCatalog
       .scanAll(spark)
-      .count(r => r.viewName.endsWith("readings_mv") && r.stepName == "group_winner_keys_partition_keys") shouldBe 2
+      .count(r => r.viewName.endsWith("readings_mv") && r.stepName == "stored_partition_groups") shouldBe 2
   }
 
   it("does not evaluate ANSI grouping keys for nonqualifying signed images") {

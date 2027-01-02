@@ -15887,7 +15887,10 @@ case class RefreshMaterializedViewCommand(
               return applyBoundedCdf(cdfChangeBatches, "stored_partition_groups") {
                 val changed = stored.distinct()
                 val rows    = NetProjection.storedPartitions(current, textPartitions)
-                WindowActiveKeys.replaceKeys(target, changed, UnionRepairKeys.restrict(rows, changed))
+                val layout  = changed.schema.fields.filter(f => partitions(f.name))
+                val groups  = changed.select(layout.map(f => col(quoteCol(f.name))).toSeq: _*).distinct()
+                val among   = boundedKeyPredicate(groups, layout, "v.")
+                WindowActiveKeys.replaceKeys(target, changed, UnionRepairKeys.restrict(rows, changed), among = among)
               }
             }
           case _ => ()
