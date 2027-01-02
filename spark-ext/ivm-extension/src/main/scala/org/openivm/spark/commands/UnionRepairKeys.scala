@@ -196,6 +196,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       useCurrentOwner: Boolean = false,
       allowTaggedOwners: Boolean = false,
       filterDistinctImages: Boolean = false,
+      filterExistenceImages: Boolean = false,
       priorOwner: => Option[LogicalPlan] = None
   ): Either[String, (DataFrame, DataFrame)] = try {
     val inlined = InlineCTE(alwaysInline = true)(analyzed)
@@ -231,6 +232,18 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       equalities(join, side).collect { case (a: Attribute, b, safe) => (a, b, safe) }
     val joins   = root.collect { case j: Join => j }
     val windows = root.collect { case w: Window => w }
+    val guardExistenceKeys = filterExistenceImages && joins.exists(_.joinType.isInstanceOf[ExistenceJoin])
+    def partialCast(key: Expression): Boolean = key.exists {
+      case c: Cast => c.ansiEnabled && !Cast.canUpCast(c.child.dataType, c.dataType)
+      case _       => false
+    }
+    def filteredSource(filter: Filter): Option[String] = {
+      var source = Option.empty[String]
+      AppendOnlyProjection.rewriteInputs(filter, allowUnion = false) { leaf =>
+        source = sourceOf(leaf)
+        source.map(_ => leaf)
+      }.flatMap(_ => source)
+    }
     // A dimension can reach every day of its owner. When the fact also changed, enumerate those
     // keys on the pinned preserved side; fact images already cover vanished or moved resource-days.
     val mixedCountGroups = bindCalendar.nonEmpty && eligibleKeys.isEmpty && changedSources.size > 1 &&
@@ -337,6 +350,14 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         // a grouping expression such as an ANSI cast that is partial outside the filter.
         case f: Filter if filterDistinctImages && sources.size == 1 =>
           Seq(Arm(sources.head, key, f.output, replay = Some(f)))
+        case f: Filter if guardExistenceKeys =>
+          filteredSource(f) match {
+            case Some(source) =>
+              if (changed(source)) Seq(Arm(source, key, f.output, replay = Some(f))) else Nil
+            case None =>
+              require(!partialCast(key), "cannot replay the filter guarding a repair key")
+              trace(f.child, key)
+          }
         case f: Filter                                                               => trace(f.child, key)
         case s: Sort if bindCalendar.nonEmpty && !s.global                           => trace(s.child, key)
         case g: Generate if bindCalendar.nonEmpty && g.generator.isInstanceOf[Stack] =>
@@ -478,7 +499,9 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           else {
             val pairs    = equiKeys(j, other).filter(pair => owner.outputSet.contains(pair._1))
             val bindings = AttributeMap(pairs.map { case (a, b, _) => a -> b })
-            val opposite = if (key.references.forall(bindings.contains)) {
+            // A probe key need not satisfy the owner's filter. Evaluate partial keys only on matched owners.
+            val guardedLookup = guardExistenceKeys && j.joinType.isInstanceOf[ExistenceJoin] && partialCast(key)
+            val opposite = if (!guardedLookup && key.references.forall(bindings.contains)) {
               trace(other, key.transformUp { case a: Attribute => bindings(a) })
             } else {
               // A change on the opposite side may identify a join key, but not the
@@ -494,7 +517,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
               def equality(safe: Boolean): (Expression, Expression) => Expression =
                 if (safe) EqualNullSafe.apply else EqualTo.apply
               val lookup =
-                if (useCurrentOwner && owner.exists(_.isInstanceOf[Window])) {
+                if (guardedLookup) Lookup(owner, id, key)
+                else if (useCurrentOwner && owner.exists(_.isInstanceOf[Window])) {
                   // Match the projected owner after its ranking. A missing
                   // or changed owner is already covered by its own trace.
                   require(
@@ -687,7 +711,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       indices.forall { i =>
         val arms  = attempts.map(_._2(i))
         val steps = arms.flatMap(_.lookup)
-        arms.map(a => a.source -> a.attributes).distinct.size == 1 && (steps.isEmpty || {
+        arms.map(a => (a.source, a.attributes, a.replay)).distinct.size == 1 && (steps.isEmpty || {
           val first = steps.head
           steps.forall { step =>
             step.previous.isEmpty && !step.includeImages && (step.owner eq first.owner) &&
@@ -765,8 +789,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       }
       val columns = attrs.map(a => delta.output.find(d => d.name == a.name && d.dataType == a.dataType).get)
       val keys = proofs.map { case (output, arms) =>
-        val Arm(other, key, inputs, _, _) = arms(index)
-        require(source == other && inputs == attrs)
+        val Arm(other, key, inputs, _, otherReplay) = arms(index)
+        require(source == other && inputs == attrs && replay == otherReplay)
         Alias(through(key, attrs, columns), output.name)()
       }
       val projected = Project(keys, delta)
