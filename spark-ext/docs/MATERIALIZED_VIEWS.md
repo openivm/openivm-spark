@@ -3049,6 +3049,20 @@ repeat the identical `CREATE MATERIALIZED VIEW IF NOT EXISTS`. The retry keeps t
 its definition and properties match, it reads the original backing table, and that table's completed
 CREATE proof verifies. It does not drop or replace a different view with the same name.
 
+With the RocksDB catalog, a first CDF CREATE can also stop after recording its publication
+but before registering the view. Retry the identical `CREATE MATERIALIZED VIEW IF NOT EXISTS`.
+Only the original, unchanged version-zero load with a matching single-use record in the view's
+state and the publication ledger can finish this way. Registration consumes that record.
+An older ledger entry alone, a lost registration after success, or a later commit is not proof
+of an interrupted first load. Preserve the data and state for investigation in those cases.
+
+`DROP MATERIALIZED VIEW IF EXISTS` can find no registration and leave CREATE data in place.
+Check the driver warning and verify the catalog and location before retrying. Stop competing
+writers and check the table ID, history, readers, aliases and any publication. If this is an
+isolated, reproducible first load, rebuild under a new name and location or have the catalog
+and storage owner quarantine the original and release its name. A managed `DROP TABLE` can
+delete the data. Never delete the publication ledger or shared state to force a retry.
+
 With a Delta catalog and intercepted changes, CREATE publishes the catalog row
 and then a completed-refresh witness in the view's state. If that witness write
 fails, or the driver stops between the two, the next `REFRESH` of the same

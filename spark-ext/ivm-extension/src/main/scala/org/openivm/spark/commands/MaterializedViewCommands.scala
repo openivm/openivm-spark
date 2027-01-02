@@ -688,6 +688,21 @@ private[spark] object RefreshFailureInjection {
   * `org.openivm.spark.testkit.ParkedCommandBarrier`, which enforces both.
   */
 private[spark] object CommandConcurrencyInjection {
+  @volatile private var publicationRecord: (TableIdentifier, String, String) => Unit = null
+
+  def withAfterCreatePublicationRecord[A](hook: (TableIdentifier, String, String) => Unit)(body: => A): A =
+    synchronized {
+      val previous = publicationRecord
+      publicationRecord = hook
+      try body
+      finally publicationRecord = previous
+    }
+
+  private[commands] def afterCreatePublicationRecord(name: TableIdentifier, location: String, id: String): Unit = {
+    val hook = publicationRecord
+    if (hook != null) hook(name, location, id)
+  }
+
   val afterPublicViewDdl = new scala.util.DynamicVariable[Option[() => Unit]](None)
   val sampleStage        = new scala.util.DynamicVariable[Option[String => Unit]](None)
 
@@ -3351,7 +3366,8 @@ private[commands] object MvCommandHelper {
       location: String,
       own: Boolean = false,
       includeNested: Boolean = false,
-      discovery: Option[CatalogTable] = None
+      discovery: Option[CatalogTable] = None,
+      wrapper: Option[CatalogTable] = None
   ): Boolean = {
     val registered                       = own || discovery.nonEmpty
     val hconf                            = spark.sessionState.newHadoopConf()
@@ -3441,7 +3457,8 @@ private[commands] object MvCommandHelper {
         }
     }
     val claimed =
-      (!(registered && name == dataIdent) && MvCatalog.relationExists(spark, sqlIdent(name))) ||
+      (!(registered && name == dataIdent) && MvCatalog.relationExists(spark, sqlIdent(name)) &&
+        !wrapper.exists(desc => SessionCatalogLookup.tableMetadata(spark, name).contains(desc))) ||
         (!registered && MvCatalog.relationExists(spark, sqlIdent(dataIdent))) ||
         MvCatalog.lookupForRelation(spark, name).isDefined ||
         MvCatalog.list(spark).exists(m => claims(new Path(m.location))) || hasRegistration ||
@@ -7554,13 +7571,38 @@ case class CreateMaterializedViewCommand(
     val preexistingDeltaPath = profile.timeStep("create_probe_existing_delta_path") {
       DeltaTable.isDeltaTable(spark, dataLocation)
     }
-    // Matching rows, SQL and schema cannot show that no catalog generation published these rows.
-    if (preexistingDeltaPath && !replacingTarget)
+    var interruptedPublication = Option.empty[CreateCommitReceipt]
+    def pendingPublication(receipt: CreateCommitReceipt): Boolean =
+      receipt.commits.size == 1 &&
+        CreatePublicationLedger.pending(spark, name, dataLocation, receipt.tableId, receipt.commits.head) &&
+        MvCatalog.generationUnregistered(spark, receipt.tableId) &&
+        unclaimedCreateData(
+          spark,
+          name,
+          dataIdent,
+          dataLocation,
+          own = true,
+          includeNested = true,
+          wrapper = existingWrapper.map(_._1)
+        )
+
+    if (preexistingDeltaPath && !replacingTarget) {
+      val target = DeltaTableVersion.requireSnapshot(spark, dataLocation)
       CreatePublicationLedger.requireUnpublished(
         spark,
         dataLocation,
-        DeltaTableVersion.requireSnapshot(spark, dataLocation).metadata.id
+        target.metadata.id, {
+          if (
+            ifNotExists && preexistingCatalogRegistration && propagation.mode == ChangeFeedMode.Cdf &&
+            target.version == 0L && reservationProof.recorded &&
+            target.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty)
+          ) {
+            interruptedPublication = reservationProof.verify(target, registered = true).filter(pendingPublication)
+          }
+          interruptedPublication.nonEmpty
+        }
       )
+    }
     val protectedCreate = !replacingTarget &&
       (!usesBackingDataTable || StreamingDependencyWitness.configured(spark) || preexistingCatalogRegistration)
     val cdf = propagation.mode == ChangeFeedMode.Cdf
@@ -7575,7 +7617,10 @@ case class CreateMaterializedViewCommand(
     var receiptToken            = createWriteToken
     val recovering = createProof.filter(_ => preexistingDeltaPath).map { proof =>
       val target   = DeltaTableVersion.requireSnapshot(spark, dataLocation)
-      val verified = proof.verify(target, preexistingCatalogRegistration)
+      val verified = interruptedPublication.orElse(proof.verify(target, preexistingCatalogRegistration))
+      interruptedPublication.foreach { receipt =>
+        require(target.metadata.id == receipt.tableId && target.version == 0L, "Pending CREATE changed")
+      }
       existingWrapper.foreach { case (_, original) =>
         if (original != (target.metadata.id -> target.version)) existingRelation()
       }
@@ -8453,8 +8498,26 @@ case class CreateMaterializedViewCommand(
               validateCatalogRegistration(spark, dataIdent, dataLocation, requireExists = true, writtenDataTableId)
             }
             if (!inPlace) {
-              CreatePublicationLedger.record(spark, dataLocation, writtenDataTableId.get)
-              publicationRecorded = true
+              interruptedPublication match {
+                case Some(receipt) =>
+                  require(pendingPublication(receipt), "Pending CREATE was claimed before registration")
+                  verifyWrittenCommit()
+                case None =>
+                  val first = createReceipt.filter(r =>
+                    !replacingTarget && version == 0L && r.commits.size == 1 &&
+                      createProof.nonEmpty && target.metadata.configuration.contains(
+                        CreateRecoveryProof.PrecommitProperty
+                      )
+                  )
+                  CreatePublicationLedger.record(
+                    spark,
+                    dataLocation,
+                    writtenDataTableId.get,
+                    first.map(r => name -> r.commits.head)
+                  )
+                  publicationRecorded = true
+              }
+              CommandConcurrencyInjection.afterCreatePublicationRecord(name, dataLocation, writtenDataTableId.get)
             }
             replaceJournal match {
               case None => MvCatalog.upsert(spark, publishedMeta)
@@ -8546,7 +8609,13 @@ case class CreateMaterializedViewCommand(
         if (publicationRecorded && !publicationCommitted)
           try
             OpenIvmStateBarrier.withMutation(spark) {
-              CreatePublicationLedger.forgetUnpublished(spark, meta.name, dataLocation, writtenDataTableId.get)
+              CreatePublicationLedger.forgetUnpublished(
+                spark,
+                meta.name,
+                dataLocation,
+                writtenDataTableId.get,
+                createReceipt.flatMap(_.commits.headOption)
+              )
             }
           catch { case NonFatal(error) => t.addSuppressed(error) }
         if (t.isInstanceOf[CreateCommitReceipt.Unverified]) {
@@ -25078,6 +25147,24 @@ case class DropMaterializedViewCommand(
         }
         attempt()
       }
+      def reclaimMissing(): Unit = {
+        reclaimInterruptedCreates(spark, name)
+        try {
+          val locations = for {
+            view <- Seq(name, MvCatalog.qualifiedName(spark, name)).distinct
+            data <- Seq(view, dataTableId(view))
+          } yield mvLocation(spark, data)
+          locations.distinct.filter(CreateRecoveryProof.hasAttempt(spark, _)).foreach { location =>
+            logWarning(
+              s"[openivm] DROP MATERIALIZED VIEW IF EXISTS $viewName found no registration. " +
+                s"CREATE data remains at $location. Verify ownership before cleanup."
+            )
+          }
+        } catch {
+          case NonFatal(error) =>
+            logWarning(s"[openivm] No registration for $viewName; could not check for remaining CREATE data", error)
+        }
+      }
       val publish = withAdmission { admissionDeadline =>
         if (retired.nonEmpty) MvCatalog.withLifecycle(spark, name) {
           val (recordRemoval, publishDrop) = OpenIvmStateSync.prepareDropBackup(spark)
@@ -25115,11 +25202,11 @@ case class DropMaterializedViewCommand(
                     (!meta.usesBackingDataTable || !MvCatalog.relationExists(spark, sqlIdent(dataTableId(name))))
                 } =>
               outcome = "drop_missing_ignored"
-              if (ifExists && candidate.isEmpty) reclaimInterruptedCreates(spark, name)
+              if (ifExists && candidate.isEmpty) reclaimMissing()
               OpenIvmStateSync.retryDropBackup(spark)
             case None if ifExists =>
               outcome = "drop_missing_ignored"
-              reclaimInterruptedCreates(spark, name)
+              reclaimMissing()
               OpenIvmStateSync.retryDropBackup(spark)
             case None =>
               // A table or view that isn't a materialized view needs its own DROP.
