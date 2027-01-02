@@ -40,10 +40,10 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     publish(name, table, query, s",'openivm.publish.takeover'='${guard(table)}'")
 
   it("checks the stored feature level before CREATE, REFRESH or publication, but permits DROP") {
-    val src = "pub_feature_src"
-    val mv  = "pub_feature_mv"
-    val out = "pub_feature_out"
-    val key = MaterializedViewLifecycle.FeatureLevelKey
+    val src       = "pub_feature_src"
+    val mv        = "pub_feature_mv"
+    val out       = "pub_feature_out"
+    val key       = MaterializedViewLifecycle.FeatureLevelKey
     val supported = MaterializedViewLifecycle.FeatureLevel
     sql(s"CREATE TABLE $src(k INT) USING DELTA")
     sql(s"INSERT INTO $src VALUES (1)")

@@ -163,8 +163,8 @@ private[commands] object TieOrder {
     val inlined = inline(plan)
     keys.registerCtes(inlined)
     // Beside a partitioned window, a STRICT refresh renumbers rows over all rows only by plain columns.
-    val plainOnly = WindowPartitionKeys.partitioned(inlined)
-    lazy val live = UsedAttributes(inlined)
+    val plainOnly                                       = WindowPartitionKeys.partitioned(inlined)
+    lazy val live                                       = UsedAttributes(inlined)
     def ordinary(f: Finding): (Finding, Option[Window]) = f -> None
     val reasons = inlined.collectWithSubqueries {
       case window: Window

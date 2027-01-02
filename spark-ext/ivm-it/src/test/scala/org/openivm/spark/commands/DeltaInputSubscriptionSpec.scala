@@ -60,8 +60,8 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
         if (name == "collect" && Set("path", "partitionValues", "dataChange").subsetOf(plan.output.map(_.name).toSet))
           scans.add(plan.exists(_.expressions.exists(_.exists {
             case InSet(_, values) => values.exists(v => v != null && paths(v.toString))
-            case Literal(v, _)   => v != null && paths(v.toString)
-            case _               => false
+            case Literal(v, _)    => v != null && paths(v.toString)
+            case _                => false
           })))
       }
       override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()

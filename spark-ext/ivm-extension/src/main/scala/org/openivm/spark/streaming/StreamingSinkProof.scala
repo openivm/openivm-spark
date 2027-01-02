@@ -237,7 +237,8 @@ private[streaming] object StreamingSinkProof {
   /** The receipt's data files that the snapshot no longer holds with their recorded size. */
   def missingFiles(snapshot: Snapshot, receipt: Receipt): Seq[String] = {
     val expected = receipt.files.flatMap(fileEntry).toMap
-    val present = DeltaSourceChanges.filesAtPaths(snapshot.allFiles, expected.keys.toSeq)
+    val present = DeltaSourceChanges
+      .filesAtPaths(snapshot.allFiles, expected.keys.toSeq)
       .select("path", "size")
       .collect()
       .map(row => row.getString(0) -> row.getLong(1))
