@@ -1811,7 +1811,7 @@ private[commands] object DeltaInputRefresh extends Logging {
             val current    = NetProjection.storedPartitions(rows, partitions)
             val old = StatementClockProjection
               .previousRows(spark, meta.copy(lastVersion = base))
-              .select(current.columns.map(n => col(DistinctPresence.quote(n))): _*)
+              .select(current.columns.toSeq.map(n => col(DistinctPresence.quote(n))): _*)
             val signed = current
               .withColumn(DistinctPresence.SignColumn, lit(1).cast("decimal(38,0)"))
               .unionByName(old.withColumn(DistinctPresence.SignColumn, lit(-1).cast("decimal(38,0)")))
