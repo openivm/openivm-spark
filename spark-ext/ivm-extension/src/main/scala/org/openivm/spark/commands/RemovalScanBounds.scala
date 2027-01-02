@@ -14,6 +14,10 @@ private[commands] object RemovalScanBounds {
 
   private val MaxPartitionTuples = 32
 
+  // Validate the SQL as resolved in the caller's session, including custom functions and nulls.
+  def includesAll(keys: DataFrame, predicate: String): Boolean =
+    keys.where(s"NOT (($predicate) <=> true)").isEmpty
+
   /** A necessary condition only. `keys` must contain every signed image the caller is replacing. */
   def predicate(
       keys: DataFrame,
