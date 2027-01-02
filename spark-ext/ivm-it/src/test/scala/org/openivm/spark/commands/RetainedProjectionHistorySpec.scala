@@ -1,0 +1,153 @@
+package org.openivm.spark.commands
+
+import java.time.Instant
+
+import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.hadoop.fs.Path
+import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projection-history") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.sql.session.timeZone"                            -> "UTC",
+    "spark.databricks.delta.retentionDurationCheck.enabled" -> "false",
+    FeatureGate.DeltaAutoCompactKey                         -> "false",
+    FeatureGate.StateSyncAsyncEnabledKey                    -> "false"
+  )
+
+  private val hash    = "0123456789abcdef0123456789abcdef"
+  private val options = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+  private val json    = new ObjectMapper()
+
+  private def at[A](date: String)(body: => A): A =
+    EvaluationClock.withFixedClock(Instant.parse(s"${date}T12:00:00Z"))(body)
+
+  private def metadata(mv: String) =
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+
+  private def state(mv: String) = metadata(mv) -> mvDataVersion(mv)
+
+  private def create(mv: String, query: String): Unit =
+    at("2026-01-10") {
+      sql(
+        s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+      )
+      ()
+    }
+
+  private def refresh(mv: String, date: String) =
+    at(date) { sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head() }
+
+  private def source(name: String, future: Boolean = false): Unit = {
+    sql(
+      s"CREATE TABLE $name (id INT, payload STRING, ymd STRING) USING DELTA PARTITIONED BY (ymd) " +
+        "TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"
+    )
+    sql(s"INSERT INTO $name VALUES (1,NULL,'20260101'),(1,NULL,'20260101'),(2,'kept','20260108')")
+    sql(s"INSERT INTO $name VALUES (3,'also kept','20260108')")
+    if (future) sql(s"INSERT INTO $name VALUES (99,'not yet visible','20260112')")
+    sql(s"CREATE TABLE ${name}_ledger USING DELTA AS SELECT * FROM $name")
+  }
+
+  private def append(name: String, rows: String): Unit =
+    Seq(name, s"${name}_ledger").foreach(n => sql(s"INSERT INTO $n VALUES $rows"))
+
+  private def retire(name: String): Unit = {
+    val old = spark.table(name).inputFiles.filter(_.contains("ymd=20260101"))
+    old should not be empty
+    sql(s"DELETE FROM $name WHERE ymd='20260101'")
+    sql(s"OPTIMIZE $name")
+    sql(s"VACUUM $name RETAIN 0 HOURS")
+    old.foreach { file =>
+      val path = new Path(file)
+      path.getFileSystem(spark.sparkContext.hadoopConfiguration).exists(path) shouldBe false
+    }
+  }
+
+  private def projection(names: Seq[String], subscribed: Boolean = true, calendar: Boolean = true): String =
+    names
+      .map { name =>
+        val input = if (subscribed) s"$name $options" else s"${name}_ledger"
+        val filter =
+          if (calendar)
+            " WHERE ymd >= date_format(date_sub(current_date(),179),'yyyyMMdd') " +
+              "AND ymd <= date_format(current_date(),'yyyyMMdd')"
+          else ""
+        s"SELECT id,payload,ymd FROM $input$filter"
+      }
+      .mkString(" UNION ALL ")
+
+  private def check(mv: String, names: Seq[String], date: String, calendar: Boolean = true): Unit =
+    assertMvCorrect(
+      mv,
+      projection(names, subscribed = false, calendar = calendar).replace("current_date()", s"DATE '$date'")
+    )
+
+  it("keeps a calendar union exact after skipped delete files are vacuumed and expires stored duplicates") {
+    val names  = (1 to 4).map(n => s"rph_calendar_$n")
+    val mv     = "rph_calendar_mv"
+    val reader = "rph_calendar_reader"
+    names.foreach(source(_))
+    create(mv, projection(names))
+    create(reader, s"SELECT id,payload,ymd FROM $mv")
+    names.foreach { name =>
+      append(name, "(4,'first append','20260109')")
+      retire(name)
+      append(name, "(5,'second append','20260111'),(5,'second append','20260111')")
+    }
+    refresh(mv, "2026-01-11").getAs[String]("outcome") shouldBe "incremental_executed"
+    check(mv, names, "2026-01-11")
+    refresh(reader, "2026-01-11")
+    check(reader, names, "2026-01-11")
+    val cut = json.readTree(metadata(mv).properties(DeltaSourcePolicy.Property))
+    (0 until cut.path("sources").size()).foreach { n =>
+      cut.path("sources").get(n).path("accepted_source").asText() shouldBe "view_rows"
+    }
+    append(names.head, "(6,NULL,'20260701')")
+    refresh(mv, "2026-07-01").getAs[String]("outcome") shouldBe "incremental_executed"
+    check(mv, names, "2026-07-01")
+    refresh(reader, "2026-07-01")
+    check(reader, names, "2026-07-01")
+  }
+
+  it("keeps a static union from its target and readable appends without the skipped files") {
+    val names = Seq("rph_static_a", "rph_static_b")
+    val mv    = "rph_static_mv"
+    names.foreach(source(_))
+    create(mv, projection(names, calendar = false))
+    names.foreach(retire)
+    append(names.head, "(7,NULL,'20260111')")
+    refresh(mv, "2026-01-11").getAs[String]("outcome") shouldBe "incremental_executed"
+    check(mv, names, "2026-01-11", calendar = false)
+    append(names.last, "(8,'next','20260112')")
+    refresh(mv, "2026-01-12").getAs[String]("outcome") shouldBe "incremental_executed"
+    check(mv, names, "2026-01-12", calendar = false)
+  }
+
+  it("refuses a missing calendar basis with unretained future rows before changing the view") {
+    val name = "rph_future_src"
+    val mv   = "rph_future_mv"
+    source(name, future = true)
+    create(mv, projection(Seq(name)))
+    retire(name)
+    val before = state(mv)
+    intercept[Exception](refresh(mv, "2026-01-13")).getMessage should include("OPENIVM_INPUT_REBASELINE_REQUIRED")
+    state(mv) shouldBe before
+    check(mv, Seq(name), "2026-01-10")
+  }
+
+  it("reads an existing accepted-input copy after a skipped deletion is vacuumed") {
+    val name = "rph_copy_src"
+    val mv   = "rph_copy_mv"
+    spark.conf.set(FeatureGate.RetainedCopyEnabledKey, "true")
+    try {
+      source(name, future = true)
+      create(mv, projection(Seq(name)))
+      retire(name)
+      append(name, "(9,'new','20260113')")
+      refresh(mv, "2026-01-13").getAs[String]("outcome") shouldBe "incremental_executed"
+      check(mv, Seq(name), "2026-01-13")
+    } finally spark.conf.unset(FeatureGate.RetainedCopyEnabledKey)
+  }
+}
