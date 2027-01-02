@@ -97,8 +97,8 @@ REFRESH MATERIALIZED VIEW dbo.daily_totals_mv;
 CREATE publishes the initial snapshot. A new table inherits the declared
 `PARTITIONED BY` or `CLUSTER BY`. To specify the public table's clustering keys,
 set `'openivm.publish.clusterBy' = 'store_id,sale_day'` with comma-separated public
-column names. A newly created view also range-distributes and sorts its initial
-data by those keys, without changing its own partitioning or Delta protocol.
+column names. A newly created view sorts its initial data within each writer by
+those keys, without changing its own partitioning or Delta protocol.
 Refreshes sort the rows written to the view within each writer and leave file
 compaction to maintenance. Existing views keep their previous write policy
 until recreated. An existing public table keeps its layout. Both new

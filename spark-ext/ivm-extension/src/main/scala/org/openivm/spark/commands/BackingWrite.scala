@@ -7,16 +7,6 @@ import org.apache.spark.sql.delta.actions.FileAction
 import org.apache.spark.sql.delta.constraints.Constraint
 import org.apache.spark.sql.delta.hooks.{AutoCompact, PostCommitHook}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.functions.xxhash64
-import org.apache.spark.sql.types.{
-  BinaryType,
-  BooleanType,
-  DateType,
-  NumericType,
-  StringType,
-  TimestampNTZType,
-  TimestampType
-}
 import org.openivm.spark.analyzer.DeltaWriteTransactions
 import org.openivm.spark.common.MvMetadata
 
@@ -60,20 +50,9 @@ private[spark] object BackingWrite {
   private def order(rows: DataFrame, keys: Seq[String]) =
     keys.map(key => rows.col(DistinctPresence.quote(key)))
 
-  def load(rows: DataFrame, keys: Seq[String]): DataFrame = {
-    val columns = order(rows, keys)
-    // A retried shuffle map can see the same rows in a different order. Split large ties by
-    // content, never by position. Complex columns may contain maps, which Spark cannot hash.
-    val scalar = rows.schema.fields.toSeq.filter { field =>
-      field.dataType match {
-        case _: NumericType | DateType | TimestampType | TimestampNTZType | StringType | BooleanType | BinaryType =>
-          true
-        case _ => false
-      }
-    }
-    val range = if (scalar.isEmpty) columns else columns :+ xxhash64(order(rows, scalar.map(_.name)): _*)
-    rows.repartitionByRange(range: _*).sortWithinPartitions(columns: _*)
-  }
+  // Range sampling would execute the CREATE query before the writer executes it again.
+  def load(rows: DataFrame, keys: Seq[String]): DataFrame =
+    rows.sortWithinPartitions(order(rows, keys): _*)
 
   def refresh[A](spark: SparkSession, view: Option[MvMetadata])(body: => A): A = {
     view.filter(PublishedTable.orderedBacking).fold(body) { meta =>
