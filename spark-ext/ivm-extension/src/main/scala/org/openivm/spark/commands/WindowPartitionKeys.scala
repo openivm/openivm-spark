@@ -1315,36 +1315,38 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (writeKeys.nonEmpty && limit.exists(_.exceeded)) throw RepairLimit.Exceeded
       val start     = System.nanoTime()
       val execution = frame.queryExecution
-      SQLExecution.withNewExecutionId(execution, Some(name)) {
-        val data = execution.toRdd.map(_.copy()).setName(name).persist(StorageLevel.MEMORY_AND_DISK)
-        cached += data
-        // Staging hides the scan estimates used by CompactCdfWrite. Measure the
-        // actual output during the existing count, before any further filtering.
-        // A write, or rows that may become one (`measure`), measures all of its bytes on any master, to size its files.
-        // A key set measures within its budget on any master, so that a probe can broadcast it (#573).
-        val conf  = spark.sessionState.conf
-        val small = keyBudget(conf)
-        val local = spark.sparkContext.isLocal && conf.numShufflePartitions > 1
-        val budget =
-          if (forWrite || measure) Long.MaxValue
-          else if (forKeys) math.max(small, broadcastBudget)
-          else broadcastBudget
-        val keep                = (forKeys || changedKeys) && broadcastBudget > 0L
-        val (size, bytes, keys) = stagedKeys(data, budget, keep, if (local) localKeyRoom else 0L)
-        profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
-        val result = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
-        val relation =
-          if (forKeys && bytes >= small) unmeasuredKeys(result, size)
-          else if (size > 0L && keys.size == size && bytes < broadcastBudget && bytes < small) {
-            if (local) localKeyRoom = math.max(0L, localKeyRoom - math.max(bytes, size * BytesPerKey))
-            val localKeys = LocalRelation(result.queryExecution.analyzed.output, keys)
-            localKeys.setTagValue(BroadcastBoundedSides.MeasuredDomain, small)
-            StreamingDatasetAccess.ofRows(spark, localKeys)
-          } else if (forKeys) measuredKeys(result, size, bytes, small)
-          else if (size > 0 && bytes > 0 && bytes < broadcastBudget)
-            sized(result, Statistics(sizeInBytes = bytes, rowCount = Some(size)))
-          else result
-        Staged(relation, size, forWrite && local && bytes < small, Some(bytes).filter(_ => forWrite || measure))
+      ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(execution.analyzed)) {
+        SQLExecution.withNewExecutionId(execution, Some(name)) {
+          val data = execution.toRdd.map(_.copy()).setName(name).persist(StorageLevel.MEMORY_AND_DISK)
+          cached += data
+          // Staging hides the scan estimates used by CompactCdfWrite. Measure the
+          // actual output during the existing count, before any further filtering.
+          // A write, or rows that may become one (`measure`), measures all of its bytes on any master, to size its files.
+          // A key set measures within its budget on any master, so that a probe can broadcast it (#573).
+          val conf  = spark.sessionState.conf
+          val small = keyBudget(conf)
+          val local = spark.sparkContext.isLocal && conf.numShufflePartitions > 1
+          val budget =
+            if (forWrite || measure) Long.MaxValue
+            else if (forKeys) math.max(small, broadcastBudget)
+            else broadcastBudget
+          val keep                = (forKeys || changedKeys) && broadcastBudget > 0L
+          val (size, bytes, keys) = stagedKeys(data, budget, keep, if (local) localKeyRoom else 0L)
+          profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
+          val result = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
+          val relation =
+            if (forKeys && bytes >= small) unmeasuredKeys(result, size)
+            else if (size > 0L && keys.size == size && bytes < broadcastBudget && bytes < small) {
+              if (local) localKeyRoom = math.max(0L, localKeyRoom - math.max(bytes, size * BytesPerKey))
+              val localKeys = LocalRelation(result.queryExecution.analyzed.output, keys)
+              localKeys.setTagValue(BroadcastBoundedSides.MeasuredDomain, small)
+              StreamingDatasetAccess.ofRows(spark, localKeys)
+            } else if (forKeys) measuredKeys(result, size, bytes, small)
+            else if (size > 0 && bytes > 0 && bytes < broadcastBudget)
+              sized(result, Statistics(sizeInBytes = bytes, rowCount = Some(size)))
+            else result
+          Staged(relation, size, forWrite && local && bytes < small, Some(bytes).filter(_ => forWrite || measure))
+        }
       }
     }
 
