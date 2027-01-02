@@ -10,7 +10,10 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 /** A refresh that loses the rows it kept of a floating-point sum runs once more, from the stored state (#842). */
 class LostExecutorRetryCdfSpec extends IvmParitySpecBase("lost-executor-retry") with CdfMode {
 
-  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.ProfileRefreshKey -> "true")
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey     -> "true",
+    FeatureGate.LookupCacheEnabledKey -> "true"
+  )
 
   private def create(name: String, query: String => String): (String, String) = {
     val (rows, view) = (s"ler_${name}_rows", s"ler_$name")
@@ -32,7 +35,7 @@ class LostExecutorRetryCdfSpec extends IvmParitySpecBase("lost-executor-retry") 
   private def losing(view: String, times: Int)(meanwhile: => Unit = ())(check: => Unit): Int = {
     val target = log(view).dataPath
     var lost   = 0
-    DeltaWriteTransactions.preparing { txn =>
+    DeltaWriteTransactions.watching { txn =>
       if (txn.deltaLog.dataPath == target && lost < times) {
         val kept = spark.sparkContext.getPersistentRDDs.values.filter(_.isCheckpointed)
         kept should not be empty
@@ -40,7 +43,6 @@ class LostExecutorRetryCdfSpec extends IvmParitySpecBase("lost-executor-retry") 
         lost += 1
         DeltaWriteTransactions.asAnotherWriter(meanwhile)
       }
-      txn
     }(check)
     lost
   }
