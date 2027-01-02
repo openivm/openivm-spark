@@ -1574,8 +1574,11 @@ UNION arms use the same exact-text path even when they share one source.
 The existing deterministic-expression, result-type and historical-state
 proofs still apply; unsupported shapes keep their existing refusal or
 recovery decisions rather than bypassing those proofs. Change images and
-their intercept cascades retain the original bytes. Retained appends keep
-their existing decoder.
+their intercept cascades retain the original bytes. Existing retained copies
+keep their decoder. When a projection containing text cannot use snapshot
+compensation (for example, it reads a map), a new CDF copy records a
+byte-exact scan proof. Appends and history replay use the same decoder;
+older engines refuse that proof rather than mixing decoded and raw text.
 
 For a deterministic projection over one non-skipping, unmanaged Delta input,
 refresh can replace the view in one commit when changed-file actions retire
