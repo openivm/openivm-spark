@@ -35,6 +35,32 @@ class StrictGuardedWinnersSpec extends IvmParitySpecBase("strict-guarded-winners
     sql(declaration).head().getAs[String]("outcome") shouldBe "create_already_exists"
   }
 
+  it("replays original grouped and window offsets without adding new calls to an older binding") {
+    val source = "sgw_offsets"
+    sql(s"CREATE TABLE $source (k INT,t INT,take BOOLEAN,x STRING,y STRING) USING DELTA")
+    val body = s"WITH chosen AS (SELECT k,${picker("x")} x,${picker("y")} y FROM $source GROUP BY k) " +
+      "SELECT k,x,y,ROW_NUMBER() OVER (ORDER BY x) seq FROM chosen"
+    val policy  = RefreshPolicy.IncrementalStrict
+    val windows = Set(body.indexOf("ROW_NUMBER"))
+    val groups  = Set(body.indexOf("MAX_BY"), body.lastIndexOf("MAX_BY"))
+    val both    = StrictWindowOrder.inspect(spark, body, policy)
+    both.offsets shouldBe (windows ++ groups)
+    StrictWindowOrder.inspect(spark, body, policy, Some(both.offsets), both.columns).sql shouldBe both.sql
+    val historic = StrictWindowOrder.inspect(
+      spark,
+      body,
+      policy,
+      Some(windows),
+      both.columns.filterNot { case (offset, _) =>
+        groups(offset)
+      }
+    )
+    historic.offsets shouldBe windows
+    historic.sql should not include "FILTER (WHERE"
+    historic.sql should include(picker("x"))
+    historic.sql should include(picker("y"))
+  }
+
   it("leaves distinct guards, ranks, directions and lossy values out of the shared order") {
     val source = "sgw_refusal"
     sql(s"CREATE TABLE $source (k INT,t INT,u INT,take BOOLEAN,x STRING,y STRING,f DOUBLE) USING DELTA")
