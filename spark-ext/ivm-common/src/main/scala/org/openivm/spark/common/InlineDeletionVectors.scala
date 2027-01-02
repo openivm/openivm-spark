@@ -170,7 +170,8 @@ object InlineDeletionVectors extends Logging {
 
   /** The actions of each commit of `log` in (`startExclusive`, `endInclusive`], read from the commit files of the
     * snapshot `log` last loaded when it holds them all, so checking a range neither lists nor updates the log. A range
-    * that snapshot doesn't hold, such as one before its checkpoint, is read from the log.
+    * that snapshot doesn't hold, such as one before its checkpoint, is read from the log. So is every range with the
+    * [[LookupCache]], which has the content of each commit that the log still lists.
     */
   private[spark] def commits(
       log: DeltaLog,
@@ -179,13 +180,15 @@ object InlineDeletionVectors extends Logging {
       failOnDataLoss: Boolean = false
   ): Iterator[(Long, Seq[Action])] = {
     val files = log.unsafeVolatileSnapshot.logSegment.deltas
-      .filter(file => FileNames.isDeltaFile(file.getPath))
-      .map(file => FileNames.deltaVersion(file.getPath) -> file)
+      .map(_.getPath)
+      .filter(FileNames.isDeltaFile)
+      .map(path => FileNames.deltaVersion(path) -> path)
       .filter { case (version, _) => version > startExclusive && version <= endInclusive }
       .sortBy(_._1)
-    if (files.map(_._1) == (startExclusive + 1L to endInclusive))
-      DeltaCommits.actions(log, files.iterator, log.newDeltaHadoopConf())
-    else log.commits(startExclusive + 1L, failOnDataLoss = failOnDataLoss).takeWhile(_._1 <= endInclusive)
+    if (!StatementSnapshots.remembers && files.map(_._1) == (startExclusive + 1L to endInclusive)) {
+      val conf = log.newDeltaHadoopConf()
+      files.iterator.map { case (version, path) => version -> log.store.read(path, conf).map(Action.fromJson) }
+    } else log.commits(startExclusive + 1L, failOnDataLoss = failOnDataLoss).takeWhile(_._1 <= endInclusive)
   }
 
   /** `rows`, the replay of `version` of `log`, stamped with the commit timestamp Delta's change-feed reader gives it. */

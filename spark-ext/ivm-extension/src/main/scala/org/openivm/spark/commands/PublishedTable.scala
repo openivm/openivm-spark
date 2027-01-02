@@ -45,25 +45,25 @@ import org.openivm.spark.streaming.StreamingTableMetadata.{normalizePath, valida
 private[commands] object PublishedTable {
   import MvCommandHelper._
 
-  val Table                  = "openivm.publish.table"
-  private val Takeover       = "openivm.publish.takeover"
-  private val Previous       = "openivm.publish.previous"
-  private val ReplaceRows    = "openivm.publish.replace"
-  private val ClusterBy      = "openivm.publish.clusterBy"
-  private val Options        = Set(Table, Takeover, Previous, ReplaceRows, ClusterBy)
-  private val Prefix         = "_ivm_publish_"
-  private val Destination    = Prefix + "id"
-  private val OrderedBacking = Prefix + "ordered_backing"
-  private[commands] val Location       = Prefix + "path"
-  private val Prior          = Prefix + "prior"
-  private val InitialCut     = Prefix + "initial_cut"
-  private val EmptyStart     = Prefix + "initially_empty"
-  private val RetiredOwner   = Prefix + "retired_owner"
-  private val Owner          = "openivm.publication.generation"
-  private val Cut            = "openivm.publication.version"
-  val Receipt                = "openivm.publication.commit"
-  private val Stamp          = "openivm.publication.refreshId"
-  private val Original       = "openivm.publication.originalVersion"
+  val Table                      = "openivm.publish.table"
+  private val Takeover           = "openivm.publish.takeover"
+  private val Previous           = "openivm.publish.previous"
+  private val ReplaceRows        = "openivm.publish.replace"
+  private val ClusterBy          = "openivm.publish.clusterBy"
+  private val Options            = Set(Table, Takeover, Previous, ReplaceRows, ClusterBy)
+  private val Prefix             = "_ivm_publish_"
+  private val Destination        = Prefix + "id"
+  private val OrderedBacking     = Prefix + "ordered_backing"
+  private[commands] val Location = Prefix + "path"
+  private val Prior              = Prefix + "prior"
+  private val InitialCut         = Prefix + "initial_cut"
+  private val EmptyStart         = Prefix + "initially_empty"
+  private val RetiredOwner       = Prefix + "retired_owner"
+  private val Owner              = "openivm.publication.generation"
+  private val Cut                = "openivm.publication.version"
+  val Receipt                    = "openivm.publication.commit"
+  private val Stamp              = "openivm.publication.refreshId"
+  private val Original           = "openivm.publication.originalVersion"
 
   private def strict(spark: SparkSession): Unit = {
     val conf = spark.sessionState.conf
@@ -453,7 +453,7 @@ private[commands] object PublishedTable {
     val head = StatementSnapshots.head(log)
     if (replaces(meta.properties)) replaceable(spark, meta, head) else verify(meta, head)
     val schema =
-      if (StatementSnapshots.remembers) StatementRelations.analysis(spark, sqlIdent(meta.name)).schema
+      if (StatementSnapshots.remembers) StatementRelations.table(spark, sqlIdent(meta.name)).schema
       else spark.table(sqlIdent(meta.name)).schema
     schemaMatches(sibling(spark, meta), schema, head.metadata.schema)
   }
@@ -473,7 +473,7 @@ private[commands] object PublishedTable {
       .getOrElse(throw new IllegalStateException(s"Missing publisher registration for $name"))
     if (FeatureGate.stateSyncAsyncEnabled(spark)) OpenIvmStateSync.backupNow(spark)
     RefreshMutex.withLocks(mvLockKeys(spark, name, Some(found))) {
-      StatementSnapshots.settle()
+      StatementSnapshots.planning()
       var meta = MvCatalog
         .lookupForRelation(spark, name)
         .filter(_ == found)
@@ -518,7 +518,7 @@ private[commands] object PublishedTable {
         )
         .map(table => source.deltaLog.createRelation(Nil, Some(source), Some(table)).schema)
         .getOrElse {
-          if (StatementSnapshots.remembers) StatementRelations.analysis(spark, sqlIdent(name)).schema
+          if (StatementSnapshots.remembers) StatementRelations.table(spark, sqlIdent(name)).schema
           else spark.table(sqlIdent(name)).schema
         }
       val reclaim       = creating && retake && !attached && props.contains(InitialCut)
@@ -664,7 +664,7 @@ private[commands] object PublishedTable {
           else if (!attached || rebuild) replace(txn, rows)
           else PublishedChanges.actions(spark, meta, source, previous, txn, schema, rows)
         OpenIvmStateSync.checkWriter(spark)
-        StatementSnapshots.renew()
+        StatementSnapshots.looksAgain()
         if (!fresh)
           validateCatalogRegistration(
             spark,
@@ -695,7 +695,6 @@ private[commands] object PublishedTable {
           }
           replaceable(spark, meta, head, retired)
         }
-        StatementSnapshots.written()
         val version = RefreshProfile.timeObservedActiveStep("publish_commit") {
           txn.commit(actions, DeltaOperations.Write(SaveMode.Overwrite, Some(txn.metadata.partitionColumns)))
         }

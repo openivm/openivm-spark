@@ -80,7 +80,8 @@ private[commands] final class JoinedCdfCut(spark: SparkSession, val snapshots: M
       if (StatementSnapshots.remembers) pinned(name) = input -> rows
     }
     inputs.map { case (name, input) =>
-      made.collectFirst { case ((`name`, `input`), rows) => rows }
+      made
+        .collectFirst { case ((`name`, `input`), rows) => rows }
         .orElse(pinned.get(name).filter(_._1 eq input).map(_._2))
         .getOrElse(input)
     }

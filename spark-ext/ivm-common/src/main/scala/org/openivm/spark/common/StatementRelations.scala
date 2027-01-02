@@ -42,7 +42,7 @@ private[spark] object StatementRelations {
     def look(log: DeltaLog): Snapshot =
       if (live) StatementSnapshots.head(log, Some(asked)) else StatementSnapshots.latest(log)
     val kept = registered(spark, names)
-    if (live) StatementSnapshots.lookAt(kept.values.flatMap(DeltaTableVersion.deltaLogFromPlan))
+    if (live) StatementSnapshots.lookAt(kept.values.flatMap(DeltaTableVersion.deltaLogFromPlan), asked)
     val current = kept.filter { case (_, plan) => atHead(plan, look) }
     name =>
       current.get(name) match {
@@ -54,8 +54,8 @@ private[spark] object StatementRelations {
   }
 
   /** Looks at the relations `names`, the catalog entries `entries` and the latest commits of `logs` at the same time,
-    * for a settled statement that is about to ask for them one by one (see [[StatementSnapshots.settle]]). What fails
-    * is looked up again, and fails, where it is asked for.
+    * for a planning statement that is about to ask for them one by one (see [[StatementSnapshots.planning]]). What
+    * fails is looked up again, and fails, where it is asked for.
     *
     * @return whether the statement now has a query of each of `names`
     */
@@ -65,12 +65,12 @@ private[spark] object StatementRelations {
       entries: Seq[TableIdentifier] = Nil,
       logs: Seq[Path] = Nil
   ): Boolean = {
-    val kept     = StatementSnapshots.relations(spark).fold(Set.empty[TableIdentifier])(_.keySet.toSet)
-    val asked    = names.distinct.filterNot(identifier(spark, _).exists(kept))
-    val analyzed = StatementSnapshots.analyses(spark, asked)
-    val conf                = spark.sessionState.newHadoopConf()
+    val kept                 = StatementSnapshots.relations(spark).fold(Set.empty[TableIdentifier])(_.keySet.toSet)
+    val asked                = names.distinct.filterNot(identifier(spark, _).exists(kept))
+    val analyzed             = StatementSnapshots.analyses(spark, asked)
+    val conf                 = spark.sessionState.newHadoopConf()
     def uri(path: Path): URI = path.getFileSystem(conf).makeQualified(path).toUri.normalize()
-    val paths               = logs.map(path => uri(path) -> path).toMap
+    val paths                = logs.map(path => uri(path) -> path).toMap
     val tables = entries.filter(StatementSnapshots.knownEntry(spark, _).isEmpty).map { id =>
       id -> LookupCache.start(spark) {
         val table = SessionCatalogLookup.getTableMetadata(spark, id)

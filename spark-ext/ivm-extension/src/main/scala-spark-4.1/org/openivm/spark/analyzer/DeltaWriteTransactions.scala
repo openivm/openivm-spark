@@ -73,7 +73,7 @@ private[spark] object DeltaWriteTransactions {
     override def createChild(): TransactionExecutionObserver = previous.createChild()
 
     override def startingTransaction(f: => OptimisticTransaction): OptimisticTransaction = {
-      StatementSnapshots.written()
+      StatementSnapshots.writes()
       val txn = previous.startingTransaction(prepare(f))
       logs.put(txn.txnId, txn.deltaLog)
       txn

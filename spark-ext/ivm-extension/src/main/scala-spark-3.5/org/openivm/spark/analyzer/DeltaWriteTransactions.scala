@@ -72,7 +72,7 @@ private[spark] object DeltaWriteTransactions {
     val logs = new ConcurrentHashMap[String, DeltaLog]()
 
     override def startingTransaction(f: => OptimisticTransaction): OptimisticTransaction = {
-      StatementSnapshots.written()
+      StatementSnapshots.writes()
       val txn = previous.startingTransaction(prepare(f))
       logs.put(txn.txnId, txn.deltaLog)
       txn

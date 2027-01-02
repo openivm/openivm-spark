@@ -4,14 +4,15 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
-import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
+import org.apache.spark.sql.delta.actions.{Action, AddFile, RemoveFile}
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.delta.util.FileNames
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.CdfChangePropagation.ResolvedSource
-import org.openivm.spark.common.{DeltaCommits, StatementSnapshots}
+import org.openivm.spark.common.DeltaCommits._
+import org.openivm.spark.common.StatementSnapshots
 
 import scala.util.control.NonFatal
 
@@ -24,7 +25,7 @@ private[commands] object LockedDeltaScan {
 
   /** [[bind]] of each of `sources`. */
   def bind(sources: Seq[ResolvedSource]): Seq[DataFrame] = {
-    val plans  = sources.map(source => scanned(source.rows, source.version, Some(source.log)))
+    val plans = sources.map(source => scanned(source.rows, source.version, Some(source.log)))
     val frames = sources.headOption.toSeq.flatMap { first =>
       StatementSnapshots.framesOf(first.rows.sparkSession, plans.flatten)
     }.iterator
@@ -92,15 +93,17 @@ private[commands] object LockedDeltaScan {
     if (deltas.size != snapshot.version + 1L || deltas.iterator.map(_.getLen).sum > conf.filesOpenCostInBytes)
       return None
     val active = scala.collection.mutable.LinkedHashMap.empty[String, AddFile]
+    val paths  = deltas.map(_.getPath)
+    if (!paths.zipWithIndex.forall { case (p, v) => FileNames.isDeltaFile(p) && FileNames.deltaVersion(p) == v.toLong })
+      return None
     // The pinned snapshot already lists these commits. Re-listing the live
-    // table here adds a directory scan per input and can see a later head.
-    val hadoopConf = log.newDeltaHadoopConf()
-    val commits = deltas.iterator.zipWithIndex.map { case (delta, version) =>
-      val path = delta.getPath
-      if (!FileNames.isDeltaFile(path) || FileNames.deltaVersion(path) != version.toLong) return None
-      version.toLong -> delta
-    }.toVector
-    DeltaCommits.actions(log, commits.iterator, hadoopConf).foreach { case (_, files) =>
+    // table here adds a directory scan per input and can see a later head. With the lookup cache the listing is the one
+    // the refresh has, or the only call, and a commit that it does not have leaves the stock scan in place below.
+    lazy val hadoopConf = log.newDeltaHadoopConf()
+    val commits =
+      if (StatementSnapshots.remembers) log.commits(0L, snapshot.version).map(_._2)
+      else paths.iterator.map(path => log.store.read(path, hadoopConf).map(Action.fromJson))
+    commits.foreach { files =>
       // A deletion-vector update removes and adds the same data path in
       // one commit. Match the old descriptor before installing the new one.
       files.foreach {

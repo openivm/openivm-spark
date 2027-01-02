@@ -14,8 +14,8 @@ import org.openivm.spark.common.{
 
 import scala.util.control.NonFatal
 
-/** What a refresh that uses the lookup cache is about to look up one by one, looked up at the same time. Nothing here
-  * decides anything: the checks that need an answer find it there, or look it up, and fail, as they do without it.
+/** What a refresh that plans with the lookup cache is about to look up one by one, looked up at the same time. Nothing
+  * here decides anything: what needs an answer finds it there, or looks it up, and fails, as it does without it.
   */
 private[commands] object RefreshLookups {
   import MvCommandHelper._
@@ -71,7 +71,9 @@ private[commands] object RefreshLookups {
     }
   }
 
+  // A refresh that cannot look ahead looks as one without the cache does.
   private def ahead(look: => Unit): Unit =
-    if (StatementSnapshots.remembers) try look
-    catch { case NonFatal(_) | _: LinkageError => () }
+    if (StatementSnapshots.remembers)
+      try look
+      catch { case NonFatal(_) | _: LinkageError => StatementSnapshots.looksAgain() }
 }

@@ -763,10 +763,7 @@ private[spark] object CommandConcurrencyInjection {
 
   private[commands] def maybePauseBeforeRefreshApply(): Unit = {
     val hook = beforeRefreshApply
-    if (hook != null) {
-      hook()
-      StatementSnapshots.renew()
-    }
+    if (hook != null) StatementSnapshots.outside(hook())
   }
 
   /** Fires after the REFRESH apply loop completed but BEFORE the terminal POST
@@ -782,10 +779,9 @@ private[spark] object CommandConcurrencyInjection {
     finally beforeRefreshFinalize = previous
   }
 
-  private[commands] def maybePauseBeforeRefreshFinalize(checks: Boolean = true): Unit = {
+  private[commands] def maybePauseBeforeRefreshFinalize(): Unit = {
     val hook = beforeRefreshFinalize
     if (hook != null) asAnotherWriter(hook())
-    if (checks || hook != null) StatementSnapshots.renew()
   }
 
   /** Fires after a REFRESH committed its Delta input cut and deleted the retained copies that cut no longer reaches,
@@ -857,7 +853,6 @@ private[spark] object CommandConcurrencyInjection {
   private[commands] def maybePauseBeforeLaterTargetWrite(): Unit = {
     val hook = beforeLaterTargetWrite
     if (hook != null) asAnotherWriter(hook())
-    StatementSnapshots.renew()
   }
 
   /** Fires after a REFRESH recorded its downstream changes, before it proves and
@@ -873,7 +868,6 @@ private[spark] object CommandConcurrencyInjection {
   private[commands] def maybePauseBeforeRefreshPublication(): Unit = {
     val hook = beforeRefreshPublication
     if (hook != null) asAnotherWriter(hook())
-    StatementSnapshots.renew()
   }
 
   @volatile private[commands] var legacyUpstreamReads: Boolean = false
@@ -898,10 +892,9 @@ private[spark] object CommandConcurrencyInjection {
     finally afterRefreshCollect = previous
   }
 
-  private[commands] def maybePauseAfterRefreshCollect(checks: Boolean = true): Unit = {
+  private[commands] def maybePauseAfterRefreshCollect(): Unit = {
     val hook = afterRefreshCollect
-    if (hook != null) hook()
-    if (checks || hook != null) StatementSnapshots.renew()
+    if (hook != null) StatementSnapshots.outside(hook())
   }
 
   @volatile private var beforeRefreshCapture: () => Unit = null
@@ -917,7 +910,6 @@ private[spark] object CommandConcurrencyInjection {
   private[commands] def maybePauseBeforeRefreshCapture(): Unit = {
     val hook = beforeRefreshCapture
     if (hook != null) hook()
-    StatementSnapshots.renew()
   }
 
   @volatile private var beforeUnacknowledgedRestore: () => Unit = null
@@ -933,7 +925,6 @@ private[spark] object CommandConcurrencyInjection {
   private[commands] def maybePauseBeforeUnacknowledgedRestore(): Unit = {
     val hook = beforeUnacknowledgedRestore
     if (hook != null) hook()
-    StatementSnapshots.renew()
   }
 
   @volatile private var beforeRefusalRestore: () => Unit = null
@@ -951,7 +942,6 @@ private[spark] object CommandConcurrencyInjection {
   private[commands] def maybePauseBeforeRefusalRestore(): Unit = {
     val hook = beforeRefusalRestore
     if (hook != null) hook()
-    StatementSnapshots.renew()
   }
 
   @volatile private var duringRecomputeCapture: () => Unit = null
@@ -3026,7 +3016,9 @@ private[commands] object MvCommandHelper {
       logs
         .get(source)
         .filter(log => StreamingTargetContinuity.owned(log.unsafeVolatileSnapshot))
-        .foreach(log => StreamingTargetContinuity.requireReadable(spark, log, StatementSnapshots.head(log), source, reader))
+        .foreach(log =>
+          StreamingTargetContinuity.requireReadable(spark, log, StatementSnapshots.head(log), source, reader)
+        )
     }
   }
 
@@ -9207,15 +9199,17 @@ case class RefreshMaterializedViewCommand(
       else if (sourceVersionAdvance.nonEmpty) None
       else DeltaInputRefresh.resumable(spark, name)
     try
-      StatementSnapshots {
-        StatementSnapshots.settle()
-        LogInputs.scoped(statement(spark))
-      }
+      StatementSnapshots.refreshing(ordinary(spark))(LogInputs.scoped(statement(spark)))
     catch {
       case NonFatal(refused) if ResumeMaterializedViewInputsCommand.rebaselines(refused) && resumable.exists(_()) =>
         copy(reconciled = Some(DeltaInputRefresh.Resumed), resumeInputs = true).run(spark)
     }
   }
+
+  // Only a refresh that applies its inputs' change feeds, and changes nothing else about its view, uses the lookup cache.
+  private def ordinary(spark: SparkSession): Boolean =
+    sourceVersionAdvance.isEmpty && policyChange.isEmpty && !full && reconciled.isEmpty && !resumeInputs &&
+      !explicitResume && declaration.isEmpty && ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
@@ -9371,7 +9365,7 @@ case class RefreshMaterializedViewCommand(
           metaName(MvCatalog.qualifiedName(spark, name))
         )(MvCatalog.verifyingLegacyRegistrationsOnce(body))
       val rows = underLocks {
-        StatementSnapshots.settle()
+        StatementSnapshots.planning()
         groupCommitArrival.ready()
         val currentMeta = MvCatalog.lookupForRelation(spark, name)
         if (currentMeta.exists(meta => !viewLockKeys.contains(metaName(meta.name))))
@@ -10341,6 +10335,9 @@ case class RefreshMaterializedViewCommand(
           s"refresh_type=$refreshTypeName;outcome=$outcome;pending_deltas=$pendingDeltas",
           totalMs
         )
+        val lookups = StatementSnapshots.counts
+        if (lookups.nonEmpty)
+          profile.appendStep("lookup_cache", lookups.toSeq.sorted.map { case (k, n) => s"$k=$n" }.mkString(";"), 0L)
         profile.completeSpan(outcome, threadName)
         // Publish the evidence before state sync. The remaining rows are local diagnostics.
         // flushActive writes those together with the command's final timings, even on failure.
@@ -11196,6 +11193,7 @@ case class RefreshMaterializedViewCommand(
             "SNAPSHOT has no input to re-cut. No source cursor or target rows were advanced."
         )
       if (meta.properties.contains(DeltaSourcePolicy.Property)) {
+        StatementSnapshots.looksAgain()
         if (explicitResume || resumeInputs)
           DeltaInputs.requireHistory(sqlIdent(name), meta.properties(DeltaSourcePolicy.Property))
         require(
@@ -11405,7 +11403,8 @@ case class RefreshMaterializedViewCommand(
             upstreamCuts.filter(_._1.deltaLogDataPath == normalizeDeltaPath(log.dataPath)).foreach {
               case (dep, published) =>
                 val end = batch.endVersionInclusive
-                val id  = if (loaded.version == end) loaded.metadata.id else StatementSnapshots.version(log, end).metadata.id
+                val id =
+                  if (loaded.version == end) loaded.metadata.id else StatementSnapshots.version(log, end).metadata.id
                 // The legacy test injection waives only the acknowledgement, never the identity.
                 require(
                   id == dep.deltaTableMetadataId &&
@@ -11619,7 +11618,8 @@ case class RefreshMaterializedViewCommand(
                       s"no staged change describes version ${head.version} of $source"
                     )
                   )
-                source -> (if (staged.version == head.version) head else StatementSnapshots.version(log, staged.version))
+                source -> (if (staged.version == head.version) head
+                           else StatementSnapshots.version(log, staged.version))
               }
             }
           }.toMap
@@ -11756,8 +11756,9 @@ case class RefreshMaterializedViewCommand(
           "Ambiguous joined CDF input names"
         )
       }
-      // A refresh that turns out to have nothing to do writes nothing, so it does not look at its inputs again.
-      CommandConcurrencyInjection.maybePauseAfterRefreshCollect(checks = collectedChangeBatches.nonEmpty || clocked)
+      // A refresh that turns out to have nothing to do looks again only before it acknowledges that.
+      if (collectedChangeBatches.nonEmpty || clocked) StatementSnapshots.looksAgain()
+      CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
       clockedCut.values.foreach(CollectedChangeFeed.verifyIdentity(spark, _))
       if (collectedChangeBatches.nonEmpty) {
         CdfCreateSnapshots.verifyCollected(spark, inputCut)
@@ -11937,7 +11938,7 @@ case class RefreshMaterializedViewCommand(
             publicationBase.version,
             targetWrites.transactions.keySet
           )
-        CommandConcurrencyInjection.maybePauseBeforeRefreshFinalize(checks = refreshPinnedIdentities.nonEmpty)
+        CommandConcurrencyInjection.maybePauseBeforeRefreshFinalize()
         if (refreshPinnedIdentities.isEmpty) return
         val mismatch: Option[SourceIdentityRebindingException] =
           try {
@@ -12446,6 +12447,7 @@ case class RefreshMaterializedViewCommand(
 
       val normalizedSettings = WindowPartitionKeys.normalizedSettings(spark, meta, scopeQuery)
       def finalizeNoPending(clock: Map[String, String] = Map.empty): Unit = {
+        StatementSnapshots.looksAgain()
         def publish(properties: Map[String, String]): Unit =
           if (!properties.forall { case (k, v) => meta.properties.get(k).contains(v) })
             MvCatalog.updateProperties(spark, name, MvCatalog.lookup(spark, name).get.properties ++ properties)
@@ -12454,7 +12456,6 @@ case class RefreshMaterializedViewCommand(
         val cdf      = propagation.mode == ChangeFeedMode.Cdf
         val targetId = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
         if (keepsTargetPin) {
-          StatementSnapshots.renew()
           val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
           require(
             head.version == initialTarget.version && head.metadata.id == initialTarget.metadata.id &&
@@ -12466,10 +12467,7 @@ case class RefreshMaterializedViewCommand(
           return
         }
         val maintenance = MvStateLag.maintenanceVersion(spark, name, meta)
-        if (maintenance.nonEmpty || quietCdfRepair.nonEmpty) {
-          StatementSnapshots.renew()
-          verifyProjectionBinding()
-        }
+        if (maintenance.nonEmpty || quietCdfRepair.nonEmpty) verifyProjectionBinding()
         // A peer the proof cannot cover leaves the ordinary no-op: no promotion and no repair.
         val repairs =
           if (cdf && (maintenance.nonEmpty || quietCdfRepair.nonEmpty)) checkedQuietRepairs(publishing = true)
@@ -12541,7 +12539,7 @@ case class RefreshMaterializedViewCommand(
         emitEnd("no_pending_deltas", meta.refreshTypeName, 0)
         return Seq.empty
       }
-      if (collectedChangeBatches.isEmpty && !clocked) StatementSnapshots.renew()
+      StatementSnapshots.looksAgain()
 
       // A FULL recompute of unchanged Delta sources would reproduce the view's rows exactly. REFRESH ... FULL, and a
       // rebuild with this build's projection, recompute them anyway.
@@ -12923,17 +12921,15 @@ case class RefreshMaterializedViewCommand(
             meta.refreshType == RefreshTypeCode.AggregateGroup)) ||
           (meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin)
       lazy val lockedInputs =
-        if (layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty && wrapperResets.isEmpty && !forcedFull)
-          {
-            val (names, inputs) = resolvedCdf.toSeq.unzip
-            val files           = if (bindSnapshotFiles) LockedDeltaScan.bind(inputs) else inputs.map(_.rows)
-            val bound           = inputs.zip(files).map { case (input, rows) => rows ne input.rows }
-            bound.filter(identity).foreach(_ => profile.appendStep("locked_snapshot_files", "", 0L))
-            val open   = names.zip(files).zip(bound).collect { case (rows, false) => rows }
-            val pinned = open.map(_._1).zip(joinedCut.rows(open)).toMap
-            names.zip(files).map { case (name, rows) => name -> pinned.getOrElse(name, rows) }.toMap
-          }
-        else Map.empty[String, DataFrame]
+        if (layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty && wrapperResets.isEmpty && !forcedFull) {
+          val (names, inputs) = resolvedCdf.toSeq.unzip
+          val files           = if (bindSnapshotFiles) LockedDeltaScan.bind(inputs) else inputs.map(_.rows)
+          val bound           = inputs.zip(files).map { case (input, rows) => rows ne input.rows }
+          bound.filter(identity).foreach(_ => profile.appendStep("locked_snapshot_files", "", 0L))
+          val open   = names.zip(files).zip(bound).collect { case (rows, false) => rows }
+          val pinned = open.map(_._1).zip(joinedCut.rows(open)).toMap
+          names.zip(files).map { case (name, rows) => name -> pinned.getOrElse(name, rows) }.toMap
+        } else Map.empty[String, DataFrame]
       lazy val originalAnalyzed = joinedCut.bind(
         if (lockedInputs.isEmpty || pinnedQuery)
           StatementSnapshots.plan(spark, meta.querySql)

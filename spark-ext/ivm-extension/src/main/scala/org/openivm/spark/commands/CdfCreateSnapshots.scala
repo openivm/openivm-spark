@@ -205,7 +205,7 @@ private[spark] object CdfCreateSnapshots {
 
     /** Resolves every source by name again, over one reading of their catalog entries, and checks each in turn. */
     def verify(spark: SparkSession): Unit = {
-      StatementSnapshots.renew()
+      StatementSnapshots.looksAgain()
       val logs = DeltaTableVersion.deltaLogOptions(spark, sources.map(reference))
       sources.foreach(source => verified(source, logs.get(reference(source))))
     }

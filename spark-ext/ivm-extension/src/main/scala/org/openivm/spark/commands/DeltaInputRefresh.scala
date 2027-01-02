@@ -321,8 +321,9 @@ private[commands] object DeltaInputRefresh extends Logging {
           .map { case (version, actions) =>
             val operation = actions.collectFirst { case info: CommitInfo => info.operation }.getOrElse("unknown")
             val metadata  = actions.collectFirst { case m: Metadata => m }
-            val changes = metadata.toSeq.flatMap(metadataChanges(StatementSnapshots.version(log, version - 1L).metadata, _)) ++
-              actions.collectFirst { case _: Protocol => "a protocol change" }
+            val changes =
+              metadata.toSeq.flatMap(metadataChanges(StatementSnapshots.version(log, version - 1L).metadata, _)) ++
+                actions.collectFirst { case _: Protocol => "a protocol change" }
             val by     = if (own(actions)) "this refresh's " else ""
             val detail = if (changes.isEmpty) "" else changes.mkString(": ", ", ", "")
             s"version $version of its Delta table ($by$operation$detail)"
@@ -525,7 +526,10 @@ private[commands] object DeltaInputRefresh extends Logging {
             case file: RemoveFile  => !file.dataChange
             case _: DomainMetadata => highWaterMark.nonEmpty
             case m: Metadata if op != "REORG" =>
-              DeltaSourceChanges.neutralMetadata(previous.getOrElse(StatementSnapshots.version(log, cursor).metadata), m)
+              DeltaSourceChanges.neutralMetadata(
+                previous.getOrElse(StatementSnapshots.version(log, cursor).metadata),
+                m
+              )
             case _ => false
           }
       val valid = operations match {
@@ -536,7 +540,9 @@ private[commands] object DeltaInputRefresh extends Logging {
         case Vector(op) if DeltaCommitClassifier.isOptimize(op) && rewrite(op) => true
         case Vector("VACUUM START") | Vector("VACUUM END")                     => actions.size == 1
         case _ if seal                                                         => true
-        case Vector(_) if documentsOnly(previous.getOrElse(StatementSnapshots.version(log, cursor).metadata), actions) => true
+        case Vector(_)
+            if documentsOnly(previous.getOrElse(StatementSnapshots.version(log, cursor).metadata), actions) =>
+          true
         // ALTER TABLE ... ADD CONSTRAINT, DROP CONSTRAINT and protocol upgrades commit metadata alone too.
         case Vector(_) if actions.forall {
               case _: CommitInfo | _: Metadata | _: Protocol => true
@@ -554,7 +560,10 @@ private[commands] object DeltaInputRefresh extends Logging {
             case _: CommitInfo | _: SetTransaction | _: AddCDCFile | _: AddFile | _: RemoveFile => true
             case _: DomainMetadata => highWaterMark.nonEmpty
             case m: Metadata =>
-              DeltaSourceChanges.neutralMetadata(previous.getOrElse(StatementSnapshots.version(log, cursor).metadata), m)
+              DeltaSourceChanges.neutralMetadata(
+                previous.getOrElse(StatementSnapshots.version(log, cursor).metadata),
+                m
+              )
             case _ => false
           }
       }

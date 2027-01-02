@@ -12,24 +12,28 @@ import scala.util.control.NonFatal
   * threads that look things up at the same time.
   *
   * On object storage each look at a table is a remote round trip, and a refresh looks at the same tables many times,
-  * one call after the other. A statement uses this cache only for answers that cannot change: a log is still listed
-  * after each lock the statement takes, and a file's content stands in only for the file that listing names, with the
-  * same path, length, modification time and, where the storage has one, ETag. An error is never kept.
+  * one call after the other. Only the content of finished commits outlives a refresh: a log is listed again after each
+  * lock a refresh takes, and a file's content stands in only for a file that listing names with the same path, length,
+  * modification time and ETag. Storage without ETags keeps nothing here. An error is never kept.
   */
 private[spark] object LookupCache {
 
   /** A file as a listing names it. */
   final case class FileKey(path: String, length: Long, modified: Long, etag: String)
 
-  def key(file: FileStatus): FileKey = {
-    val etag = file match {
-      case tagged: EtagSource => tagged.getEtag
-      case _                  => null
-    }
-    FileKey(file.getPath.toString, file.getLen, file.getModificationTime, etag)
+  /** The key of `file`, or None when its storage reports no strong ETag, without which another file can look the same.
+    * A listing can name an ETag without the quotes that a look at the file itself gives it.
+    */
+  def key(file: FileStatus): Option[FileKey] = file match {
+    case tagged: EtagSource =>
+      Option(tagged.getEtag)
+        .map(_.stripPrefix("\"").stripSuffix("\""))
+        .filter(etag => etag.nonEmpty && !etag.startsWith("W/"))
+        .map(FileKey(file.getPath.toString, file.getLen, file.getModificationTime, _))
+    case _ => None
   }
 
-  /** Whether a statement that starts on this thread now may use the cache. */
+  /** Whether a refresh that starts on this thread now may use the cache. */
   private[common] def enabled: Boolean =
     SparkSession.getActiveSession.exists(FeatureGate.lookupCacheEnabled)
 

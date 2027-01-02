@@ -5245,7 +5245,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           .unchangedSuffixStart(log, meta.lastVersion, head.version)
           .filter(restored =>
             restored > meta.lastVersion &&
-              DeltaInputRefresh.compatibleTarget(StatementSnapshots.version(log, meta.lastVersion), StatementSnapshots.version(log, restored))
+              DeltaInputRefresh.compatibleTarget(
+                StatementSnapshots.version(log, meta.lastVersion),
+                StatementSnapshots.version(log, restored)
+              )
           )
       )
       .toOption

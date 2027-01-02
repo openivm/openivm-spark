@@ -1822,7 +1822,8 @@ private[commands] object DeltaInputs extends Logging {
         // A replacement must follow the recorded version. A different ID at a shorter head cannot connect to it.
         if (recorded != s.tableId) {
           val at = math.min(start, s.version)
-          val id = if (at == s.version) Some(s.tableId) else Try(StatementSnapshots.version(log, at).metadata.id).toOption
+          val id =
+            if (at == s.version) Some(s.tableId) else Try(StatementSnapshots.version(log, at).metadata.id).toOption
           id.filterNot(_ == recorded).foreach { found =>
             val recreated = new DeltaSourceChanges.RecreatedTable(s.dataPath, at, recorded, found)
             throw view.fold(recreated)(m =>

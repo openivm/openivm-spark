@@ -2,8 +2,11 @@ package org.openivm.spark.common
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.FileStatus
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.Action
+
+import java.io.IOException
 
 import scala.collection.mutable
 import scala.util.{Failure, Success, Try}
@@ -26,27 +29,39 @@ private[spark] object DeltaCommits {
       else log.getChanges(start, failOnDataLoss = failOnDataLoss)
 
     /** [[commits]] through version `end`. */
-    def commits(start: Long, end: Long): Iterator[(Long, Seq[Action])] =
+    def commits(start: Long, end: Long): Iterator[(Long, Seq[Action])] = {
+      def within(version: Long) = version <= end
       if (StatementSnapshots.remembers)
-        read(
-          log,
-          StatementSnapshots.commitFiles(log, start, failOnDataLoss = false, Some(end)).takeWhile(_._1 <= end)
-        )
-      else log.getChanges(start, failOnDataLoss = false).takeWhile(_._1 <= end)
+        read(log, StatementSnapshots.commitFiles(log, start, failOnDataLoss = false).takeWhile(file => within(file._1)))
+      else log.getChanges(start, failOnDataLoss = false).takeWhile(commit => within(commit._1))
+    }
   }
 
-  /** The actions of each of `files`, commits of `log` as a listing names them, in order. */
-  def actions(log: DeltaLog, files: Iterator[(Long, FileStatus)], conf: Configuration): Iterator[(Long, Seq[Action])] =
-    if (StatementSnapshots.remembers) read(log, files)
-    else files.map { case (version, file) => version -> log.store.read(file.getPath, conf).map(Action.fromJson) }
-
-  // Parsed, a commit takes about twice the bytes of its file.
+  // Parsed, a commit takes about twice the bytes of its file. Without an ETag its content counts for its listing only.
   private def start(log: DeltaLog, file: FileStatus, conf: => Configuration): LookupCache.Lookup[Vector[Action]] = {
-    val (commit, kept) = LookupCache.once(LookupCache.key(file), 2L * file.getLen + 1024L) {
-      log.store.read(file, conf).map(Action.fromJson).toVector
+    val (commit, kept) = LookupCache.key(file) match {
+      case Some(key) => LookupCache.once(key, 2L * file.getLen + 1024L)(content(log, file, key, conf))
+      case None =>
+        StatementSnapshots.listedOnce(file) {
+          LookupCache.start(SparkSession.active)(log.store.read(file, conf).map(Action.fromJson).toVector)
+        }
     }
     StatementSnapshots.count(if (kept) "commits_kept" else "commits_read")
     commit
+  }
+
+  // An ETag names one content and is never used again, so what was read while the path had `key`'s is that content.
+  private def content(
+      log: DeltaLog,
+      file: FileStatus,
+      key: LookupCache.FileKey,
+      conf: Configuration
+  ): Vector[Action] = {
+    val actions = log.store.read(file, conf).map(Action.fromJson).toVector
+    val now     = file.getPath.getFileSystem(conf).getFileStatus(file.getPath)
+    if (!LookupCache.key(now).exists(read => read.etag == key.etag && read.length == key.length))
+      throw new IOException(s"${file.getPath} changed while it was read")
+    actions
   }
 
   /** Reads `files` with up to [[Ahead]] reads at a time. A failure of the listing or of a read surfaces at the commit
@@ -56,15 +71,15 @@ private[spark] object DeltaCommits {
     new Iterator[(Long, Seq[Action])] {
       private lazy val conf = log.newDeltaHadoopConf()
       private val pending   = mutable.Queue.empty[Try[(Long, FileStatus, LookupCache.Lookup[Vector[Action]])]]
-      private var listed    = false
+      private var ended     = false
 
       private def fill(): Unit =
-        while (!listed && pending.size < Ahead)
+        while (!ended && pending.size < Ahead)
           Try(if (files.hasNext) Some(files.next()) else None) match {
             case Success(Some((version, file))) => pending += Success((version, file, start(log, file, conf)))
-            case Success(None)                  => listed = true
+            case Success(None)                  => ended = true
             case Failure(failure) =>
-              listed = true
+              ended = true
               pending += Failure(failure)
           }
 

@@ -67,7 +67,7 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     ext.injectPreCBORule(session => new optimizer.DeletionVectorScans(session))
     // A view whose stopped refresh policy change pinned files that VACUUM removed refuses typed (#379).
     ext.injectCheckRule(session => (plan: LogicalPlan) => commands.PinnedViewReads.check(session)(plan))
-    ext.injectCheckRule(_ => analyzer.SettledLookups)
+    ext.injectCheckRule(_ => analyzer.PlanningEnd)
     ext.injectColumnar(session => new streaming.StreamWinnerOutput(session))
     ext.injectColumnar(session => new org.apache.spark.sql.execution.window.WindowRepairPlanning(session))
     ext.injectColumnar(session => new executor.SourcelessScanConf(session))

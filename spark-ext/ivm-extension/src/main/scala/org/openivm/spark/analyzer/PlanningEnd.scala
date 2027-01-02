@@ -5,13 +5,13 @@ import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan}
 import org.apache.spark.sql.execution.command.{CreateViewCommand, SetCommand}
 import org.openivm.spark.common.StatementSnapshots
 
-/** A command of the statement itself can change the catalog or a table, so it ends what the statement keeps of the
-  * lookups it made after its locks (see [[StatementSnapshots.settle]]).
+/** A command of a refresh itself can change the catalog or a table, so the refresh no longer shares its looks at them
+  * (see [[StatementSnapshots.planning]]).
   */
-private[spark] object SettledLookups extends (LogicalPlan => Unit) {
+private[spark] object PlanningEnd extends (LogicalPlan => Unit) {
 
   override def apply(plan: LogicalPlan): Unit = plan match {
-    case command: Command if changes(command) => StatementSnapshots.written()
+    case command: Command if changes(command) => StatementSnapshots.writes()
     case _                                    => ()
   }
 
