@@ -1228,9 +1228,9 @@ object DeltaSourceChanges {
           case _             => false
         }
     actions.collect { case info: CommitInfo => info.operation } match {
-      case Seq("OPTIMIZE")   => rewrite
-      case Seq("REORG")      => DeltaCommitClassifier.isPurge(actions) && rewrite
-      case Seq("CLUSTER BY") => clusteringOnly(actions)
+      case Seq("OPTIMIZE")                                    => rewrite
+      case Seq("REORG")                                       => DeltaCommitClassifier.isPurge(actions) && rewrite
+      case Seq("CLUSTER BY") if clusteringOnly(actions)       => true
       // Fabric commits its V-Order compaction as OPTIMIZE_VORDER_FAST_REWRITE.
       case Seq(op) if DeltaCommitClassifier.isOptimize(op) && rewrite => true
       case Seq("VACUUM START" | "VACUUM END")                         => actions.size == 1
@@ -1309,10 +1309,7 @@ object DeltaSourceChanges {
       require(preservesSnapshot(previous, actions), s"Unverified Delta OPTIMIZE at $version")
       return
     }
-    if (actions.exists { case i: CommitInfo => i.operation == "CLUSTER BY"; case _ => false }) {
-      require(clusteringOnly(actions), s"Unverified Delta CLUSTER BY at $version")
-      return
-    }
+    if (clusteringOnly(actions)) return
     if (replacement) requireFits(log, previous, version, actions, readColumns)
     else {
       val changes = contractChangesFor(log, cdf, protocol, previous, actions, readColumns, version)
