@@ -48,6 +48,10 @@ class StableGroupingCdfSpec extends IvmParitySpecBase("stable-grouping") with Cd
       net.select("k").collect().map(_.getInt(0)).toSeq shouldBe Seq(3, 3)
     }
 
+    val moved = WindowActiveKeys.changedKeys(sql(sums), sql("SELECT * FROM sgr_stored"), Seq("k"))
+    distributions(moved).last shouldBe Seq("k", "n")
+    moved.collect().map(_.getInt(0)).toSeq shouldBe Seq(3)
+
     distributions(changes(s"SELECT total FROM ($sums)", "SELECT total FROM sgr_stored")) shouldBe
       Seq(Seq("SinglePartition"))
     val exact = "SELECT k, MAX(d) AS top FROM sgr_rows GROUP BY k"

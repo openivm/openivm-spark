@@ -6,7 +6,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, OptimisticTransaction, Snapshot}
-import org.apache.spark.sql.delta.actions.{Action, AddCDCFile}
+import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile}
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.expressions.Window
@@ -155,6 +155,15 @@ private[commands] object PublishedChanges {
 
   private final class MissingPublishedCopies extends IllegalArgumentException("Published row multiplicity changed")
 
+  /** `written`, unless it holds other than `expected` rows. The changed rows are read once to remove the stored copies
+    * and again to write the new ones, and a lost executor makes Spark compute them anew in between.
+    */
+  private def complete(written: Seq[Action], expected: BigInt): Seq[Action] = {
+    val rows = written.collect { case file: AddFile => file.numLogicalRecords }
+    require(rows.exists(_.isEmpty) || BigInt(rows.flatten.sum) == expected, "The changed rows were not written once")
+    written
+  }
+
   private def reconcile(
       spark: SparkSession,
       txn: OptimisticTransaction,
@@ -179,12 +188,15 @@ private[commands] object PublishedChanges {
         val sign = col(SignColumn)
         val stats = observed("publish_read") {
           ShuffleSizing.withSized(spark, inputBytes) {
-            net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
+            net
+              .agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L)), sum(when(sign > 0, sign).otherwise(0L)))
+              .head()
           }
         }
         readComplete = true
+        lazy val addedCopies = BigInt(stats.getLong(2))
         if (stats.isNullAt(0)) Nil
-        else if (stats.getLong(0) > 0) write(NetProjection.expand(net))
+        else if (stats.getLong(0) > 0) complete(write(NetProjection.expand(net)), addedCopies)
         else {
           DeltaLog.assertRemovable(head)
           val canVectorize =
@@ -228,14 +240,14 @@ private[commands] object PublishedChanges {
             .withColumn("ordinal", row_number().over(rank))
             .filter(col("ordinal") <= col("copies"))
           def dataActions: Seq[Action] = {
-            val (retired, replacement) = if (vectors) {
+            val (retired, replacement, expected) = if (vectors) {
               val (actions, deleted, _) = observed("publish_write") {
                 ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(selected.queryExecution.analyzed)) {
                   LocatedReplace.retire(spark, head.deltaLog, txn, files, selected)
                 }
               }
               if (deleted != stats.getLong(1)) throw new MissingPublishedCopies
-              actions -> NetProjection.expand(net.filter(col(SignColumn) > 0))
+              (actions, NetProjection.expand(net.filter(col(SignColumn) > 0)), Option(addedCopies))
             } else {
               // Without deletion vectors, rewrite only files holding the requested copies, not the whole table.
               val counts = observed("publish_read") {
@@ -250,7 +262,10 @@ private[commands] object PublishedChanges {
               )
               require(paths.nonEmpty && paths.size == touched.size, "Cannot locate published rows")
               val existing = head.deltaLog.createDataFrame(head, touched, isStreaming = false)
-              touched.map(_.remove) -> NetProjection.replacement(padStored(txn, existing), net)
+              val kept     = touched.map(_.numLogicalRecords)
+              val rows =
+                if (kept.forall(_.nonEmpty)) Some(BigInt(kept.flatten.sum) - stats.getLong(1) + addedCopies) else None
+              (touched.map(_.remove), NetProjection.replacement(padStored(txn, existing), net), rows)
             }
             val written =
               if (!explicitCdf && (vectors || exactFeed) && CDCReader.isCDCEnabledOnTable(txn.metadata, spark)) {
@@ -265,7 +280,7 @@ private[commands] object PublishedChanges {
                 require(actions.exists(_.isInstanceOf[AddCDCFile]), "Missing publication change files")
                 actions
               } else write(replacement)
-            retired ++ written
+            retired ++ expected.fold(written)(complete(written, _))
           }
           if (!explicitCdf) dataActions
           else {
