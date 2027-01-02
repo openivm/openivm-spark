@@ -176,6 +176,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     head(out).version shouldBe before.version
     assertMvCorrect(out, first)
     val staged = meta(view).properties(MvMetadata.TargetDeltaTableIdKey)
+    refusesSecondPublisher("pub23_second", out, next)
     sql(replace)
     meta(view).properties(MvMetadata.TargetDeltaTableIdKey) shouldBe staged
     head(out).metadata.id shouldBe before.metadata.id
@@ -183,6 +184,35 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     assertMvCorrect(out, next)
     sql("INSERT INTO pub23_src VALUES (3,3)")
     refreshMv(view)
+    assertMvCorrect(out, next)
+  }
+
+  private def refusesSecondPublisher(view: String, out: String, query: String): Unit = {
+    val version = head(out).version
+    intercept[IllegalArgumentException](
+      sql(publish(view, out, query, ",'openivm.publish.replace'='true'"))
+    ).getMessage should include("Cannot replace another publisher's table")
+    head(out).version shouldBe version
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)) shouldBe None
+  }
+
+  it("keeps the table a stopped reclaim declared for its retry, whatever its columns are called") {
+    val out     = "pubclaim_out"
+    val columns = "k, v, v AS openivm_group_1_0"
+    sql("CREATE TABLE pubclaim_src(k INT, v DOUBLE) USING DELTA")
+    sql("INSERT INTO pubclaim_src VALUES (1,0.5D),(2,-0.0D)")
+    sql(publish("pubclaim_old", out, s"SELECT $columns FROM pubclaim_src WHERE k=1"))
+    sql("DROP MATERIALIZED VIEW pubclaim_old")
+    val next = s"SELECT $columns FROM pubclaim_src WHERE k>1"
+    val reclaim = publish("pubclaim_next", out, next, ",'openivm.publish.replace'='true'")
+      .replace("VIEW ", "VIEW IF NOT EXISTS ")
+    intercept[IllegalStateException] {
+      CommandConcurrencyInjection.withPublicationPoint(committed =>
+        if (!committed) throw new IllegalStateException("stop reclaim")
+      )(sql(reclaim))
+    }.getMessage should include("stop reclaim")
+    refusesSecondPublisher("pubclaim_second", out, next)
+    sql(reclaim)
     assertMvCorrect(out, next)
   }
 
@@ -200,8 +230,18 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     assertMvCorrect(out, next)
     sql("INSERT INTO pub23_switch VALUES (3)")
     intercept[IllegalArgumentException](refreshMv("pub23_old")).getMessage should include("ownership differs")
+    val second = head(out).metadata.configuration("openivm.publication.generation")
+    val third  = publish("pub23_third", out, next, s",'openivm.publish.previous'='$second@${guard(out)}'")
+    intercept[IllegalStateException] {
+      CommandConcurrencyInjection.withPublicationPoint(committed =>
+        if (!committed) throw new IllegalStateException("stop handoff")
+      )(sql(third))
+    }.getMessage should include("stop handoff")
+    sql("DROP MATERIALIZED VIEW pub23_new")
+    refusesSecondPublisher("pub23_fourth", out, next)
+    sql(third.replace("VIEW ", "VIEW IF NOT EXISTS "))
     sql("DROP MATERIALIZED VIEW pub23_old")
-    refreshMv("pub23_new")
+    refreshMv("pub23_third")
     assertMvCorrect(out, next)
   }
 
