@@ -14,6 +14,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   InSet,
   Literal,
   NamedExpression,
+  Not,
   PredicateHelper,
   SubqueryExpression,
   XxHash64
@@ -125,15 +126,15 @@ private[optimizer] object KeyTestTransfer extends PredicateHelper {
       case _           => false
     }
 
-  /** The hashes a key test holds: its literal set, or its literal map of bits. */
+  /** The hashes a key test holds, its literal set or its literal map of bits, and whether it rejects them. */
   def payload(e: Expression): Option[Any] =
     if (!isKeyTest(e)) None
     else
-      e.collectFirst {
+      e.collectFirst[Any] {
         case In(_, list) if list.nonEmpty && list.forall(_.foldable) => list.map(_.eval()).toSet
         case InSet(_, set)                                           => set
         case Literal(bytes: Array[Byte], BinaryType)                 => bytes.toSeq
-      }
+      }.map(hashes => (e.isInstanceOf[Not], hashes))
 
   /** The key tests every row of `plan` passes, over its output. */
   def derive(plan: LogicalPlan, tests: LogicalPlan => Seq[Expression]): Seq[Expression] =

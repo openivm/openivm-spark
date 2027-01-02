@@ -23,6 +23,21 @@ import scala.util.Try
   * its changes can also invalidate earlier dates for just its members.
   */
 private[commands] object CalendarHistory extends PredicateHelper {
+
+  private def disjuncts(e: Expression): Seq[Expression] = e match {
+    case Or(left, right) => disjuncts(left) ++ disjuncts(right)
+    case other           => Seq(other)
+  }
+
+  /** `plan` with fresh CTE ids, so the arms of a union keep the definitions each restricts and stages apart. */
+  private def renumbered(plan: LogicalPlan): LogicalPlan = {
+    val ids =
+      plan.collectWithSubqueries { case d: CTERelationDef => d.id }.distinct.map(_ -> CTERelationDef.newId).toMap
+    plan.transformDownWithSubqueries {
+      case d: CTERelationDef if ids.contains(d.id)    => d.copy(id = ids(d.id))
+      case r: CTERelationRef if ids.contains(r.cteId) => r.copy(cteId = ids(r.cteId))
+    }
+  }
   private case class Axes(
       entity: Set[ExprId] = Set.empty,
       period: Set[ExprId] = Set.empty,
@@ -515,15 +530,30 @@ private[commands] object CalendarHistory extends PredicateHelper {
 
         val base = rows(LocalRelation(root.output))
         val expr = base.filter(filter).queryExecution.analyzed.asInstanceOf[Filter].condition
-        selected((key, day, p) =>
-          Filter(
-            expr.transformUp {
-              case a: Attribute if a.name == spec.name => key
-              case a: Attribute if a.name == spec.date => day
-            },
-            p
+        def scoped(test: Expression): DataFrame =
+          selected((key, day, p) =>
+            Filter(
+              test.transformUp {
+                case a: Attribute if a.name == spec.name => key
+                case a: Attribute if a.name == spec.date => day
+              },
+              p
+            )
           )
-        )
+        // A test of changed dates OR changed entities stops above every join whose inputs each hold one axis, so the
+        // history of every date and entity is computed. Disjoint arms, each testing one alternative and none before
+        // it, select the same rows with the same multiplicity, and each arm's tests reach the inputs of its own axes
+        // (#810).
+        disjuncts(expr) match {
+          case arms if arms.size > 1 =>
+            val plans = arms.indices.map { i =>
+              val arm  = (arms(i) +: arms.take(i).map(a => Not(Coalesce(Seq(a, Literal.FalseLiteral))))).reduce(And)
+              val plan = scoped(arm).queryExecution.analyzed
+              if (i == 0) plan else renumbered(plan)
+            }
+            rows(Union(plans))
+          case _ => scoped(expr)
+        }
       }
       () =>
         input.replaceKeys(affected, literals, keepDistinct = true, alternatives = dates +: entities.toSeq) { staged =>
