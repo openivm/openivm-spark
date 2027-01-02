@@ -448,7 +448,7 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
       val source = before.sourceTables.head
       def cursor = CdfWatermarkCatalog.get(spark, view.name, source)
       def pending = RetainedDeltaRows.pending(spark, view.name)
-      val consumed = cursor
+      val start = DeltaTableVersion.requireLatest(spark, src)
       sql(s"INSERT INTO $src VALUES (2, timestamp'2026-01-01 03:00:00')")
       val head = DeltaTableVersion.requireLatest(spark, src)
 
@@ -462,7 +462,7 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
       published.properties(ClockedCdf.Property) should include(":semantic:")
       published.changeWatermarks(source) shouldBe ChangeWatermark.DeltaVersion(head)
       published.lastVersion should be > before.lastVersion
-      cursor shouldBe consumed
+      cursor shouldBe Some(start)
       pending shouldBe defined
 
       sql(view.refresh).collect()
