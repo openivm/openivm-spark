@@ -313,30 +313,31 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
         keys shouldBe keys.sorted
       }
     }
+  }
 
-    it("adds neither a count pass nor an exchange when round-robin input sorting is disabled") {
-      val settings = Map("spark.sql.execution.sortBeforeRepartition" -> "false")
-      val query = s"""SELECT /*+ BROADCAST(b) */ s.uid, s.k, b.lo
+  it("adds neither a count pass nor an exchange when round-robin input sorting is disabled") {
+    val settings = Map("spark.sql.execution.sortBeforeRepartition" -> "false")
+    val query = s"""SELECT /*+ BROADCAST(b) */ s.uid, s.k, b.lo
                      |FROM $skewed s LEFT JOIN $bounds b ON s.k >= b.lo AND s.k <= b.hi""".stripMargin
-      check(query, settings) { (_, before, after, plan) =>
-        before.sum should be >= rowCount
-        after shouldBe before
-        wrappers(plan) shouldBe empty
-      }
-      owned(settings) { session =>
-        val scan = nodes(session.table(skewed).queryExecution.executedPlan)
-          .collectFirst { case file: FileSourceScanExec => file }
-          .getOrElse(fail("missing Delta scan"))
-        val original = scan.execute()
-        val input    = BalancedJoinInputExec(scan, 4)
-        input.execute() should be theSameInstanceAs original
-        input.metrics.values.foreach(_.value shouldBe 0L)
-      }
+    check(query, settings) { (_, before, after, plan) =>
+      before.sum should be >= rowCount
+      after shouldBe before
+      wrappers(plan) shouldBe empty
     }
+    owned(settings) { session =>
+      val scan = nodes(session.table(skewed).queryExecution.executedPlan)
+        .collectFirst { case file: FileSourceScanExec => file }
+        .getOrElse(fail("missing Delta scan"))
+      val original = scan.execute()
+      val input    = BalancedJoinInputExec(scan, 4)
+      input.execute() should be theSameInstanceAs original
+      input.metrics.values.foreach(_.value shouldBe 0L)
+    }
+  }
 
-    it("retains window ordering and co-partitioning above an outer range join and a forced merge join") {
-      val query =
-        s"""WITH ranged AS (
+  it("retains window ordering and co-partitioning above an outer range join and a forced merge join") {
+    val query =
+      s"""WITH ranged AS (
            |  SELECT /*+ BROADCAST(b) */ s.uid, s.k, s.payload, b.lo
            |  FROM $skewed s LEFT JOIN $bounds b ON s.k >= b.lo AND s.k <= b.hi
            |), ranked AS (
@@ -348,22 +349,21 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
            |)
            |SELECT /*+ MERGE(t, d) */ t.k, t.n, t.rank_sum
            |FROM totals t JOIN lookup d ON t.k = d.k""".stripMargin
-      check(
-        query,
-        Map(
-          "spark.sql.adaptive.enabled"                    -> "true",
-          "spark.sql.adaptive.coalescePartitions.enabled" -> "true",
-          "spark.sql.adaptive.skewJoin.enabled"           -> "true",
-          BroadcastBoundedSides.BudgetKey                 -> "0"
-        )
-      ) { (_, _, _, plan) =>
-        wrappers(plan) should not be empty
-        wrappers(plan).foreach(_.metrics("balancedPartitions").value should be > 1L)
-        nodes(plan).exists(_.isInstanceOf[WindowExec]) shouldBe true
-        val merges = nodes(plan).collect { case join: SortMergeJoinExec => join }
-        merges should not be empty
-        merges.foreach(join => ValidateRequirements.validate(join) shouldBe true)
-      }
+    check(
+      query,
+      Map(
+        "spark.sql.adaptive.enabled"                    -> "true",
+        "spark.sql.adaptive.coalescePartitions.enabled" -> "true",
+        "spark.sql.adaptive.skewJoin.enabled"           -> "true",
+        BroadcastBoundedSides.BudgetKey                 -> "0"
+      )
+    ) { (_, _, _, plan) =>
+      wrappers(plan) should not be empty
+      wrappers(plan).foreach(_.metrics("balancedPartitions").value should be > 1L)
+      nodes(plan).exists(_.isInstanceOf[WindowExec]) shouldBe true
+      val merges = nodes(plan).collect { case join: SortMergeJoinExec => join }
+      merges should not be empty
+      merges.foreach(join => ValidateRequirements.validate(join) shouldBe true)
     }
   }
 }

@@ -40,7 +40,7 @@ class RangeJoinBalancePlanningSpec extends IvmParitySpecBase("range-balance-plan
       .saveAsTable(fact)
     spark
       .range(4)
-      .selectExpr("CAST(id AS INT) AS p", "id % 2 = 0 AS keep")
+      .selectExpr("CAST(id AS INT) AS p", "CAST(id % 2 AS INT) AS keep")
       .coalesce(1)
       .write
       .format("delta")
@@ -83,7 +83,7 @@ class RangeJoinBalancePlanningSpec extends IvmParitySpecBase("range-balance-plan
   it("leaves pending physical partition-pruning subqueries unevaluated before prepare on both AQE paths") {
     val query =
       s"""SELECT /*+ BROADCAST(d) */ r.k, r.p, r.lo
-         |FROM ($range) r JOIN $dim d ON r.p = d.p WHERE d.keep""".stripMargin
+         |FROM ($range) r JOIN $dim d ON r.p = d.p WHERE d.keep = 0""".stripMargin
     Seq(false, true).foreach { adaptive =>
       withClue(s"adaptive=$adaptive: ") {
         owned(adaptive) { session =>
@@ -96,7 +96,7 @@ class RangeJoinBalancePlanningSpec extends IvmParitySpecBase("range-balance-plan
           val pending = nodes(plan)
             .collect { case scan: FileSourceScanExec => scan }
             .flatMap(_.partitionFilters.flatMap(_.collect { case subquery: InSubqueryExec => subquery }))
-          pending should not be empty
+          withClue(plan.treeString) { pending should not be empty }
           pending.foreach(_.values() shouldBe None)
           session.conf.set(FeatureGate.TextScanGuardScopeKey, "true")
           val unchanged = withoutJobs((new BalanceRangeJoinInputs(session))(plan))
