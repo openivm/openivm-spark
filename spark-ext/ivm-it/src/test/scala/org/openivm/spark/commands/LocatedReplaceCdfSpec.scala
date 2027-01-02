@@ -64,7 +64,7 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
   private def log(view: String) = DeltaLog.forTable(spark, mvDataLocation(view))
 
   /** Refreshes `view`, and checks its rows against a recompute and its feed against its rows before and after. */
-  private def refresh(view: String, body: String): Refreshed = {
+  private def refresh(view: String, body: String, exact: Boolean = true): Refreshed = {
     val location = mvDataLocation(view)
     val read     = new java.util.concurrent.atomic.AtomicLong()
     val listener = new QueryExecutionListener {
@@ -86,7 +86,7 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
         receipt
       } finally spark.listenerManager.unregister(listener)
     Set("incremental_executed", "no_pending_deltas") should contain(row.getAs[String]("outcome"))
-    assertMvCorrect(view, body)
+    if (exact) assertMvCorrect(view, body)
 
     val after = mvDataVersion(view)
     after should be <= before + 1
@@ -737,6 +737,106 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
             val cost = Seq(RepairLimit.RepairMsProperty, RepairLimit.ComputeMsProperty).map(_ -> took(1))
             MvCatalog.upsert(spark, meta.copy(properties = meta.properties ++ cost))
             refresh(view, body).step("_repair_limit") should startWith("decision=recompute;limit_ms=1;")
+          }
+        }
+      }
+    }
+  }
+
+  it("computes a view of DOUBLE sums first, unless they round") {
+    withRepairLimit("10000") {
+      def setLoad(view: String): Unit = {
+        val meta = MvCatalog.lookup(spark, TableIdentifier(view)).get
+        MvCatalog.upsert(spark, meta.copy(properties = meta.properties + (RecomputeDiff.LoadMsProperty -> "20000")))
+      }
+      sql("CREATE TABLE lrf_cores (k STRING, o INT, cores DOUBLE) USING DELTA")
+      sql("INSERT INTO lrf_cores SELECT concat('k', id % 20), CAST(-id AS INT), CAST(id % 7 AS DOUBLE) FROM range(400)")
+      sql("CREATE TABLE lrf_others (k STRING, o INT, cores DOUBLE) USING DELTA")
+      sql("INSERT INTO lrf_others VALUES ('a', 1, 4.0), ('k3', 1, 2.0)")
+      def body(source: String) =
+        s"""WITH items AS (
+           |  SELECT 'main' AS kind, k, cores FROM $source UNION ALL SELECT 'other' AS kind, k, cores FROM lrf_others
+           |)
+           |SELECT kind, k, n, total FROM (
+           |  SELECT kind, k, COUNT(*) OVER (PARTITION BY kind, k) AS n, SUM(cores) OVER (PARTITION BY kind, k) AS total
+           |  FROM items)""".stripMargin
+      // The DISTINCT view counts its copies in a hidden column of its data table.
+      val wholes = Seq(
+        "lrf_rows"   -> body("lrf_cores"),
+        "lrf_tuples" -> body("lrf_cores").replace("SELECT kind, k, n", "SELECT DISTINCT kind, k, n")
+      )
+      wholes.foreach { case (view, query) =>
+        sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
+        setLoad(view)
+      }
+      MvCatalog.lookup(spark, TableIdentifier("lrf_tuples")).get.usesBackingDataTable shouldBe true
+      sql("INSERT INTO lrf_cores VALUES ('k3', 1, 5.0), ('k30', 1, 2.0), (NULL, 1, NULL)")
+      sql("DELETE FROM lrf_cores WHERE k = 'k7'")
+      wholes.foreach { case (view, query) =>
+        withClue(s"$view: ")(refresh(view, query).ran("window_recompute_diff") shouldBe true)
+      }
+
+      // Adding a's values in the opposite order rounds to another sum. The same rows arrive again in that order.
+      def append(rows: String*): Unit =
+        sql(s"SELECT * FROM VALUES ${rows.mkString(", ")} AS t(k, o, cores)")
+          .coalesce(1)
+          .write
+          .format("delta")
+          .mode("append")
+          .saveAsTable("lrf_tenths")
+      sql("CREATE TABLE lrf_tenths (k STRING, o INT, cores DOUBLE) USING DELTA")
+      append("('a', 1, 0.1D)", "('a', 2, 0.2D)", "('a', 3, 0.3D)", "('b', 0, 1.5D)")
+      sql(s"CREATE MATERIALIZED VIEW lrf_rounded $strict AS ${body("lrf_tenths")}")
+      def sumOf(k: String, relation: String): Double =
+        sql(s"SELECT total FROM $relation WHERE kind = 'main' AND k = '$k'").head().getDouble(0)
+      val stored = sumOf("a", "lrf_rounded")
+      sql("DELETE FROM lrf_tenths WHERE k = 'a'")
+      append("('a', 3, 0.3D)", "('a', 2, 0.2D)", "('a', 1, 0.1D)")
+      sumOf("a", s"(${body("lrf_tenths")})") should not be stored
+      setLoad("lrf_rounded")
+      Seq(true, false).foreach { first =>
+        sql("INSERT INTO lrf_tenths VALUES ('b', 1, 1.0)")
+        val done = refresh("lrf_rounded", body("lrf_tenths"), exact = false)
+        done.all("_repair_limit").contains("decision=repair;limit=sums_round") shouldBe first
+        done.ran("_recompute_diff") shouldBe first
+        sumOf("a", "lrf_rounded") shouldBe stored
+        sumOf("b", "lrf_rounded") shouldBe (if (first) 2.5 else 3.5)
+      }
+    }
+  }
+
+  it("computes a joined view first once its refresh SQL took longer") {
+    withRepairLimit("10000") {
+      sql("CREATE TABLE lrj_rows (k INT, v STRING) USING DELTA")
+      sql("CREATE TABLE lrj_names (k INT, name STRING) USING DELTA")
+      sql("INSERT INTO lrj_rows SELECT CAST(id % 50 AS INT), concat('v', id % 100) FROM range(400)")
+      sql("INSERT INTO lrj_names SELECT CAST(id AS INT), concat('n', id) FROM range(40)")
+      val views = Seq(
+        "lrj_wide" -> "SELECT r.k, r.v, n.name FROM lrj_rows r JOIN lrj_names n ON r.k = n.k",
+        "lrj_grouped" -> "SELECT n.name, COUNT(*) AS n, MAX(r.v) AS v FROM lrj_rows r JOIN lrj_names n ON r.k = n.k GROUP BY n.name"
+      )
+      views.foreach { case (view, body) =>
+        sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+        val meta = MvCatalog.lookup(spark, TableIdentifier(view)).get
+        MvCatalog.upsert(spark, meta.copy(properties = meta.properties + (RecomputeDiff.LoadMsProperty -> "20000")))
+      }
+      Seq(false, true).foreach { slow =>
+        sql(s"INSERT INTO lrj_rows VALUES (1, 'v1'), (2, 'new-$slow'), (NULL, 'x')")
+        sql(s"DELETE FROM lrj_rows WHERE k = ${if (slow) 4 else 3}")
+        sql(s"UPDATE lrj_names SET name = 'renamed-$slow' WHERE k = 5")
+        views.foreach { case (view, body) =>
+          withClue(s"$view after a ${if (slow) "slow" else "quick"} repair: ") {
+            val meta = MvCatalog.lookup(spark, TableIdentifier(view)).get
+            if (slow) {
+              meta.properties should contain key RepairLimit.RepairMsProperty
+              val slower = meta.properties + (RepairLimit.RepairMsProperty -> took(60000L))
+              MvCatalog.upsert(spark, meta.copy(properties = slower))
+            }
+            if (slow) {
+              val done = refresh(view, body)
+              done.ran("_recompute_diff") shouldBe true
+            } else sql(s"REFRESH MATERIALIZED VIEW $view")
+            assertMvCorrect(view, body)
           }
         }
       }
