@@ -13,7 +13,7 @@ import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.functions.{col, lit, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.util.QueryExecutionListener
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") with CdfMode {
@@ -172,5 +172,63 @@ class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") 
 
   it("shares a repeated regional join without widening the write or duplicating its input evaluation") {
     check(regional = true, repeated = true)
+  }
+
+  private def checkNullness(broadcast: Boolean): Unit =
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map("spark.sql.autoBroadcastJoinThreshold" -> (if (broadcast) "10485760" else "-1"))
+    ) {
+      val prefix = s"cdac_nullness_${if (broadcast) "local" else "rdd"}"
+      val source = s"${prefix}_source"
+      val view   = s"${prefix}_mv"
+      sql(s"CREATE TABLE $source(k STRING, v BIGINT, d DATE) USING DELTA")
+      sql(
+        s"INSERT INTO $source VALUES ('a',1,current_date()),('a',2,current_date())," +
+          "('b',3,current_date()),('c',4,current_date()),('old',9,date_sub(current_date(),40))"
+      )
+      val query = s"""WITH g AS (
+          SELECT k, COUNT(*) AS n, SUM(v) AS s, MAX(CASE WHEN k = 'b' THEN NULL ELSE v END) AS maybe
+          FROM $source WHERE d >= date_sub(current_date(), 30) GROUP BY k)
+        SELECT 'groups' AS what, COUNT(n) AS value FROM g
+        UNION ALL SELECT 'sum', SUM(s) FROM g
+        UNION ALL SELECT 'kept', COUNT(*) FROM g WHERE n IS NOT NULL
+        UNION ALL SELECT 'missing', SUM(CASE WHEN n IS NULL THEN 1 ELSE 0 END) FROM g
+        UNION ALL SELECT 'nullable', COUNT(maybe) FROM g"""
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+      val meta = MvCatalog.lookup(spark, TableIdentifier(view, Some("default"))).get
+      meta.refreshTypeName shouldBe "CLOCK_WINDOW_RECOMPUTE"
+      same(spark.table(view), spark.sql(query))
+      val before = DeltaTableVersion.requireLatest(spark, meta.location)
+      val prior  = spark.read.format("delta").option("versionAsOf", before).load(meta.location)
+      sql(s"INSERT INTO $source VALUES ('d',5,current_date())")
+      refreshMv(view)
+      val expected = spark.sql(query)
+      same(spark.table(view), expected)
+      MvCatalog.lookup(spark, TableIdentifier(view, Some("default"))).get.refreshTypeName shouldBe
+        "CLOCK_WINDOW_RECOMPUTE"
+      RefreshProfileCatalog
+        .scanAll(spark)
+        .filter(step => step.viewName.endsWith(view) && step.stepName == "clock_window_shared_plan") should not be empty
+      val after = DeltaTableVersion.requireLatest(spark, meta.location)
+      after shouldBe before + 1L
+      val cdf = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", after)
+        .option("endingVersion", after)
+        .load(meta.location)
+      def images(kind: String): DataFrame =
+        cdf.where(col("_change_type") === kind).select(prior.columns.toIndexedSeq.map(col): _*)
+      same(images("insert"), expected.exceptAll(prior))
+      same(images("delete"), prior.exceptAll(expected))
+    }
+
+  it("preserves non-null and nullable aggregate nullness through local clock-window sharing") {
+    checkNullness(broadcast = true)
+  }
+
+  it("preserves non-null and nullable aggregate nullness through RDD clock-window sharing") {
+    checkNullness(broadcast = false)
   }
 }
