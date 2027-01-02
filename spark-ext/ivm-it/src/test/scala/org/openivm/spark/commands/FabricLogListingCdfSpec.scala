@@ -60,8 +60,8 @@ class FabricLogListingCdfSpec extends IvmParitySpecBase("fabric-log-listing") wi
     refreshes("dbo").zip(plain).foreach { case (fabric, expected) =>
       info(s"$fabric, plain $expected")
       withClue(s"$fabric, plain $expected: ") {
-        // At most two more looks at each of the two upstream views match its stored name with its entry.
-        fabric.values.sum should be <= expected.values.sum + 4
+        // At most one more look at each of the two upstream views resolves the name its row keeps.
+        fabric.values.sum should be <= expected.values.sum + 2
       }
     }
   }
