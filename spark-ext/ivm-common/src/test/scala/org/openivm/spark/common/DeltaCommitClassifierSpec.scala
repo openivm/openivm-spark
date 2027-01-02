@@ -1,7 +1,7 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.delta.actions.CommitInfo
+import org.apache.spark.sql.delta.actions.{Action, CommitInfo, Metadata}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -171,6 +171,51 @@ class DeltaCommitClassifierSpec extends AnyFunSpec with BeforeAndAfterAll with M
       classify(table, before) shouldBe Replace
     }
 
+    it("admits only a CDF refresh overwrite whose immediate metadata difference is adaptive sizing") {
+      val table = createTable("adaptive")
+      spark.sql(s"INSERT INTO $table VALUES (1, 'a')")
+      val snap    = DeltaTableVersion.registeredDeltaLogOption(spark, table).get.update()
+      val removed = snap.allFiles.head().remove
+      val base    = snap.metadata
+      val next    = base.copy(configuration = base.configuration.updated(DeltaSourceChanges.AdaptiveFileSize, "128m"))
+      val write = CommitInfo
+        .empty(None)
+        .copy(
+          operation = "WRITE",
+          operationParameters = Map("mode" -> "Overwrite"),
+          userMetadata = Some(DeltaCommitClassifier.FullRecomputeCdfCommit + ";id=1")
+        )
+      def classify(actions: Action*)(previous: => Option[Metadata]): BatchVerdict =
+        DeltaCommitClassifier.classifyCommit(actions, previous)
+      def unexpected: Option[Metadata] = fail("unnecessary predecessor read")
+
+      classify(write, removed, next)(Some(base)) shouldBe Mutating
+      classify(write, removed, next)(None) shouldBe Replace
+      for (
+        key <- Seq(
+          "delta.enableChangeDataFeed",
+          "delta.columnMapping.mode",
+          "delta.enableRowTracking",
+          "delta.enableDeletionVectors",
+          "_ivm_binding",
+          "openivm.publication.version"
+        )
+      )
+        classify(write, removed, next.copy(configuration = next.configuration.updated(key, "changed")))(
+          Some(base)
+        ) shouldBe Replace
+      classify(write, removed, next.copy(id = "new"))(Some(base)) shouldBe Replace
+      classify(write, removed, next, next)(unexpected) shouldBe Replace
+      classify(write, removed, next, snap.protocol)(unexpected) shouldBe Replace
+      classify(write.copy(userMetadata = None), removed, next)(unexpected) shouldBe Replace
+      classify(write, removed)(unexpected) shouldBe Mutating
+      classify(
+        write.copy(operationParameters = write.operationParameters.updated("predicate", "id = 1")),
+        removed,
+        next
+      )(unexpected) shouldBe Mutating
+    }
+
     it("classifies predicate-scoped replaceWhere commits as Mutating") {
       val table = createTable("replacewhere")
       spark.sql(s"INSERT INTO $table VALUES (1, 'a'), (2, 'b')")
@@ -208,6 +253,27 @@ class DeltaCommitClassifierSpec extends AnyFunSpec with BeforeAndAfterAll with M
 
       latest(table) should be > before
       classify(table, before) shouldBe Noop
+    }
+
+    it("preserves contradictory OPTIMIZE file counts in refresh evidence") {
+      val table = createTable("evidence_count")
+      spark.sql(s"INSERT INTO $table VALUES (1, 'a'), (2, 'b')")
+      val log  = DeltaTableVersion.registeredDeltaLogOption(spark, table).get
+      val snap = log.update()
+      val meta = snap.metadata
+      val next = meta.copy(configuration = meta.configuration.updated(DeltaSourceChanges.AdaptiveFileSize, "128m"))
+      val info = CommitInfo.empty(None).copy(operation = "OPTIMIZE")
+      val file = snap.allFiles.head()
+      val old  = file.remove.copy(dataChange = false, stats = """{"numRecords":2}""")
+      def actions(n: Int): Vector[Action] =
+        Vector(
+          info,
+          next,
+          old,
+          file.copy(path = "compacted.parquet", dataChange = false, stats = s"""{"numRecords":$n}""")
+        )
+      DeltaCommitClassifier.evidenceActions(log, snap.version + 1, actions(2)) shouldBe Vector(info)
+      DeltaCommitClassifier.evidenceActions(log, snap.version + 1, actions(1)) shouldBe actions(1)
     }
 
     it("classifies an empty commit range as Noop") {

@@ -80,7 +80,8 @@ private[commands] object NetProjection {
       val value = col(quote(f.name))
       if (CdfNetChangeGrouping.lossless(f.dataType)) value else first(value).as(f.name)
     }
-    rows
+    StableGrouping
+      .distributed(rows, fields.map(_.name))
       .groupBy(keys: _*)
       .agg(weight.as(SignColumn), values: _*)
       .filter(col(SignColumn) =!= 0)

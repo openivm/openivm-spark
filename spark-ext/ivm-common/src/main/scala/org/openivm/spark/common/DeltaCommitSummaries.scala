@@ -46,8 +46,10 @@ private[spark] object DeltaCommitSummaries {
     }
   }
 
-  private def summarize(actions: Seq[Action]): Summary =
-    Summary(DeltaCommitClassifier.classifyCommit(actions), changeFeedBytes(actions))
+  private def summarize(log: DeltaLog, version: Long, actions: Seq[Action]): Summary = {
+    def previous = if (version > 0L) Some(log.getSnapshotAt(version - 1L).metadata) else None
+    Summary(DeltaCommitClassifier.classifyCommit(actions, previous), changeFeedBytes(actions))
+  }
 
   private def cache(path: Path, tableId: String, entries: Iterable[(Long, Summary)]): Unit =
     summaries.synchronized(entries.foreach { case (version, summary) =>
@@ -61,7 +63,9 @@ private[spark] object DeltaCommitSummaries {
       summaries.containsKey((path, tableId, version))
     })
     // Classification failures must still be handled by the normal classifier caller.
-    val entries = missing.flatMap { case (version, actions) => Try(summarize(actions)).toOption.map(version -> _) }
+    val entries = missing.flatMap { case (version, actions) =>
+      Try(summarize(log, version, actions)).toOption.map(version -> _)
+    }
     cache(path, tableId, entries)
   }
 
@@ -89,7 +93,7 @@ private[spark] object DeltaCommitSummaries {
         .getChanges(start, failOnDataLoss = false)
         .takeWhile(_._1 <= end)
         .map { case (version, actions) =>
-          version -> summarize(actions)
+          version -> summarize(log, version, actions)
         }
         .toVector
       cache(path, tableId, read)

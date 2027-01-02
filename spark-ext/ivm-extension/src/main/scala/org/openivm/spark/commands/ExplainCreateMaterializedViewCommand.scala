@@ -293,7 +293,7 @@ case class ExplainCreateMaterializedViewCommand(
         else listed
       val warnings     = determinism.filterNot(refused.contains)
       val eligible     = blockers.isEmpty
-      val tieCodes     = Set(TieOrder.WindowCode, TieOrder.AggregateCode, TieOrder.LimitCode)
+      val tieCodes     = Set(TieOrder.WindowCode, TieOrder.AggregateCode, TieOrder.LimitCode, TieOrder.UnreadKeyCode)
       val tieDependent = classification.reason == AnyRowsLimit.Reason || determinism.exists(f => tieCodes(f.code))
 
       if (!validationOnly)

@@ -12,7 +12,8 @@ import org.apache.spark.sql.delta.actions.{
   DomainMetadata,
   Metadata,
   Protocol,
-  RemoveFile
+  RemoveFile,
+  SetTransaction
 }
 import org.apache.spark.sql.delta.util.JsonUtils
 
@@ -114,7 +115,7 @@ object DeltaCommitClassifier {
             case f: RemoveFile               => !f.dataChange
             case _                           => false
           } =>
-        if (neutral(DeltaSourceChanges.neutralMetadata)) Vector(info) else actions
+        if (keepsRowCount(actions) && neutral(DeltaSourceChanges.neutralMetadata)) Vector(info) else actions
       // A commit of the metadata alone that changes only read-neutral properties of a view's own table, as Fabric's
       // separate V-Order setting does (#726).
       case Vector(info) if actions.size == 2 =>
@@ -558,25 +559,37 @@ object DeltaCommitClassifier {
     case Replace    => 3
   }
 
-  private[common] def classifyCommit(actions: Seq[Action]): BatchVerdict = {
+  private[common] def classifyCommit(actions: Seq[Action]): BatchVerdict = classifyCommit(actions, None)
+
+  private[common] def classifyCommit(actions: Seq[Action], previous: => Option[Metadata]): BatchVerdict = {
     val commitInfo = actions.collectFirst { case info: CommitInfo => info }
     val operation  = commitInfo.map(_.operation).getOrElse("").trim.toUpperCase
     val parameters = commitInfo.map(_.operationParameters).getOrElse(Map.empty[String, String])
 
     if (isReplace(operation, parameters)) {
       // A recompute can be stored as a plain WRITE Overwrite even when
-      // Delta carries the row changes. Only admit our CDF writer's data-only
-      // transactions; the consumer separately checks CDF file availability.
+      // Delta carries the row changes. Fabric may also set the adaptive file size in this write.
+      // Prove that action against its predecessor; the consumer separately checks CDF availability.
+      def adaptiveWrite: Boolean =
+        parameters.get("mode").exists(m => normalizeParameter(m).equalsIgnoreCase("Overwrite")) &&
+          actions.count(_.isInstanceOf[CommitInfo]) == 1 &&
+          actions.forall {
+            case _: CommitInfo | _: Metadata | _: AddFile | _: RemoveFile | _: AddCDCFile | _: SetTransaction => true
+            case _                                                                                            => false
+          } && (!hasNoDataChange(actions) || actions.exists(_.isInstanceOf[AddCDCFile])) && (actions.collect {
+            case m: Metadata => m
+          } match {
+            case Seq(m) => previous.exists(DeltaSourceChanges.adaptiveWriteMetadata(_, m))
+            case _      => false
+          })
+
       val signedRefreshWrite =
         operation == "WRITE" &&
           commitInfo
             .flatMap(_.userMetadata)
             .map(marker)
             .exists(tag => tag == WindowCdfCommit || tag == FullRecomputeCdfCommit) &&
-          !actions.exists {
-            case _: Metadata | _: Protocol => true
-            case _                         => false
-          }
+          (!changesTable(actions) || adaptiveWrite)
       if (!signedRefreshWrite) Replace
       else if (hasNoDataChange(actions) && !actions.exists(_.isInstanceOf[AddCDCFile])) Noop
       else Mutating

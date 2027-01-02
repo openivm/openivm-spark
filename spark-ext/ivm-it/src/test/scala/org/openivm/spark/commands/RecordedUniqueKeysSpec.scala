@@ -115,6 +115,119 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
   }
 
   describe("the unique keys of an upstream view") {
+    def emptyRecord(view: String): Unit = {
+      val meta  = row(view)
+      val proof = json.readTree(meta.properties(UniqueKeys.RecordedKey))
+      proof.get("keys").elements().asScala.toSeq.map(_.elements().asScala.toSeq.map(_.asText())) should contain(
+        Seq("k")
+      )
+      proof.get("keys").asInstanceOf[com.fasterxml.jackson.databind.node.ArrayNode].removeAll()
+      MvCatalog.upsert(spark, meta.copy(properties = meta.properties.updated(UniqueKeys.RecordedKey, proof.toString)))
+    }
+
+    it("recovers a missing recorded key from both joined definitions without changing the upstream registration") {
+      val changes = "ruk_changes"
+      val left    = "ruk_changes_latest"
+      val middle  = "ruk_joined"
+      val reader  = "ruk_joined_reader"
+      sql(s"CREATE TABLE $changes (k INT,t INT,v STRING,w DOUBLE) USING DELTA")
+      sql(s"INSERT INTO $changes VALUES (1,1,'x',1D),(2,2,'x',2D)")
+      create(left, latest.replace("ruk_src", changes))
+      create(middle, s"SELECT a.k,a.t,a.v,b.w FROM $left a JOIN default.ruk_latest b ON a.k=b.k")
+      emptyRecord(middle)
+      val before = record(middle)
+      val query  = byValue(middle)
+      explain("ruk_joined_explain", query).get("eligible").asBoolean() shouldBe true
+      create(reader, query)
+      record(middle) shouldBe before
+      assertMvCorrect(reader, query)
+      sql(s"INSERT INTO $changes VALUES (1,5,'x',7D)")
+      Seq(left, middle, reader).foreach(refreshMv)
+      assertMvCorrect(reader, query)
+      create("ruk_keyless", "SELECT * FROM ruk_src")
+      val keyless = sql(byValue("ruk_keyless")).queryExecution.analyzed
+      TieOrder.findings(spark, keyless).map(_.code) should contain(TieOrder.WindowCode)
+    }
+
+    it("rebuilds a missing recorded key by dropping and recreating the middle view and reader") {
+      val middle     = "ruk_rebuild_middle"
+      val reader     = "ruk_rebuild_reader"
+      val definition = "SELECT k,t,v,w FROM default.ruk_latest"
+      val query      = byValue(middle)
+      create(middle, definition)
+      create(reader, query)
+      emptyRecord(middle)
+      sql(s"DROP MATERIALIZED VIEW $middle CASCADE").collect()
+      spark.catalog.tableExists(reader) shouldBe false
+      create(middle, definition)
+      create(reader, query)
+      assertMvCorrect(reader, query)
+    }
+
+    it("does not refuse a complete authored order or publish a key record after an optional lookup fails") {
+      val query    = latest.replace("ruk_src", "default.ruk_latest")
+      val name     = "ruk_optional_lookup"
+      var failures = 0
+      UniqueKeys.beforeLookupForTesting.withValue(Some { id =>
+        if (id.table == "ruk_latest" && failures == 0) {
+          failures += 1
+          throw new IllegalStateException("test lookup timeout")
+        }
+      }) { create(name, query) }
+      failures shouldBe 1
+      row(name).properties.contains(UniqueKeys.RecordedKey) shouldBe false
+      assertMvCorrect(name, query)
+    }
+
+    it("does not blame an unrelated lookup for a genuinely ambiguous sibling window") {
+      val complete  = latest.replace("ruk_src", "default.ruk_latest")
+      val ambiguous = byValue("default.ruk_src")
+      val plan      = sql(s"SELECT * FROM ($complete) l UNION ALL SELECT * FROM ($ambiguous) r").queryExecution.analyzed
+      var failures  = 0
+      val findings = UniqueKeys.beforeLookupForTesting.withValue(Some { id =>
+        if (id.table == "ruk_latest") {
+          failures += 1
+          throw new IllegalStateException("unrelated lookup unavailable")
+        }
+      }) { TieOrder.findings(spark, plan) }
+      failures should be > 0
+      findings.map(_.code) shouldBe Seq(TieOrder.WindowCode)
+    }
+
+    it("retries a failed lookup for a required window key before refusing CREATE") {
+      val query    = byValue("default.ruk_latest")
+      val name     = "ruk_required_lookup"
+      var attempts = 0
+      UniqueKeys.beforeLookupForTesting.withValue(Some { id =>
+        if (id.table == "ruk_latest") {
+          attempts += 1
+          if (attempts == 1) throw new IllegalStateException("test lookup timeout")
+        }
+      }) { create(name, query) }
+      attempts should be >= 2
+      assertMvCorrect(name, query)
+    }
+
+    it("distinguishes an absent registration from a failed upstream key read") {
+      val reader  = spark.newSession()
+      val catalog = java.nio.file.Paths.get(warehouseDir, "key-read-catalog")
+      reader.conf.set("spark.openivm.catalog.backend", "delta")
+      reader.conf.set("spark.openivm.catalog.path", catalog.toUri.toString)
+      val absent = sql("SELECT * FROM default.ruk_latest").queryExecution.analyzed
+      UniqueKeys.recordedProperties(reader, row("ruk_latest"), absent, new UniqueKeys.Memo) shouldBe empty
+      val plan = sql(byValue("default.ruk_src")).queryExecution.analyzed
+      TieOrder.findings(reader, plan).map(_.code) should contain(TieOrder.WindowCode)
+      reader
+        .sql("SELECT 'default.ruk_src' AS name FROM range(2)")
+        .write
+        .format("delta")
+        .save(catalog.resolve("mv_metadata").toString)
+      val failures = TieOrder.findings(reader, plan)
+      failures.map(_.code) shouldBe Seq(TieOrder.UnreadKeyCode)
+      failures.head.message should include("while proving unique keys")
+      failures.head.message should include("Duplicate MV registration for default.ruk_src")
+    }
+
     it("are recorded by its CREATE with the views they were proved from") {
       val recorded = record("ruk_third")
       recorded.get("keys").elements().asScala.toSeq.map(_.elements().asScala.toSeq.map(_.asText())) should contain(

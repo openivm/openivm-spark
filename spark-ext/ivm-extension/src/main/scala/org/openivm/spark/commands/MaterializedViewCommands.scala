@@ -5159,6 +5159,12 @@ case class CreateMaterializedViewCommand(
       if (warmCandidate) discovery.verifyingOnce(MvCatalog.publishedName(spark, name))
       else MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
+    if (ifNotExists || orReplace)
+      MvCatalog.lookupReadOnly(spark, name).foreach(MaterializedViewLifecycle.requireFeatureLevel)
+    require(
+      !properties.keys.exists(_.equalsIgnoreCase(MaterializedViewLifecycle.FeatureLevelKey)),
+      s"Reserved CREATE property ${MaterializedViewLifecycle.FeatureLevelKey}"
+    )
     PublishedTable.validate(spark, name, properties)
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
     if (
@@ -5684,6 +5690,7 @@ case class CreateMaterializedViewCommand(
     var foreignRecovered = false
     val replaced = profile.timeStep("create_catalog_lookup") {
       val found = MvCatalog.lookupForRelation(spark, name)
+      found.foreach(MaterializedViewLifecycle.requireFeatureLevel)
       foreignRecovered = found.exists(meta =>
         meta.properties.contains(StaleMaterializedRegistration.Previous) &&
           meta.properties.contains(MaterializedViewReplacement.JournalKey)
@@ -7438,7 +7445,8 @@ case class CreateMaterializedViewCommand(
       sourceSchemaFingerprint = fingerprint,
       location = dataLocation,
       createdAt = now,
-      properties = allProps ++ StreamingDependencyWitness.sourceProperties(managedParents)
+      properties = allProps ++ StreamingDependencyWitness.sourceProperties(managedParents) +
+        (MaterializedViewLifecycle.FeatureLevelKey -> MaterializedViewLifecycle.FeatureLevel.toString)
     )
     // The keys this definition proves, for the views that will read this one: they read the record instead of
     // proving the keys again from this definition and from those of the views it reads.
@@ -9354,6 +9362,7 @@ case class RefreshMaterializedViewCommand(
     val foundMeta =
       try discovery.verifyingOnce(MvCatalog.lookupForRelation(spark, name))
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
+    foundMeta.foreach(MaterializedViewLifecycle.requireFeatureLevel)
     val creationNamespace = foundMeta.map(MvCreationNamespace.resolve(spark, _)).flatten
     creationNamespace match {
       case Some(context) if !context.isCurrent(spark) =>
@@ -9449,6 +9458,7 @@ case class RefreshMaterializedViewCommand(
       val rows = underLocks {
         groupCommitArrival.ready()
         val currentMeta = MvCatalog.lookupForRelation(spark, name)
+        currentMeta.foreach(MaterializedViewLifecycle.requireFeatureLevel)
         if (currentMeta.exists(meta => !viewLockKeys.contains(metaName(meta.name))))
           throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} changed while acquiring locks")
         declaration.foreach { cmd =>
@@ -15327,7 +15337,9 @@ case class RefreshMaterializedViewCommand(
           profile.timeStep("clocked_slice_keys") {
             RepairLimit
               .bounded(spark, slice.limitMs) {
-                slice.predicate(hashedKeyPredicate(_, _)).filter(_.length <= WindowReplaceMaxPredicateBytes)
+                slice
+                  .predicate(hashedKeyPredicate(_, _, separable = true))
+                  .filter(_.length <= WindowReplaceMaxPredicateBytes)
               }
               .getOrElse(throw RepairLimit.Exceeded)
           } match {
@@ -16059,7 +16071,7 @@ case class RefreshMaterializedViewCommand(
             (rows, target) <- recomputeDiffPlan(detail)
           } yield (detail, grid.fold(rows)(_.rows), target)
       def storedBytes: Option[Long] =
-        DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().sizeInBytes)
+        DeltaTableVersion.deltaLogOption(spark, meta.location).map(log => SnapshotFacts.bytes(log.update()))
       // The repair of a grid is as compact as its load. A computation follows only one that took longer.
       computed(RepairLimit.computeFirst(spark, meta, compiledProgram || grid.isDefined, storedBytes)) match {
         case Some((costs, rows, target)) =>
@@ -22129,14 +22141,23 @@ case class RefreshMaterializedViewCommand(
   // only widens the slice. Grouping still uses the original columns.
   // A qualifier names the relation whose columns the returned predicate tests. A caller that only prunes
   // rows with it takes the widest map the predicate holds over none: more keys share a bit, and none is lost.
+  /** A test of whether a row's `keys` columns hash as those of one of `keys`. With `separable` and several key columns,
+    * also as many tests of each column alone as the predicate budget allows, fewest values first, from the same rows.
+    * Each holds wherever the test of the whole key does, so together they select the same rows, but Catalyst can push
+    * each onto an input that holds only its column: past a join whose inputs each hold part of the key, where the test
+    * of the whole key stops (#810).
+    */
   private def hashedKeyPredicate(
       keys: DataFrame,
       keepDistinct: Boolean = false,
       qualifier: String = "",
-      pruning: Boolean = false
+      pruning: Boolean = false,
+      separable: Boolean = false
   ): Option[String] = {
-    val bucket = keys.columns.map(quoteCol).mkString("xxhash64(", ",", ")")
-    val tested = keys.columns.map(qualifier + quoteCol(_)).mkString("xxhash64(", ",", ")")
+    def hashOf(columns: Seq[String], prefix: String) =
+      columns.map(prefix + quoteCol(_)).mkString("xxhash64(", ",", ")")
+    val columns = keys.columns.toSeq
+    val alone   = if (separable && columns.size > 1) columns else Nil
     // A map that only prunes keeps its width as the keys grow. It is worth its evaluation while most bits stay clear.
     val limit = if (pruning) WidestKeyMapBytes * 7 / 8 else MaxHashedRepairKeys
     // A duplicate cannot add a bucket. Avoid shuffling wide keys just to
@@ -22146,21 +22167,40 @@ case class RefreshMaterializedViewCommand(
         org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(keys.sparkSession, child)
       case _ => keys
     }
-    val buckets = input.selectExpr(bucket)
+    val buckets = input.selectExpr(hashOf(columns, "") +: alone.map(c => hashOf(Seq(c), "")): _*)
     val sample  = buckets.limit(limit + 1).collect()
     val seen    = sample.map(_.getLong(0)).distinct
-    val hashes =
-      if (sample.length <= limit) seen
+    val rows =
+      if (sample.length <= limit) sample
       else {
         // A feed may contain many rows for the same owner. Retry with
         // distributed deduplication only if the set could still be complete.
         if (keepDistinct || seen.length > limit) return None
         val unique = buckets.distinct().limit(limit + 1).collect()
         if (unique.length > limit) return None
-        unique.map(_.getLong(0))
+        unique
       }
+    val hashes = rows.map(_.getLong(0)).distinct
     if (hashes.isEmpty) Some("false")
-    else if (hashes.length <= CdfWindowReplaceMaxLiteralKeys)
+    else
+      hashedTest(hashOf(columns, qualifier), hashes).map { whole =>
+        def all(parts: Seq[String]) =
+          if (parts.isEmpty) whole else (whole +: parts).map(p => s"($p)").mkString("(", " AND ", ")")
+        val parts = alone.indices
+          .map(i => alone(i) -> rows.map(_.getLong(i + 1)).distinct)
+          .sortBy(_._2.length)
+          .foldLeft(Vector.empty[String]) { case (kept, (column, values)) =>
+            hashedTest(hashOf(Seq(column), qualifier), values)
+              .filter(part => all(kept :+ part).length <= WindowReplaceMaxPredicateBytes)
+              .fold(kept)(kept :+ _)
+          }
+        all(parts)
+      }
+  }
+
+  // A test of whether `tested` is one of `hashes`: a literal list, or a literal map of their bits.
+  private def hashedTest(tested: String, hashes: Array[Long]): Option[String] =
+    if (hashes.length <= CdfWindowReplaceMaxLiteralKeys)
       Some(s"$tested IN (${hashes.mkString(",")})")
     else {
       // Use up to one word per key, seven bits per byte so each byte is valid
@@ -22179,7 +22219,6 @@ case class RefreshMaterializedViewCommand(
       val predicate = s"getbit($value, $slot % 7) = 1"
       Option(predicate).filter(_.length <= WindowReplaceMaxPredicateBytes)
     }
-  }
 
   private def boundedKeyPredicate(
       keys: DataFrame,
@@ -24417,6 +24456,18 @@ case class RefreshMaterializedViewCommand(
 // ---------------------------------------------------------------------------
 
 private[spark] object MaterializedViewLifecycle extends org.apache.spark.internal.Logging {
+  val FeatureLevelKey = "_ivm_feature_level"
+  // Raise the level only when an older engine would misread a feature.
+  val FeatureLevel = 1
+
+  def requireFeatureLevel(meta: MvMetadata): Unit =
+    meta.properties.get(FeatureLevelKey).foreach { recorded =>
+      if (!scala.util.Try(recorded.toInt).toOption.exists(level => level >= 0 && level <= FeatureLevel))
+        throw new IllegalStateException(
+          s"Materialized view ${MvCommandHelper.sqlIdent(meta.name)} requires OpenIVM feature level $recorded " +
+            s"(this JAR supports $FeatureLevel). Use the newer OpenIVM JAR, or DROP and CREATE the view."
+        )
+    }
 
   def viewDeltaDirectory(spark: SparkSession, storedName: TableIdentifier): Path = {
     val warehouse = LakehouseRoots.workRoot(spark).stripSuffix("/")

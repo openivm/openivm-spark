@@ -3,7 +3,7 @@ package org.openivm.spark.common
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
 import org.apache.hadoop.security.UserGroupInformation
-import org.apache.spark.sql.{Column, DataFrame, Row, SparkSession}
+import org.apache.spark.sql.{Column, DataFrame, Dataset, Encoders, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaLog, NoMapping, RowId, Snapshot}
 import org.apache.spark.sql.delta.actions.{
@@ -18,10 +18,11 @@ import org.apache.spark.sql.delta.actions.{
   RemoveFile,
   SetTransaction
 }
-import org.apache.spark.sql.functions.{col, lit, raise_error, when}
+import org.apache.spark.sql.functions.{broadcast, col, lit, raise_error, when}
 import org.apache.spark.sql.types.{StructField, StructType}
 
 import java.net.URI
+import java.nio.charset.StandardCharsets.UTF_8
 import java.security.PrivilegedAction
 import java.sql.Timestamp
 import java.util.Locale
@@ -535,6 +536,19 @@ object DeltaSourceChanges {
   ): DataFrame =
     plan(log, tableId, version - 1L, version, "log", skip = false, managed = false).changeFeed(spark, admit)
 
+  private[spark] def filesAtPaths(files: Dataset[AddFile], paths: Seq[String]): Dataset[AddFile] = {
+    if (paths.isEmpty) return files.limit(0)
+    // RDD slices carry a bounded batch of paths per task; a local relation can be folded into one task payload.
+    val spark      = files.sparkSession
+    val partitions = (paths.size - 1) / 1024 + 1
+    val keys = spark
+      .createDataset(spark.sparkContext.parallelize(paths, partitions))(Encoders.STRING)
+      .toDF("path")
+    val fits =
+      paths.size <= 250000 && paths.iterator.map(path => 24L + path.getBytes(UTF_8).length).sum <= 64L * 1024 * 1024
+    files.join(if (fits) broadcast(keys) else keys.hint("merge"), Seq("path"), "left_semi").as[AddFile](files.encoder)
+  }
+
   def plan(
       log: DeltaLog,
       tableId: String,
@@ -662,7 +676,7 @@ object DeltaSourceChanges {
     } else base
     if (start >= 0 && needsOldFiles && !missingSkipBaseline) {
       val paths = actions.collect { case f: RemoveFile => f.path; case f: AddFile => f.path }.distinct
-      base.allFiles.filter(col("path").isin(paths: _*)).collect().foreach { file =>
+      filesAtPaths(base.allFiles, paths).collect().foreach { file =>
         require(active.put(file.path, file).isEmpty, s"Ambiguous active Delta file ${file.path}")
       }
     }
@@ -1203,18 +1217,28 @@ object DeltaSourceChanges {
   /** [[neutralMetadata]] for a view's own table, whose contract keeps every source-only property, the checkpoint policy
     * included: the two differ only in read-neutral properties.
     */
-  private[spark] def neutralTargetMetadata(before: Metadata, after: Metadata): Boolean = {
+  private[spark] def neutralTargetMetadata(before: Metadata, after: Metadata): Boolean =
+    sameMetadataExcept(before, after, ReadNeutralProperties)
+
+  private val AdaptiveWriteProperties = Set(AdaptiveFileSize.toLowerCase(Locale.ROOT))
+
+  private[common] def adaptiveWriteMetadata(before: Metadata, after: Metadata): Boolean =
+    sameMetadataExcept(before, after, AdaptiveWriteProperties)
+
+  private def sameMetadataExcept(before: Metadata, after: Metadata, allowed: Set[String]): Boolean = {
     def contract(m: Metadata) = m.copy(configuration = m.configuration.filterNot { case (key, _) =>
-      ReadNeutralProperties(key.toLowerCase(Locale.ROOT))
+      allowed(key.toLowerCase(Locale.ROOT))
     })
     contract(before) == contract(after)
   }
 
-  /** Whether one commit after metadata `base` keeps the same row bag: a `dataChange=false` OPTIMIZE whose metadata
-    * differs only in read-neutral properties, VACUUM START or END, a refresh's seal, or (with `allowProperties`) a
-    * property-only SET or UNSET TBLPROPERTIES that keeps the read contract and the openivm bindings. A clock may use
-    * newer files for the same row bag, never a new table or a changed reader contract. A reader of only the `read`
-    * columns also keeps its bag when another column is added, renamed or dropped.
+  private val RowTrackingDomain = RowId.RowTrackingMetadataDomain(0L).toDomainMetadata.domain
+
+  /** Whether one commit after metadata `base` keeps the same row bag: a `dataChange=false` OPTIMIZE or REORG PURGE
+    * whose metadata differs only in read-neutral properties, VACUUM START or END, a refresh's seal, or (with
+    * `allowProperties`) a property-only SET or UNSET TBLPROPERTIES that keeps the read contract and the openivm
+    * bindings. A clock may use newer files for the same row bag, never a new table or a changed reader contract.
+    * A reader of only the `read` columns also keeps its bag when another column is added, renamed or dropped.
     */
   private[spark] def preservesSnapshot(
       base: Metadata,
@@ -1231,14 +1255,16 @@ object DeltaSourceChanges {
     def rewrite: Boolean =
       DeltaCommitClassifier.keepsRowCount(actions) && actions.count(_.isInstanceOf[Metadata]) <= 1 &&
         actions.forall {
-          case _: CommitInfo => true
-          case f: AddFile    => !f.dataChange
-          case f: RemoveFile => !f.dataChange
-          case m: Metadata   => neutralMetadata(base, m)
-          case _             => false
+          case _: CommitInfo     => true
+          case f: AddFile        => !f.dataChange
+          case f: RemoveFile     => !f.dataChange
+          case m: Metadata       => neutralMetadata(base, m)
+          case d: DomainMetadata => d.domain == RowTrackingDomain && !d.removed
+          case _                 => false
         }
     actions.collect { case info: CommitInfo => info.operation } match {
       case Seq("OPTIMIZE") => rewrite
+      case Seq("REORG")    => DeltaCommitClassifier.isPurge(actions) && rewrite
       // Fabric commits its V-Order compaction as OPTIMIZE_VORDER_FAST_REWRITE.
       case Seq(op) if DeltaCommitClassifier.isOptimize(op) && rewrite => true
       case Seq("VACUUM START" | "VACUUM END")                         => actions.size == 1
@@ -1325,7 +1351,7 @@ object DeltaSourceChanges {
     actions.foreach {
       case _: Metadata | _: Protocol | _: AddFile | _: RemoveFile | _: AddCDCFile | _: SetTransaction | _: CommitInfo =>
         ()
-      case domain: DomainMetadata if domain.domain == RowId.RowTrackingMetadataDomain(0L).toDomainMetadata.domain =>
+      case domain: DomainMetadata if domain.domain == RowTrackingDomain =>
         ()
       case _ => throw new IllegalStateException(s"Unsupported Delta log action at $version")
     }

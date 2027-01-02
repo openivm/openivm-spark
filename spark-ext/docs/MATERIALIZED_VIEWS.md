@@ -348,6 +348,14 @@ table ID, and drop only the private MV once its dependents are safe. Use
 if the original rows are needed. Recheck consumers and parity before restarting
 the original writer. Never delete a folder or write through a shortcut.
 
+## Engine compatibility
+
+New materialized views record the OpenIVM feature level they need. A JAR
+that supports feature levels refuses to refresh, publish, or restate a view
+created at a higher level. Use a newer JAR, or drop and recreate the view.
+Views without a recorded level still work as before. JARs released before
+the check was introduced cannot enforce it.
+
 ## Per-view refresh policy
 
 A refresh policy applies to one materialized view, not to its sources or its
@@ -1412,6 +1420,15 @@ key, and the view's own surrogate key `ROW_NUMBER() OVER (ORDER BY <key>,
 struct(*))` renumbers by it. `EXPLAIN` takes the property and counts the key as
 CREATE would.
 
+If a recorded upstream key is insufficient to prove a window's order, the
+statement checks the upstream definitions once without using recorded keys.
+It does not rewrite any upstream registration. An absent key still cannot
+justify an ambiguous order. If a registration read fails but the written
+order is already sufficient, CREATE proceeds without recording a key proof.
+If a window needs that proof, the statement retries with fresh registration
+state. A repeated read failure reports `UPSTREAM_KEY_STATE_UNAVAILABLE` with
+the underlying error, not advice to add a SQL tie-breaker.
+
 To declare a key on an existing view, restate it with the property. A CREATE
 OR REPLACE, or a CREATE IF NOT EXISTS, with the same definition checks the
 view's current rows and records the key without rebuilding the view, also
@@ -1647,6 +1664,10 @@ their intercept cascades retain the original bytes. CDF appends and history
 replay read text byte for byte, including for existing retained copies.
 Already stored rows are not re-decoded. New retained CDF copies containing
 text record a byte-exact scan proof that older engines refuse to open.
+
+When replay needs older Delta file metadata, changed paths travel as a
+distributed key set rather than as literals in Spark's filter. The replay
+still uses the file metadata from the recorded source version.
 
 For a deterministic projection over one non-skipping, unmanaged Delta input,
 refresh can replace the view in one commit when changed-file actions retire

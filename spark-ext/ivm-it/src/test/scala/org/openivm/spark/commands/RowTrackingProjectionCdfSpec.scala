@@ -2,8 +2,78 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.delta.{DeltaLog, RowId}
 import org.apache.spark.sql.delta.actions.{CommitInfo, DomainMetadata, SetTransaction}
-import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  DeltaSourceChanges,
+  DeltaSourcePolicy,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  RefreshProfileCatalog
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class RowTrackingSourceMaintenanceCdfSpec extends IvmParitySpecBase("row-tracking-source-maintenance") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.databricks.delta.stats.collect" -> "true",
+    FeatureGate.DeltaAutoCompactKey        -> "false"
+  )
+
+  for {
+    tracking <- Seq(false, true)
+    skip     <- Seq(false, true)
+  } {
+    it(s"replays source OPTIMIZE and PURGE with row tracking=$tracking and skip=$skip") {
+      val src = s"rtsm_${tracking}_${skip}_src"
+      val mv  = s"rtsm_${tracking}_${skip}_mv"
+      sql(
+        s"CREATE TABLE $src (id BIGINT) USING DELTA TBLPROPERTIES (" +
+          s"'delta.enableRowTracking'='$tracking','delta.enableDeletionVectors'='true'," +
+          "'delta.enableChangeDataFeed'='false')"
+      )
+      sql(s"INSERT INTO $src SELECT id FROM range(-1, 40)")
+      sql(s"INSERT INTO $src SELECT id FROM range(40, 80)")
+      val log    = DeltaTableVersion.registeredDeltaLogOption(spark, src).get
+      val path   = s"delta.`${log.dataPath}`"
+      val input  = if (skip) s"$src WITH ('changeFeedMode'='log','skipChangeCommits'='true')" else path
+      val hash   = "e2fc714c4727ee9395f324cd2e7f331f"
+      val props  = s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash')"
+      val oracle = s"SELECT id FROM $src WHERE id >= 0"
+      sql(
+        s"CREATE MATERIALIZED VIEW $mv $props REFRESH POLICY INCREMENTAL STRICT AS SELECT id FROM $input WHERE id >= 0"
+      )
+      val id = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+      MvCatalog.lookupStored(spark, id).get.properties should contain key DeltaSourcePolicy.Property
+      def check(): Unit = {
+        sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS")
+          .head()
+          .getAs[String]("outcome") shouldBe "incremental_executed"
+        assertMvCorrect(mv, oracle)
+      }
+
+      sql(s"INSERT INTO $src VALUES (80)")
+      val before = log.update()
+      spark.sql(s"OPTIMIZE $src").collect()
+      val (optimized, actions) = log.getChanges(before.version + 1L, failOnDataLoss = true).next()
+      optimized shouldBe before.version + 1L
+      val rowDomain = RowId.RowTrackingMetadataDomain(0L).toDomainMetadata.domain
+      actions.exists { case d: DomainMetadata => d.domain == rowDomain; case _ => false } shouldBe tracking
+      DeltaSourceChanges.preservesSnapshot(
+        before.metadata,
+        actions :+ DomainMetadata("unrecognized.test.domain", "{}", removed = false)
+      ) shouldBe false
+      check()
+
+      sql(s"DELETE FROM $src WHERE id = -1")
+      val deleted = log.update()
+      deleted.allFiles.where("deletionVector IS NOT NULL").isEmpty shouldBe false
+      spark.sql(s"REORG TABLE $src APPLY (PURGE)").collect()
+      log.update().version shouldBe deleted.version + 1L
+      sql(s"INSERT INTO $src VALUES (81)")
+      check()
+    }
+  }
+}
 
 abstract class RowTrackingProjectionCdfSpec(net: Boolean)
     extends IvmParitySpecBase(s"row-tracking-projection-$net")

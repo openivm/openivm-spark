@@ -92,6 +92,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   WithCTE
 }
 import org.apache.spark.sql.catalyst.util.ArrayData
+import org.apache.spark.sql.delta.DeltaTable
+import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{
@@ -141,6 +143,7 @@ private[commands] object TieOrder {
   val WindowCode    = "NONDETERMINISTIC_WINDOW_ORDER"
   val AggregateCode = "NONDETERMINISTIC_AGGREGATE_ORDER"
   val LimitCode     = "NONDETERMINISTIC_LIMIT_ORDER"
+  val UnreadKeyCode = "UPSTREAM_KEY_STATE_UNAVAILABLE"
 
   /** Whether ties can make a recompute of the view return other rows, as CREATE found: refresh evidence reports it. */
   val DependentKey = "_ivm_tie_dependent"
@@ -162,7 +165,8 @@ private[commands] object TieOrder {
     // Beside a partitioned window, a STRICT refresh renumbers rows over all rows only by plain columns.
     val plainOnly = WindowPartitionKeys.partitioned(inlined)
     lazy val live = UsedAttributes(inlined)
-    (inlined.collectWithSubqueries {
+    def ordinary(f: Finding): (Finding, Option[Window]) = f -> None
+    val reasons = inlined.collectWithSubqueries {
       case window: Window
           if first(
             window,
@@ -175,14 +179,37 @@ private[commands] object TieOrder {
           plainOnly, {
             if (memo.storedMapOrder) Some(live) else None
           }
-        ).toSeq
-      case aggregate: Aggregate if first(aggregate) => aggregateFindings(aggregate, keys)
+        ).toSeq.map(_ -> Option(window))
+      case aggregate: Aggregate if first(aggregate) => aggregateFindings(aggregate, keys).map(ordinary)
       case limit: GlobalLimit if first(limit) =>
-        limitFinding(s"LIMIT ${limit.limitExpr.sql}", limit.child, keys).toSeq
+        limitFinding(s"LIMIT ${limit.limitExpr.sql}", limit.child, keys).toSeq.map(ordinary)
       case offset: Offset if first(offset) =>
-        limitFinding(s"OFFSET ${offset.offsetExpr.sql}", offset.child, keys).toSeq
-      case tail: Tail if first(tail) => limitFinding(s"tail(${tail.limitExpr.sql})", tail.child, keys).toSeq
-    }.flatten ++ ChosenValues.findings(inlined, keys)).distinct
+        limitFinding(s"OFFSET ${offset.offsetExpr.sql}", offset.child, keys).toSeq.map(ordinary)
+      case tail: Tail if first(tail) =>
+        limitFinding(s"tail(${tail.limitExpr.sql})", tail.child, keys).toSeq.map(ordinary)
+    }.flatten ++ ChosenValues.findings(inlined, keys).map(ordinary)
+
+    // A failed optional read on a different branch must not replace this window's genuine tie advice.
+    lazy val definitions = {
+      val byId = mutable.LinkedHashMap.empty[Long, CTERelationDef]
+      inlined.collectWithSubqueries { case cte: WithCTE => cte.cteDefs }.flatten.foreach(d => byId.update(d.id, d))
+      byId
+    }
+    val retry = reasons.exists(_._2.nonEmpty) && memo.retryWithoutRecords()
+    reasons.flatMap {
+      case (_, Some(window)) if retry =>
+        val attempt = new UniqueKeys.Memo(memo.declared, memo.storedMapOrder)
+        attempt.allowRecords = false
+        val fresh = new UniqueKeys(spark, attempt)
+        if (definitions.nonEmpty) {
+          val needed = SharedCtes.needed(window, definitions)
+          if (needed.nonEmpty) fresh.registerCtes(WithCTE(window, needed))
+        }
+        val remaining = windowFinding(window, fresh, plainOnly, if (memo.storedMapOrder) Some(live) else None)
+        if (!attempt.canRecord) memo.recordable = false
+        remaining.map(f => attempt.readFailure.fold(f)(error => Finding(UnreadKeyCode, error.getMessage)))
+      case (finding, _) => Some(finding)
+    }.distinct
   }
 
   /** The unique keys of `plan`'s output, by column name. */
@@ -747,15 +774,27 @@ private[commands] final class UniqueKeys(
     memo.views.getOrElseUpdate(
       identifier, {
         def views = memo.published.getOrElse {
-          val listed = memo.read(MvCatalog.listReadOnly(spark)).getOrElse(Nil)
+          val listed = memo.read("list published materialized views")(MvCatalog.listReadOnly(spark)).getOrElse(Nil)
           memo.published = Some(listed)
           listed
         }
-        memo.read(MvCatalog.lookupPublishedRelation(spark, identifier, views, analyzed)).flatten
+        memo
+          .read(s"look up ${identifier.quotedString}") {
+            UniqueKeys.beforeLookupForTesting.value.foreach(_(identifier))
+            MvCatalog.lookupPublishedRelation(spark, identifier, views, analyzed)
+          }
+          .flatten
       }
     )
 
-  def keysOf(plan: LogicalPlan): Set[ExpressionSet] = Try(marked(plan).distinctKeys).getOrElse(Set.empty)
+  def keysOf(plan: LogicalPlan): Set[ExpressionSet] =
+    try marked(plan).distinctKeys
+    catch {
+      case scala.util.control.NonFatal(error) =>
+        memo.recordable = false
+        UniqueKeys.logger.warn("Cannot derive output unique keys; not recording an incomplete proof", error)
+        Set.empty
+    }
 
   /** The columns of `plan` whose value in a row `known` fixes: known columns, deterministic functions of fixed
     * columns that keep the equality those columns are fixed up to (see [[UniqueKeys.agreement]]), and every column of
@@ -866,18 +905,36 @@ private[commands] final class UniqueKeys(
       case alias: SubqueryAlias => alias.child
       case view: View           =>
         // Replacing a Spark view can change a key or a join's row bound without changing any tracked MV row.
-        if (!MvProjectionSource.isProjection(view)) memo.recordable = false
+        if (!MvProjectionSource.isProjection(view) || publishedView(view.desc.identifier).isEmpty)
+          memo.recordable = false
         if (view.isTempView) view.child
         else upstream(view.desc.identifier, view.output).fold(view.child)(withKeys(view.child, _))
       case relation: LogicalRelation =>
         relation.catalogTable
-          .flatMap(table =>
-            upstream(table.identifier, relation.output, Some(relation)).orElse(stub(table.properties, relation.output))
-          )
+          .flatMap { table =>
+            val keys = upstream(table.identifier, relation.output, Some(relation))
+            if (memo.views.get(table.identifier).flatten.isEmpty) relation match {
+              case DeltaTable(index: TahoeLogFileIndex) =>
+                val metadata = index.snapshotAtAnalysis.metadata
+                if (metadata.configuration.contains(MvCommandHelper.CreateRecoveryWatermarksMarker))
+                  memo.unregisteredGenerations += metadata.id
+              case _ =>
+            }
+            keys.orElse(stub(table.properties, relation.output))
+          }
           .fold[LogicalPlan](relation)(withKeys(relation, _))
       case relation: DataSourceV2Relation =>
         relation.identifier
-          .flatMap(id => upstream(TableIdentifier(id.name(), id.namespace().lastOption), relation.output))
+          .flatMap { id =>
+            val name = TableIdentifier(id.name(), id.namespace().lastOption)
+            val keys = upstream(name, relation.output)
+            if (
+              memo.views.get(name).flatten.isEmpty &&
+              relation.table.properties().containsKey(MvCommandHelper.CreateRecoveryWatermarksMarker)
+            )
+              memo.recordable = false
+            keys
+          }
           .orElse(stub(relation.table.properties().asScala.toMap, relation.output))
           .fold[LogicalPlan](relation)(withKeys(relation, _))
       case ref: CTERelationRef  => keyed(ref, cteKeys.getOrElse(ref.cteId, Nil).map(_.map(ref.output)))
@@ -1258,7 +1315,7 @@ private[commands] final class UniqueKeys(
       val proven = memo.proofs.remove(identifier).orElse {
         val plan = definition(meta)
         if (plan.isEmpty) memo.recordable = false
-        plan.flatMap(p => memo.read(TieOrder.outputKeys(spark, p, memo)))
+        plan.flatMap(p => memo.read(s"derive keys of ${identifier.quotedString}")(TieOrder.outputKeys(spark, p, memo)))
       }
       val declared = MvColumnContract.verifiedKey(meta.properties).toSeq
       if (proven.isEmpty && declared.isEmpty) None else Some(proven.getOrElse(Nil) ++ declared)
@@ -1336,8 +1393,10 @@ private[commands] final class UniqueKeys(
 
 private[commands] object UniqueKeys {
   // Combinations of branch keys a UNION ALL is checked for, and how deep a column's constants are traced.
-  private val MaxUnionKeys  = 16
-  private val MaxValueDepth = 64
+  private val logger                           = org.slf4j.LoggerFactory.getLogger(getClass)
+  private[commands] val beforeLookupForTesting = new scala.util.DynamicVariable[Option[TableIdentifier => Unit]](None)
+  private val MaxUnionKeys                     = 16
+  private val MaxValueDepth                    = 64
   // A VALUES list this wide is searched for keys of one column or all of them only.
   private val MaxLocalKeyColumns = 16
   // The keys of each side a join pairs into its own.
@@ -1360,13 +1419,58 @@ private[commands] object UniqueKeys {
     var published: Option[Seq[MvMetadata]] = None
     val bounds                             = new java.util.IdentityHashMap[LogicalPlan, Option[Long]]()
 
-    def read[A](body: => A): Option[A] = {
-      val result = Try(body).toOption
-      if (result.isEmpty) recordable = false
-      result
-    }
+    private var readError: Option[IllegalStateException] = None
 
-    val proofs = mutable.HashMap.empty[TableIdentifier, Seq[Seq[String]]]
+    def read[A](operation: => String)(body: => A): Option[A] =
+      try Some(body)
+      catch {
+        case scala.util.control.NonFatal(cause) =>
+          recordable = false
+          if (readError.isEmpty) {
+            val error =
+              new IllegalStateException(s"Cannot $operation while proving unique keys: ${cause.getMessage}", cause)
+            logger.warn(error.getMessage, cause)
+            readError = Some(error)
+          }
+          None
+      }
+
+    def readFailure: Option[IllegalStateException] = readError
+
+    val proofs       = mutable.HashMap.empty[TableIdentifier, Seq[Seq[String]]]
+    var allowRecords = true
+    var usedRecord   = false
+
+    def retryWithoutRecords(): Boolean =
+      if (!allowRecords || (!usedRecord && readError.isEmpty)) false
+      else {
+        allowRecords = false
+        if (readError.nonEmpty) {
+          // A failed read is not a stable catalog miss. Keep recordable false for this statement.
+          views.clear()
+          published = None
+          stored.clear()
+          analyzed.clear()
+          identities.clear()
+          unregisteredGenerations.clear()
+          readError = None
+        }
+        upstream.clear()
+        proofs.clear()
+        visiting.clear()
+        true
+      }
+
+    // A public projection's physical backing has a CREATE marker but no catalog row of its own.
+    // Only its registered owner's generation can account for that missing row.
+    val unregisteredGenerations = mutable.HashSet.empty[String]
+    def canRecord: Boolean = recordable && (unregisteredGenerations.isEmpty ||
+      unregisteredGenerations.subsetOf(
+        views.valuesIterator.flatten
+          .filter(m => identities.contains(m.name))
+          .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
+          .toSet
+      ))
 
     // Every view the checks read keys of, by the name its row is stored under, with the identity of that row; and
     // whether those rows are all the keys were proved from, so that CREATE can record them (see `recordedProperties`).
@@ -1376,7 +1480,11 @@ private[commands] object UniqueKeys {
 
     /** The identity of the row stored under `name` now. */
     def identityOf(spark: SparkSession, name: TableIdentifier): Option[String] =
-      stored.getOrElseUpdate(name, Try(MvCatalog.lookupStoredPublished(spark, name)).toOption.flatten.map(rowIdentity))
+      stored.getOrElseUpdate(
+        name,
+        read(s"read the stored identity of ${name.quotedString}")(MvCatalog.lookupStoredPublished(spark, name)).flatten
+          .map(rowIdentity)
+      )
   }
 
   /** Row property: the unique keys CREATE proved for the view's output, by output name, with the views they were
@@ -1417,7 +1525,7 @@ private[commands] object UniqueKeys {
     */
   def recordedProperties(spark: SparkSession, meta: MvMetadata, plan: LogicalPlan, memo: Memo): Map[String, String] =
     Try(TieOrder.outputKeys(spark, plan, memo = memo)).toOption
-      .filter(_ => memo.recordable)
+      .filter(_ => memo.canRecord)
       .fold(Map.empty[String, String]) { keys =>
         val root = json.createObjectNode()
         root.put("v", RecordedVersion)
@@ -1440,21 +1548,24 @@ private[commands] object UniqueKeys {
     * names. None for a view created before the record, whose keys are proved from its definition.
     */
   private def recorded(spark: SparkSession, meta: MvMetadata, memo: Memo): Option[Seq[Seq[String]]] =
-    meta.properties.get(RecordedKey).flatMap { encoded =>
-      Try {
-        val root = json.readTree(encoded)
-        require(root.get("v").asInt() == RecordedVersion && root.get("of").asText() == rowIdentity(meta))
-        val from = root.get("from").elements().asScala.toSeq.map { entry =>
-          TableIdentifier(entry.get(1).asText(), Some(entry.get(0).asText()).filter(_.nonEmpty)) -> entry
-            .get(2)
-            .asText()
-        }
-        require(from.forall { case (name, id) => memo.identityOf(spark, name).contains(id) })
-        val keys = root.get("keys").elements().asScala.toSeq.map(_.elements().asScala.toSeq.map(_.asText()))
-        memo.identities ++= from
-        keys
-      }.toOption
-    }
+    if (!memo.allowRecords) None
+    else
+      meta.properties.get(RecordedKey).flatMap { encoded =>
+        Try {
+          val root = json.readTree(encoded)
+          require(root.get("v").asInt() == RecordedVersion && root.get("of").asText() == rowIdentity(meta))
+          val from = root.get("from").elements().asScala.toSeq.map { entry =>
+            TableIdentifier(entry.get(1).asText(), Some(entry.get(0).asText()).filter(_.nonEmpty)) -> entry
+              .get(2)
+              .asText()
+          }
+          require(from.forall { case (name, id) => memo.identityOf(spark, name).contains(id) })
+          val keys = root.get("keys").elements().asScala.toSeq.map(_.elements().asScala.toSeq.map(_.asText()))
+          memo.usedRecord = true
+          memo.identities ++= from
+          keys
+        }.toOption
+      }
 
   // Stands in for a subtree as only its row bound, so a node's own maxRows rule reads it without the subtree's.
   private final case class Bounded(output: Seq[Attribute], override val maxRows: Option[Long]) extends LeafNode

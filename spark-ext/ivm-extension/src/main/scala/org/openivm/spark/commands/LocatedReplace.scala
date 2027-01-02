@@ -27,6 +27,7 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRela
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.functions.{array, col, count, explode, lit}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.openivm.spark.common.SnapshotFacts
 
 /** Replaces stored rows whose positions a refresh already knows.
   *
@@ -218,7 +219,7 @@ private[commands] object LocatedReplace extends PredicateHelper {
     val log   = DeltaLog.forTable(spark, new Path(path))
     val head  = log.update()
     if (
-      version.exists(_ != head.version) || head.transactions.get(token.appId).exists(_ >= token.version) ||
+      version.exists(_ != head.version) || SnapshotFacts.transaction(head, token.appId).exists(_ >= token.version) ||
       !useVectors(head, spark) || head.metadata.schema.map(f => f.name -> f.dataType) != keys.schema
         .map(f => f.name -> f.dataType)
     ) return false
