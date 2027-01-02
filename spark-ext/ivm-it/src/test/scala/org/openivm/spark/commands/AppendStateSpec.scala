@@ -78,6 +78,58 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
     finally spark.conf.unset(FeatureGate.AppendStateEnabledKey)
   }
 
+  it("keeps a rank-one winner including its tombstone on ordinary append cuts") {
+    val src       = "apst_ordinary_src"
+    val view      = "apst_ordinary_mv"
+    val published = "apst_ordinary_public"
+    sql(s"CREATE TABLE $src (id STRING, seq BIGINT, event BIGINT, deleted BOOLEAN, payload DOUBLE) USING DELTA")
+    sql(
+      s"INSERT INTO $src SELECT ' A ', id, id, false, CAST(id AS DOUBLE) FROM range(4096)"
+    )
+    def query(table: String): String =
+      s"""SELECT k,seq,event,deleted,payload,payload_bits FROM (
+         |  SELECT *, ROW_NUMBER() OVER (
+         |    PARTITION BY k ORDER BY seq DESC NULLS LAST, deleted DESC, event DESC, payload_bits ASC) AS rn
+         |  FROM (SELECT lower(trim(id)) AS k, seq, event, deleted, payload,
+         |    openivm_raw_float_bits(payload) AS payload_bits FROM $table) input
+         |) ranked WHERE rn = 1""".stripMargin
+    create(view, query(s"$src WITH ('changeFeedMode'='log')"))
+    val expected = query(src)
+    create(published, s"SELECT k,payload FROM $view WHERE NOT deleted")
+    def assertPublished(): Unit = {
+      refresh(published)
+      assertMvCorrect(published, s"SELECT k,payload FROM ($expected) winners WHERE NOT deleted")
+    }
+    assertMvCorrect(view, expected)
+
+    sql(s"INSERT INTO $src VALUES ('a', 4097, 7, true, NULL), ('b', NULL, 8, false, -0.0D)")
+    val initial = mvDataVersion(view)
+    val measured = rowsRead { appendState(refresh(view)) shouldBe "ranked" }
+    measured should be < 1024L
+    assertMvCorrect(view, expected)
+    sql(s"SELECT openivm_raw_float_bits(payload) FROM $view WHERE k = 'b'").head().getLong(0) shouldBe Long.MinValue
+    changesSince(view, initial) shouldBe 3L
+    assertPublished()
+
+    val before = mvDataVersion(view)
+    sql(s"INSERT INTO $src VALUES ('a', 4096, 9, false, 1D), ('b', NULL, 8, false, -0.0D)")
+    appendState(refresh(view)) shouldBe "ranked"
+    assertMvCorrect(view, expected)
+    changesSince(view, before) shouldBe 0L
+
+    val priorPublic = mvDataVersion(published)
+    sql(s"INSERT INTO $src VALUES ('b', NULL, 10, false, -0.0D)")
+    appendState(refresh(view)) shouldBe "ranked"
+    assertMvCorrect(view, expected)
+    assertPublished()
+    mvDataVersion(published) shouldBe priorPublic
+
+    sql(s"DELETE FROM $src WHERE deleted")
+    appendState(refresh(view)) should not be "ranked"
+    assertMvCorrect(view, expected)
+    assertPublished()
+  }
+
   for (ranked <- Seq(false, true)) {
     val kind = if (ranked) "ranked" else "grouped"
     it(s"keeps unpartitioned $kind reads flat across dense appends") {
