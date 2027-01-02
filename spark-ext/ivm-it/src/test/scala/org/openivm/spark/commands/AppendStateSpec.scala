@@ -103,7 +103,7 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
     assertMvCorrect(view, expected)
 
     sql(s"INSERT INTO $src VALUES ('a', 4097, 7, true, NULL), ('b', NULL, 8, false, -0.0D)")
-    val initial = mvDataVersion(view)
+    val initial  = mvDataVersion(view)
     val measured = rowsRead { appendState(refresh(view)) shouldBe "ranked" }
     measured should be < 1024L
     assertMvCorrect(view, expected)
