@@ -141,8 +141,8 @@ private[commands] object PublishedChanges {
       if (explicitCdf) txn.writeFiles(data) else PublishedTable.write(txn, data)
     val net = NetProjection.cacheWithAdaptivePartitioning(NetProjection.consolidated(signed))
     try {
+      val sign = col(SignColumn)
       val stats = observed("publish_read") {
-        val sign = col(SignColumn)
         net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
       }
       if (stats.isNullAt(0)) Nil
