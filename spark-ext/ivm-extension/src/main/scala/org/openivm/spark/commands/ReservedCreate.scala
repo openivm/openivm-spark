@@ -21,7 +21,7 @@ import org.apache.spark.sql.delta.commands.WriteIntoDelta
 import org.apache.spark.sql.delta.skipping.clustering.ClusteredTableUtils
 import org.apache.spark.sql.delta.skipping.clustering.temp.ClusterBySpec
 import org.apache.spark.sql.types.StructType
-import org.openivm.spark.common.{FeatureGate, LakehouseRoots, RewriteLineage}
+import org.openivm.spark.common.{FeatureGate, LakehouseRoots, MvCatalog, MvMetadata, RewriteLineage}
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableMetadata}
 
@@ -164,8 +164,10 @@ private[commands] object ReservedCreate {
     val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
     if (fs.exists(marker))
       require(
-        allowRetry && matches(spark, marker, binding.getBytes(UTF_8)) && retryable(spark, path),
-        "Reserved CREATE does not match an unfinished precommit declaration"
+        (allowRetry || emptyTarget(spark, new Path(path))) &&
+          matches(spark, marker, binding.getBytes(UTF_8)) && retryable(spark, path),
+        "Reserved CREATE does not match an unfinished precommit declaration. " +
+          "Retry the original definition; an empty location alone does not prove its writer has stopped."
       )
     else require(emptyTarget(spark, new Path(path)), "Reserved CREATE requires an empty target")
   }
@@ -349,10 +351,56 @@ private[commands] object ReservedCreate {
     retire(spark, path, token)
   }
 
+  def retirePublished(spark: SparkSession, meta: MvMetadata, head: Snapshot): Unit =
+    head.metadata.configuration.get(CreateCommitReceipt.TokenKey).foreach { token =>
+      val path   = meta.location
+      val marker = pending(spark, path)
+      val intent = receipt(spark, path, token)
+      val files  = filesPath(intent)
+      val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
+      if (fs.exists(marker) || fs.exists(files) || fs.exists(intent)) {
+        val first = head.deltaLog.getChanges(0L, failOnDataLoss = true).take(1).toList
+        val metadata = first.collect { case (0L, actions) =>
+          actions.collect { case m: Metadata => m }
+        }.flatten
+        require(
+          metadata.size == 1 && metadata.head.id == head.metadata.id &&
+            metadata.head.configuration.get(CreateCommitReceipt.TokenKey).contains(token),
+          "Missing original registered CREATE generation; keeping its reservation"
+        )
+        val binding = metadata.head.configuration.getOrElse(
+          Key,
+          throw new IllegalStateException("Missing original registered CREATE binding; keeping its reservation")
+        )
+        val transactions = first.head._2.collect { case info: CommitInfo => info.txnId }.flatten
+        require(transactions.size == 1, "Missing original registered CREATE transaction; keeping its reservation")
+        val witness = metadata.head.configuration.get(StreamingDependencyWitness.CreateKey).map { nonce =>
+          val declaration = MvCommandHelper.materializedCreateBinding(
+            meta.name,
+            meta.querySql,
+            MvCatalog.mvIdentity(meta),
+            meta.properties(StreamingDependencyWitness.SourcesKey)
+          )
+          RewriteLineage.sha256Utf8(s"$declaration\n$nonce")
+        }
+        require(
+          (!fs.exists(intent) || matches(
+            spark,
+            intent,
+            seal(spark, binding, head.metadata.id, token, transactions.head, witness)
+          )) &&
+            (!fs.exists(marker) || matches(spark, marker, binding.getBytes(UTF_8))) &&
+            (!fs.exists(files) || matches(spark, files, filesDigest(first.head._2))),
+          "Registered CREATE reservation changed before DROP"
+        )
+        retire(spark, path, token)
+      }
+    }
+
   def retire(spark: SparkSession, path: String, token: String): Unit = {
     val file = receipt(spark, path, token)
     val fs   = file.getFileSystem(spark.sessionState.newHadoopConf())
-    Seq(pending(spark, path), filesPath(file), file).foreach { entry =>
+    Seq(filesPath(file), file, pending(spark, path)).foreach { entry =>
       if (fs.exists(entry) && !fs.delete(entry, false))
         throw new java.io.IOException(s"Cannot retire CREATE reservation at $entry")
     }
