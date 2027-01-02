@@ -533,6 +533,10 @@ object OpenIvmRocksDBRegistry {
   // commit token is unchanged.
   private val committedReads = new ConcurrentHashMap[(String, String), CachedRead]()
 
+  // Held by the one thread that derives a value the cache lacks; the others wait for it instead of opening the store
+  // again. Two values can share a lock, so a thread takes one only under the store's barrier and never two at once.
+  private val committedReadLocks = Array.fill(1024)(new ReentrantLock())
+
   private def liveHandle(canonicalPath: String): Option[OpenIvmRocksDB] =
     Option(entries.get(canonicalPath)).flatMap(_.live).filter(db => !db.conf.multiProcess && !db.isClosed)
 
@@ -582,20 +586,34 @@ object OpenIvmRocksDBRegistry {
           case None =>
             val token = OpenIvmRocksDB.commitToken(canonicalPath)
             val key   = cacheKey.map(canonicalPath -> _)
-            val cached = for {
+            def cached: Option[A] = for {
               k <- key
               t <- token
               c <- Option(committedReads.get(k)) if c.token == t
             } yield c.value.asInstanceOf[A]
-            if (cached.isDefined) result = Some(cached)
+            def readStore(): OpenIvmRocksDB.CommittedRead[A] = {
+              val read = OpenIvmRocksDB.readCommitted(canonicalPath, families)(body)
+              read match {
+                case OpenIvmRocksDB.CommittedRead.Read(value) =>
+                  for (k <- key; t <- token) committedReads.put(k, CachedRead(t, value))
+                case _ =>
+              }
+              read
+            }
+            val known = cached
+            if (known.isDefined) result = Some(known)
             else
               try {
                 OpenIvmStateBarrier.withDbOperation(canonicalPath) {
-                  OpenIvmRocksDB.readCommitted(canonicalPath, families)(body)
+                  key.filter(_ => token.isDefined).fold(readStore()) { k =>
+                    val lock = committedReadLocks(Math.floorMod(k.hashCode, committedReadLocks.length))
+                    // A reader that outlasts the wait doesn't fail this read, which then opens the store itself.
+                    val held = lock.tryLock(math.max(deadline - System.nanoTime(), 0L), TimeUnit.NANOSECONDS)
+                    try cached.fold(readStore())(OpenIvmRocksDB.CommittedRead.Read(_))
+                    finally if (held) lock.unlock()
+                  }
                 } match {
-                  case OpenIvmRocksDB.CommittedRead.Read(value) =>
-                    for (k <- key; t <- token) committedReads.put(k, CachedRead(t, value))
-                    result = Some(Some(value))
+                  case OpenIvmRocksDB.CommittedRead.Read(value) => result = Some(Some(value))
                   case OpenIvmRocksDB.CommittedRead.Absent =>
                     key.foreach(committedReads.remove)
                     result = Some(None)
