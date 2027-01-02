@@ -26,6 +26,7 @@ class EmptyTextPartitionsCdfSpec extends IvmParitySpecBase("empty-text-partition
       s"SELECT COUNT(*) AS n, k FROM (SELECT k FROM ${p}_s UNION ALL SELECT k FROM ${p}_s WHERE v > 15) u GROUP BY k"
     ),
     "filtered group"    -> (p => s"SELECT COUNT(*) AS n, SUM(v) AS total, k FROM ${p}_s GROUP BY k HAVING COUNT(*) > 0"),
+    "group partitioned by its smallest text" -> (p => s"SELECT COUNT(*) AS n, j, MIN(k) AS k FROM ${p}_s GROUP BY j"),
     "joined projection" -> (p => s"SELECT s.id, s.v, d.label, s.k FROM ${p}_s s LEFT JOIN ${p}_d d ON s.j = d.j"),
     "latest row" -> (p =>
       s"SELECT id, v, k FROM (SELECT id, v, k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC, id DESC) AS rn " +
@@ -90,6 +91,23 @@ class EmptyTextPartitionsCdfSpec extends IvmParitySpecBase("empty-text-partition
         exact()
       }
     }
+  }
+
+  it("refuses an empty text partition key in a calendar set that only adds new rows") {
+    val arms = Seq("etps_a", "etps_b").map { feed =>
+      sql(s"CREATE TABLE $feed (k STRING, d DATE) USING DELTA")
+      sql(s"INSERT INTO $feed VALUES ('k', current_date())")
+      sql(s"CREATE MATERIALIZED VIEW ${feed}_stage REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM $feed")
+      s"SELECT k FROM ${feed}_stage WHERE d <= current_date()"
+    }
+    val query =
+      s"WITH members AS (${arms.mkString(" UNION ")}) SELECT 'x' AS t, k FROM members UNION ALL SELECT 'y' AS t, 'z' AS k"
+    sql(s"CREATE MATERIALIZED VIEW etps_mv PARTITIONED BY (k) REFRESH POLICY AUTO AS $query")
+    val id = spark.sessionState.sqlParser.parseTableIdentifier("etps_mv")
+    MvCatalog.lookup(spark, id).get.properties.contains(RollingSetAppend.Property) shouldBe true
+    sql("INSERT INTO etps_a VALUES ('', current_date())")
+    refreshMv("etps_a_stage")
+    refused("etps_mv")
   }
 
   it("writes the unchanged rows of a MERGE where Delta has no fast copy") {

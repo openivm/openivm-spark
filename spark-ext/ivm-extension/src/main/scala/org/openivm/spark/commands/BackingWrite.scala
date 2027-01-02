@@ -110,10 +110,14 @@ private[spark] object BackingWrite {
     view.fold(body) { meta =>
       val previous = active.get()
       def repaired = EmptyTextPartitions.repaired(
+        spark,
         StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed,
         meta.refreshType,
         clocked = meta.properties.contains(ClockedCdf.Property),
-        subscribed = meta.properties.contains(DeltaSourcePolicy.Property)
+        subscribed = meta.properties.contains(DeltaSourcePolicy.Property),
+        EmptyTextPartitions.columns(
+          DeltaLog.forTable(spark, new Path(meta.location)).unsafeVolatileSnapshot.metadata.partitionSchema
+        )
       )
       active.set(
         new Layout(

@@ -1,9 +1,17 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.{AnalysisException, DataFrame}
+import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, ExprId}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, LeafNode, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  Distinct,
+  LeafNode,
+  LogicalPlan,
+  Project,
+  SubqueryAlias
+}
 import org.apache.spark.sql.functions.{lit, octet_length, raise_error, when}
 import org.apache.spark.sql.types.{StringType, StructType}
 import org.openivm.spark.common.RefreshTypeCode
@@ -18,22 +26,51 @@ private[commands] object EmptyTextPartitions {
   def columns(partitions: StructType): Seq[String] =
     partitions.fields.toSeq.filter(_.dataType.isInstanceOf[StringType]).map(_.name)
 
-  /** Whether a refresh of the view `query` defines replaces the stored rows of an empty key and of NULL together, or
-    * refuses itself.
+  /** Whether a refresh of the view `query` defines, partitioned by the text columns `keys`, replaces the stored rows of
+    * an empty key and of NULL together, or refuses itself.
     */
-  def repaired(query: LogicalPlan, refreshType: Int, clocked: Boolean, subscribed: Boolean): Boolean = {
-    def grouped(plan: LogicalPlan): Boolean = plan match {
-      case Project(_, child)          => grouped(child)
-      case _: Aggregate | _: Distinct => true
-      case _                          => false
+  def repaired(
+      spark: SparkSession,
+      query: LogicalPlan,
+      refreshType: Int,
+      clocked: Boolean,
+      subscribed: Boolean,
+      keys: => Seq[String]
+  ): Boolean = {
+    // Only a group key: the stored value of an aggregate such as MIN can be an operand of the next refresh.
+    def grouped(plan: LogicalPlan, ids: Seq[ExprId]): Boolean = plan match {
+      case Project(list, child) =>
+        val inner = ids.flatMap(id => list.find(_.exprId == id)).collect {
+          case a: Attribute           => a.exprId
+          case Alias(a: Attribute, _) => a.exprId
+        }
+        inner.size == ids.size && grouped(child, inner)
+      case SubqueryAlias(_, child) => grouped(child, ids)
+      case a: Aggregate =>
+        ids.forall { id =>
+          a.aggregateExpressions.find(_.exprId == id).exists {
+            case Alias(value, _) => a.groupingExpressions.exists(_.semanticEquals(value))
+            case value           => a.groupingExpressions.exists(_.semanticEquals(value))
+          }
+        }
+      case _: Distinct => true
+      case _           => false
+    }
+    def partitions = {
+      val ids = keys.flatMap(key => query.output.find(_.name.equalsIgnoreCase(key))).map(_.exprId)
+      if (ids.size == keys.size) Some(ids) else None
     }
     val plan        = EliminateSubqueryAliases(InlineCTE(alwaysInline = true)(query))
     def single      = plan.collectWithSubqueries { case leaf: LeafNode => leaf }.size == 1
     refreshType match {
-      case RefreshTypeCode.FullRefresh | RefreshTypeCode.Static            => true
-      case RefreshTypeCode.SimpleProjection                                => single && (!clocked || subscribed)
-      case RefreshTypeCode.AggregateGroup | RefreshTypeCode.GroupRecompute => single && !clocked && grouped(plan)
-      case _                                                               => false
+      case RefreshTypeCode.Static => true
+      // These keep their rows where their inputs only grew.
+      case RefreshTypeCode.FullRefresh =>
+        !RollingSetAppend.candidate(spark, query) && !RangeAggregateState.candidate(query)
+      case RefreshTypeCode.SimpleProjection => single && (!clocked || subscribed)
+      case RefreshTypeCode.AggregateGroup | RefreshTypeCode.GroupRecompute =>
+        single && !clocked && partitions.exists(grouped(plan, _))
+      case _ => false
     }
   }
 

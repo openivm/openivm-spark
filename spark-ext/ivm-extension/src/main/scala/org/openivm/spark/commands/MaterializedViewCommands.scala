@@ -6734,15 +6734,14 @@ case class CreateMaterializedViewCommand(
     // Persist internal metadata alongside any user-provided properties.
     val backingKeys = PublishedTable.backingClusterKeys(properties, publicOutputs)
     // The text partition columns in which the view may store no empty key (#819).
-    lazy val refusedKeys =
-      if (
-        partitionColumns.isEmpty ||
-        EmptyTextPartitions.repaired(analyzed, effectiveRefreshType, clocked.isDefined, sourceRules.nonEmpty)
-      ) Nil
-      else
-        EmptyTextPartitions
-          .columns(physicalInitialPlan.schema)
-          .filter(column => partitionColumns.exists(_.equalsIgnoreCase(column)))
+    lazy val refusedKeys = {
+      val keys = EmptyTextPartitions
+        .columns(physicalInitialPlan.schema)
+        .filter(column => partitionColumns.exists(_.equalsIgnoreCase(column)))
+      def repaired = EmptyTextPartitions
+        .repaired(spark, analyzed, effectiveRefreshType, clocked.isDefined, sourceRules.nonEmpty, keys)
+      if (keys.isEmpty || repaired) Nil else keys
+    }
     def refusingEmptyKeys(rows: DataFrame): DataFrame =
       if (refusedKeys.isEmpty) rows else EmptyTextPartitions.refusing(rows, refusedKeys, sqlIdent(name))
     val baseProps   = if (forceFull) Map.empty[String, String] else Map("_ivm_group_keys" -> groupKeys.mkString(","))
