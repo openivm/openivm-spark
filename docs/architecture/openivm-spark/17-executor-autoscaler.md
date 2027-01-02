@@ -87,6 +87,10 @@ either, set `historyUri`, or nothing is predicted.
 
 ## What to know
 
+- **Fewer executors hold more shuffle files each.** Check that their disks have
+  room before you allow a large `slowdown`. Spark 4.1 can delete a statement's
+  files as soon as it ends, with
+  `spark.sql.classic.shuffleDependency.fileCleanup.enabled=true`.
 - **Don't shorten `spark.dynamicAllocation.cachedExecutorIdleTimeout` or
   `spark.dynamicAllocation.shuffleTracking.timeout`.** A refresh keeps its changed
   rows in blocks that can't be computed again, and fails if they are lost.
