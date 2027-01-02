@@ -739,7 +739,7 @@ private[commands] object ClockedCdf {
                 LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()))
               )
             else if (cancelling(batch.baseTable)) {
-              val columns = projected(source).fieldNames.toSeq
+              val columns  = projected(source).fieldNames.toSeq
               val multiple = batches.count(b => !unread.contains(b.baseTable)) > 1
               // Range state folds each net feed once without testing emptiness. Only aged feeds need detaching.
               if (multiple && (!usesRanges || aged.contains(batch))) probeImages(feed, columns, profile, staging)

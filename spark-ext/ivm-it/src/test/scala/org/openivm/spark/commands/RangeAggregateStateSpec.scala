@@ -172,7 +172,7 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
     check()
     val updated = meta
     assert(updated.properties(RangeAggregateState.Property) != maintained.properties(RangeAggregateState.Property))
-    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.split('.').last == view)
+    val steps  = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.split('.').last == view)
     val netted = steps.find(r => r.stepName == "change_images_netted" && r.detail == "inputs=2")
     assert(netted.nonEmpty)
     val probes = Set("clocked_probe_reused", "clocked_probe_staged")
