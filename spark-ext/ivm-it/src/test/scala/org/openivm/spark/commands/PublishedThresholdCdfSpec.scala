@@ -7,9 +7,9 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class PublishedThresholdCdfSpec extends IvmParitySpecBase("published-threshold") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    "spark.databricks.delta.stats.collect"                    -> "true",
+    "spark.databricks.delta.stats.collect"                   -> "true",
     DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX.key -> "true",
-    DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS.key     -> "true"
+    DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS.key   -> "true"
   )
 
   Seq(4, 6).foreach { removed =>
