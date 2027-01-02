@@ -1345,22 +1345,24 @@ private[commands] object ClockWindow extends PredicateHelper {
         scala.util.Left("the session time zone is not the view's")
       else
         admission.delta.flatMap { shape =>
-          try ClockDelta.region(input.spark, shape, from, micros, input)
+          try ClockDelta.region(input.spark, shape, from, micros, input, quickLoad(input).nonEmpty)
           catch {
             case NonFatal(failure) => scala.util.Left(s"the region failed (${failure.getClass.getSimpleName})")
           }
         }
     }
 
+    private def quickLoad(input: ClockedCdf.Inputs): Option[Long] =
+      RepairLimit.loadMs(input.spark, input.meta).filter(_ < FeatureGate.maintainedReadsMinLoadMs(input.spark))
+
     // Bringing each state to the cut takes several Spark jobs, more than reading the inputs takes in a view that loads
     // quickly. CREATE's load read them without any state.
     private def loadsQuickly(input: ClockedCdf.Inputs): Boolean = {
-      val limit = FeatureGate.maintainedReadsMinLoadMs(input.spark)
-      val load = RepairLimit.loadMs(input.spark, input.meta).filter { ms =>
-        ms < limit && !input.meta.properties.contains(DeltaSourcePolicy.Property) &&
+      val load = quickLoad(input).filter { _ =>
+        !input.meta.properties.contains(DeltaSourcePolicy.Property) &&
         !input.policies.valuesIterator.exists(_.skip) && !admission.maintained.exists(_.joinedRank)
       }
-      load.foreach(ms => input.profile.appendStep("maintained_reads_bypassed", s"load_ms=$ms;min_load_ms=$limit", 0L))
+      load.foreach(ms => input.profile.appendStep("maintained_reads_bypassed", s"load_ms=$ms", 0L))
       load.nonEmpty
     }
 

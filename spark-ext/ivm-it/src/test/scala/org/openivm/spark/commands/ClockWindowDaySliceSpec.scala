@@ -419,4 +419,37 @@ class ClockWindowDaySliceSpec extends IvmParitySpecBase("clock-window-day-slice"
     created("cwds_h_mv", view, expected)
     whole(refreshed("cwds_h_mv", expected, hours(2))) should include("off the row-local spine")
   }
+
+  it("recomputes a view that loads quickly without reading changes that leave no region") {
+    sql("CREATE TABLE cwds_q_days (k STRING, d DATE, edition STRING, n INT) USING DELTA")
+    sql("CREATE TABLE cwds_q_names (k STRING, name STRING) USING DELTA")
+    sql(
+      "INSERT INTO cwds_q_days SELECT concat('k', id % 5), DATE'2026-03-01' + CAST(id % 9 AS INT), " +
+        "IF(id % 3 = 0, NULL, concat('e', id % 2)), CAST(id AS INT) FROM range(90)"
+    )
+    sql("INSERT INTO cwds_q_names SELECT concat('k', id), concat('N', id) FROM range(5)")
+    val query =
+      """SELECT d.k, d.d, n.name, MAX(d.latest) AS latest, MAX(d.n) AS n FROM (
+        |  SELECT k, d, n, LAST_VALUE(edition, TRUE) OVER (PARTITION BY k ORDER BY d, STRUCT(*)
+        |    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS latest
+        |  FROM cwds_q_days WHERE d >= DATE_SUB(CAST(current_timestamp() AS DATE), 7)
+        |) d LEFT JOIN cwds_q_names n ON d.k = n.k GROUP BY d.k, d.d, n.name""".stripMargin
+    created("cwds_q_mv", query, query)
+    def change(day: Int): Unit = {
+      sql(s"INSERT INTO cwds_q_days VALUES ('k1', DATE'2026-03-$day', 'new', $day), (NULL, DATE'2026-03-09', NULL, 1)")
+      sql(s"DELETE FROM cwds_q_days WHERE n = $day AND k <> 'k1'")
+    }
+    val limit = FeatureGate.MaintainedReadsMinLoadMsKey
+    try {
+      change(10)
+      whole(refreshed("cwds_q_mv", query, hours(2))) should include("cwds_q_days changed and is read off")
+      spark.conf.set(limit, "3600000")
+      change(11)
+      whole(refreshed("cwds_q_mv", query, hours(3))) should include("cwds_q_days may have changed and is read off")
+      // A commit that keeps every row is no change.
+      sql("OPTIMIZE cwds_q_days")
+      refreshed("cwds_q_mv", query, hours(4))
+        .getOrElse("clock_window_region_skipped", "") should not include "may have"
+    } finally spark.conf.set(limit, "0")
+  }
 }
