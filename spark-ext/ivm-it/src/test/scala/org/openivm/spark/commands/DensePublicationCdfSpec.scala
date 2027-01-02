@@ -88,7 +88,7 @@ class DensePublicationCdfSpec extends IvmParitySpecBase("dense-publication") wit
     val query    = s"SELECT k,v FROM $source"
     sql(
       s"CREATE TABLE $source USING DELTA AS " +
-        "SELECT CAST(id AS INT) AS id, CAST(id % 50 AS INT) AS k, 0 AS v FROM range(100)"
+        "SELECT CAST(id AS INT) AS id, CAST(id % 50 AS INT) AS k, 0 AS v FROM range(0,100,1,1)"
     )
     sql(
       s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES (" +
