@@ -355,6 +355,23 @@ private[commands] object UnpublishedRefreshDriver {
           recoverParent(start)
           consumeChild()
           quietAndNext(start)
+        case "source-cut-restored" =>
+          val source = DeltaLog.forTable(spark, TableIdentifier(labels))
+          val version = source.update().version
+          val commit = new HadoopPath(source.logPath, f"$version%020d.json")
+          require(version > 0L, s"No source commit to roll back: $version")
+          require(commit.getFileSystem(spark.sessionState.newHadoopConf()).delete(commit, false))
+          DeltaLog.clearCache()
+          require(DeltaTableVersion.requireLatest(spark, labels) == version - 1L)
+          for (_ <- 1 to 2) {
+            val retry = refresh(parent)
+            require(
+              refused(retry, "source cut") && refused(retry, labels) && refused(retry, s"version $version"),
+              s"Missing source-cut recovery guidance: $retry"
+            )
+            require(!refused(retry, "skipped"), s"An ordinary source was described as skip-listed: $retry")
+            require(state() == start, s"A refused recovery advanced state: ${state()} vs $start")
+          }
         case "child-first" =>
           refuseChild(start)
           recoverParent(start)
@@ -702,6 +719,10 @@ class UnpublishedRefreshCdfRecoverySpec extends UnpublishedRefreshCrashBase {
 
 class UnpublishedRefreshLogJoinSpec extends UnpublishedRefreshCrashBase {
   protected val prefix = "urlj"
+
+  it("names an unavailable source cut without claiming ordinary inputs skipped rows") {
+    crashAndRecover("cdf", "k1", "strict", sync = true, "source-cut-restored", logInput = "table")
+  }
 
   Seq("table", "path").foreach { input =>
     it(s"publishes a STRICT join append from a $input source without change feed after losing local state") {
