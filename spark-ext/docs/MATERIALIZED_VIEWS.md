@@ -4875,6 +4875,22 @@ partition the per-column scope reaches again.
 
 ## Refresh timing
 
+`acquire_locks` is the historical acquisition envelope, not just mutex waiting.
+With `spark.openivm.profile.refresh=true`, successful refresh acquisitions also
+record separate `lock_*` intervals. `lock_dependency_resolution`,
+`lock_downstream_resolution` and `lock_owner_resolution` precede
+`lock_mutex_wait`; `lock_group_commit` measures admission after the mutex.
+`lock_catalog_lookup`, `lock_registration_check`, `lock_publication_check`,
+`lock_dependency_check` and `lock_witness_check` separate the checks under it.
+`lock_state_admission` includes state restoration, writer admission and barrier
+acquisition, and precedes `lock_guard_check`,
+`lock_upstream_identity_check` and `lock_streaming_check`.
+
+These acquisition subphases do not overlap one another. Compare their sum with
+`acquire_locks` to find its remaining overhead; do not add that sum to the
+enclosing acquisition interval. Their details include monotonic starts,
+durations and status. Timing does not change the locks, source cuts or check order.
+
 Plain-table publishers record `publish` around the complete publication, including
 receipt validation and catalog work. Its `publish_read`, `publish_write` and
 `publish_commit` intervals cover net-change materialization and row location,
