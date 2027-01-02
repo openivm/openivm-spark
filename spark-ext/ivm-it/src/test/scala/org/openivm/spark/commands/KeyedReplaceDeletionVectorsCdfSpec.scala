@@ -1,9 +1,12 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.{AnalysisException, DataFrame}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 
 /** A keyed replace keeps deletion vectors, even for a changed key that is NULL in every column. Turning them off for
   * every nullable key made Delta copy each file a repair touched: a view's whole file for the keys of 10 dimension rows.
@@ -98,5 +101,46 @@ class KeyedReplaceDeletionVectorsCdfSpec extends IvmParitySpecBase("keyed-replac
       second("numTargetRowsDeleted") shouldBe 201L
     }
     assertMvCorrect(name, s"SELECT g, d, v + IF($changed, 2, 0) AS v FROM ($stored) UNION ALL SELECT NULL, NULL, -1")
+  }
+
+  it("releases its private repair views after a planning failure while an unrelated cache is loading") {
+    spark.sql("CREATE TABLE krdv_busy (k INT, v INT) USING DELTA")
+    val keys    = spark.sql("SELECT 1 AS k")
+    val rows    = spark.sql("SELECT 1 AS k, 2 AS absent_column")
+    val cached  = spark.range(8).toDF("krdv_cached_id").cache()
+    val entered = new CountDownLatch(1)
+    val resume  = new CountDownLatch(1)
+    val workers = Executors.newFixedThreadPool(2)
+    try {
+      val builder = cached.queryExecution.withCachedData.collectFirst { case relation: InMemoryRelation =>
+        relation.cacheBuilder
+      }.get
+      builder.cachedColumnBuffers
+      val loading = workers.submit(new Runnable {
+        override def run(): Unit = builder.synchronized {
+          entered.countDown()
+          require(resume.await(30, TimeUnit.SECONDS), "cache builder was not released")
+        }
+      })
+      entered.await(10, TimeUnit.SECONDS) shouldBe true
+      workers
+        .submit(new Runnable {
+          override def run(): Unit = {
+            intercept[AnalysisException] {
+              CommandLocalState.withDmlBypass(WindowActiveKeys.replaceKeys("krdv_busy", keys, rows))
+            }
+            ()
+          }
+        })
+        .get(3, TimeUnit.SECONDS)
+      spark.sessionState.catalog.listLocalTempViews("openivm_keys_*") shouldBe empty
+      spark.sessionState.catalog.listLocalTempViews("openivm_rows_*") shouldBe empty
+      loading.isDone shouldBe false
+    } finally {
+      resume.countDown()
+      workers.shutdown()
+      workers.awaitTermination(30, TimeUnit.SECONDS)
+      cached.unpersist()
+    }
   }
 }

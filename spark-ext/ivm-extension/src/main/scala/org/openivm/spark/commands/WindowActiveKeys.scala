@@ -45,7 +45,7 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, max, min, sum}
 import org.apache.spark.sql.types.{StructType, TimestampNTZType, TimestampType}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.{CdfChangePropagation, MvProjectionSource, StagingDeltaView}
+import org.openivm.spark.common.{CdfChangePropagation, MvProjectionSource, StagingDeltaView, TempViewSql}
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 import scala.collection.mutable
@@ -988,8 +988,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         }
       }
     } finally {
-      spark.catalog.dropTempView(current)
-      spark.catalog.dropTempView(affected)
+      TempViewSql.dropPrivateView(spark, current)
+      TempViewSql.dropPrivateView(spark, affected)
     }
   }
 
