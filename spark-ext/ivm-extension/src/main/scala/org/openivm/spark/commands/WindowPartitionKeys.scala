@@ -4672,8 +4672,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     def wholeView: DataFrame = rows(root)
 
     def uniqueOwners(keys: DataFrame): Boolean = {
-      val names = keys.columns.toSet
-      WindowRankOne.uniqueOn(root, root.output.filter(a => names(a.name)), allowNested = true)
+      val names    = keys.columns.toSet
+      val unsorted = root.transformDown { case s: Sort if !s.global => s.child }
+      WindowRankOne.uniqueOn(unsorted, unsorted.output.filter(a => names(a.name)), allowNested = true)
     }
 
     def scoped(
@@ -5215,6 +5216,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         ordinal,
         profile,
         lookupInserts = lookupInserts,
+        digestInserts = retracting.isEmpty && layouts.isEmpty && aged.isEmpty &&
+          query.exists(_.expressions.exists(_.exists {
+            case _: Sha2 | _: Md5 => true
+            case _                => false
+          })),
         leadingPredicate = leadingPredicate
       )(replace)
     }
@@ -5228,6 +5234,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       profile: RefreshProfile,
       groupedOwner: Option[String] = None,
       lookupInserts: Boolean = false,
+      digestInserts: Boolean = false,
       leadingPredicate: DataFrame => Option[String] = _ => None
   )(replace: Replace): Unit = {
     val spark = planner.spark
@@ -5535,6 +5542,23 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         profile.appendStep(
           "window_execution_scope",
           s"scope=affected_partitions;changed_tuples=${net.size};selected_rows=${fresh.size}",
+          0L
+        )
+        return
+      }
+      // Matching counts only nominate this shortcut. Even a new day can share a digest with an old
+      // winner, so prove disjointness on the complete null-safe owner keys at the pinned target.
+      if (
+        window && digestInserts && traced.nonEmpty && ordinal.isEmpty && planner.extrema.isEmpty &&
+        added.isEmpty && current.size > 0L && keys.columns.toSeq == fields &&
+        keyCount(keys.queryExecution.analyzed).forall(_ == current.size) && planner.uniqueOwners(keys) &&
+        located.fold(profile.timeStep("window_prior_key_probe")(prior.select().isEmpty))(_.size == 0L)
+      ) {
+        verifyTarget()
+        CompactCdfWrite.appendSlice(sized(current.rows, current.bytes), meta)
+        profile.appendStep(
+          "window_execution_scope",
+          s"scope=affected_partitions;changed_keys=${current.size};selected_rows=${current.size}",
           0L
         )
         return
