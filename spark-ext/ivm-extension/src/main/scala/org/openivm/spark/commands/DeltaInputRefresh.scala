@@ -1853,8 +1853,8 @@ private[commands] object DeltaInputRefresh extends Logging {
         val (outcome, reason) =
           if (netZero) "cdf_net_zero_skip" -> None
           else if (cut.preserveTarget) "noop_fast_exit" -> Some("inputs_resumed_with_unread_history")
-          else if (cut.retainedProjection.nonEmpty) "noop_fast_exit" -> Some("retained_projection_history")
           else if (cut.intervals.isEmpty) "no_pending_deltas" -> None
+          else if (cut.retainedProjection.nonEmpty) "noop_fast_exit" -> Some("retained_projection_history")
           else
             "noop_fast_exit" -> Some(
               if (cut.replaced.nonEmpty) "input_replaced"

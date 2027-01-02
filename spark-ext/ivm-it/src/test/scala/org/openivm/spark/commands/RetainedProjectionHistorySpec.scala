@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import java.io.{OutputStream, PrintStream}
 import java.time.Instant
 
 import com.fasterxml.jackson.databind.ObjectMapper
@@ -53,12 +54,18 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
   private def append(name: String, rows: String): Unit =
     Seq(name, s"${name}_ledger").foreach(n => sql(s"INSERT INTO $n VALUES $rows"))
 
-  private def retire(name: String): Unit = {
-    val old = spark.table(name).inputFiles.filter(_.contains("ymd=20260101"))
+  private def vacuum(name: String): Unit =
+    Console.withOut(new PrintStream(OutputStream.nullOutputStream())) {
+      sql(s"VACUUM $name RETAIN 0 HOURS")
+      ()
+    }
+
+  private def retire(name: String, day: String = "20260101"): Unit = {
+    val old = spark.table(name).inputFiles.filter(_.contains(s"ymd=$day"))
     old should not be empty
-    sql(s"DELETE FROM $name WHERE ymd='20260101'")
+    sql(s"DELETE FROM $name WHERE ymd='$day'")
     sql(s"OPTIMIZE $name")
-    sql(s"VACUUM $name RETAIN 0 HOURS")
+    vacuum(name)
     old.foreach { file =>
       val path = new Path(file)
       path.getFileSystem(spark.sparkContext.hadoopConfiguration).exists(path) shouldBe false
@@ -118,7 +125,12 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
     val mv    = "rph_static_mv"
     names.foreach(source(_))
     create(mv, projection(names, calendar = false))
-    names.foreach(retire)
+    names.foreach(retire(_))
+    val before = mvDataVersion(mv)
+    refresh(mv, "2026-01-10").getAs[String]("reason") shouldBe "retained_projection_history"
+    mvDataVersion(mv) shouldBe before
+    refresh(mv, "2026-01-10").getAs[String]("outcome") shouldBe "no_pending_deltas"
+    check(mv, names, "2026-01-10", calendar = false)
     append(names.head, "(7,NULL,'20260111')")
     refresh(mv, "2026-01-11").getAs[String]("outcome") shouldBe "incremental_executed"
     check(mv, names, "2026-01-11", calendar = false)
@@ -133,10 +145,29 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
     source(name, future = true)
     create(mv, projection(Seq(name)))
     retire(name)
+    retire(name, "20260112")
     val before = state(mv)
     intercept[Exception](refresh(mv, "2026-01-13")).getMessage should include("OPENIVM_INPUT_REBASELINE_REQUIRED")
     state(mv) shouldBe before
     check(mv, Seq(name), "2026-01-10")
+  }
+
+  it("refuses a future append to target-held history until the calendar can accept it exactly") {
+    val name = "rph_held_future"
+    val mv   = "rph_held_future_mv"
+    source(name)
+    create(mv, projection(Seq(name)))
+    retire(name)
+    append(name, "(7,'visible','20260111')")
+    refresh(mv, "2026-01-11")
+    check(mv, Seq(name), "2026-01-11")
+    append(name, "(8,'future','20260113'),(8,'future','20260113')")
+    val before = state(mv)
+    intercept[Exception](refresh(mv, "2026-01-12")).getMessage should include("OPENIVM_HISTORY_IN_VIEW")
+    state(mv) shouldBe before
+    check(mv, Seq(name), "2026-01-11")
+    refresh(mv, "2026-01-13").getAs[String]("outcome") shouldBe "incremental_executed"
+    check(mv, Seq(name), "2026-01-13")
   }
 
   it("reads an existing accepted-input copy after a skipped deletion is vacuumed") {
@@ -147,6 +178,7 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
       source(name, future = true)
       create(mv, projection(Seq(name)))
       retire(name)
+      retire(name, "20260112")
       append(name, "(9,'new','20260113')")
       refresh(mv, "2026-01-13").getAs[String]("outcome") shouldBe "incremental_executed"
       check(mv, Seq(name), "2026-01-13")
@@ -202,7 +234,7 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
       sql(s"CREATE VIEW ${name}_view AS SELECT *, 'region' AS region FROM $name")
     }
     create(mv, projection(names.map(_ + "_view")))
-    names.foreach(retire)
+    names.foreach(retire(_))
     append(names.head, "(7,NULL,'20260111')")
     refresh(mv, "2026-01-11").getAs[String]("reason") shouldBe "retained_calendar_projection"
     check(mv, names, "2026-01-11")

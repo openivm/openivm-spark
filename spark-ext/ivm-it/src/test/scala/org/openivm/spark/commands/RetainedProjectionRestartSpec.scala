@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import java.io.{OutputStream, PrintStream}
 import java.time.Instant
 
 import org.apache.spark.sql.SparkSession
@@ -56,7 +57,9 @@ private[commands] object RetainedProjectionRestartDriver {
         create(child, s"SELECT id,payload,ymd FROM $parent")
       }
       sql(s"DELETE FROM $source WHERE ymd='20260101'")
-      sql(s"VACUUM $source RETAIN 0 HOURS")
+      Console.withOut(new PrintStream(OutputStream.nullOutputStream())) {
+        sql(s"VACUUM $source RETAIN 0 HOURS")
+      }
       Seq(source, ledger).foreach(name => sql(s"INSERT INTO $name VALUES (3,'new','20260111')"))
       OpenIvmStateSync.backupNow(spark)
       CommandConcurrencyInjection.withBeforeRefreshFinalize(Runtime.getRuntime.halt(73)) {
@@ -68,9 +71,12 @@ private[commands] object RetainedProjectionRestartDriver {
       val parentId = meta(parent).properties(MvMetadata.TargetDeltaTableIdKey)
       val childId  = meta(child).properties(MvMetadata.TargetDeltaTableIdKey)
       require(before > meta(parent).lastVersion, "No unpublished parent commit survived")
-      require(refresh(parent, "2026-01-11") == "no_pending_deltas", "The parent did not adopt its committed cut")
+      val adopted = refresh(parent, "2026-01-11")
+      require(adopted == "incremental_executed", s"The parent did not report its adopted update: $adopted")
       require(head(parent) == before && meta(parent).lastVersion == before, "Recovery wrote another parent commit")
       exact(parent, "2026-01-11")
+      require(refresh(parent, "2026-01-11") == "no_pending_deltas", "The adopted cut was replayed twice")
+      require(head(parent) == before, "The quiet refresh wrote another parent commit")
       require(refresh(child, "2026-01-11") == "incremental_executed", "The child did not consume the exact change")
       exact(child, "2026-01-11")
       Seq(source, ledger).foreach(name => sql(s"INSERT INTO $name VALUES (4,NULL,'20260701')"))

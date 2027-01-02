@@ -6,6 +6,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   And,
   Attribute,
   BinaryComparison,
+  Cast,
   Coalesce,
   CurrentDate,
   Expression,
@@ -398,7 +399,9 @@ private[commands] object CalendarProjection extends PredicateHelper {
           output: Seq[Expression],
           conditions: Seq[Expression]
       ): Option[Vector[Range]] = {
-        val predicates = conditions.flatMap(splitConjunctivePredicates)
+        def direct(e: Expression): Expression =
+          e.transformUp { case c: Cast if c.child.dataType == c.dataType => c.child }
+        val predicates = conditions.flatMap(splitConjunctivePredicates).map(direct)
         if (predicates.exists(e => MaintainedReads.clocked(e) && !dated(e))) return None
         val terms = predicates.filter(dated)
         val lower = terms.collect { case GreaterThanOrEqual(a: Attribute, bound) => a -> bound }
@@ -408,7 +411,7 @@ private[commands] object CalendarProjection extends PredicateHelper {
           lo   <- lower.headOption if lower.size == 1 && upper.size == 1 && terms.size == 2
           hi = upper.head
           if lo._1.semanticEquals(hi._1) && lo._1.dataType == StringType
-          index = output.indexWhere(_.semanticEquals(lo._1)) if index >= 0
+          index = output.indexWhere(e => direct(e).semanticEquals(lo._1)) if index >= 0
           oldLow  <- value(lo._2, day(input.previous))
           oldHigh <- value(hi._2, day(input.previous))
           low     <- value(lo._2, today) if low >= oldLow
