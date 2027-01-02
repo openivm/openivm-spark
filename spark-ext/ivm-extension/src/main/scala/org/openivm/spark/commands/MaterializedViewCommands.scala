@@ -5132,7 +5132,9 @@ case class CreateMaterializedViewCommand(
     EvaluationClock.scoped(spark) {
       org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext) {
         CreateKeyPublication.scoped {
-          LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
+          WriterTakeover.guarded(spark) {
+            LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
+          }
         }
       }
     }
@@ -9340,7 +9342,8 @@ case class RefreshMaterializedViewCommand(
 
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
-  override def run(spark: SparkSession): Seq[Row] = EvaluationClock.scoped(spark)(refreshStatement(spark))
+  override def run(spark: SparkSession): Seq[Row] =
+    EvaluationClock.scoped(spark)(WriterTakeover.guarded(spark)(refreshStatement(spark)))
 
   private def refreshStatement(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
     // After a CREATE IF NOT EXISTS that restated the view while refreshes of it were stopped, this refresh publishes,
@@ -9596,22 +9599,23 @@ case class RefreshMaterializedViewCommand(
       val rows = underLocks {
         StatementSnapshots.planning()
         timeLockPhase("lock_group_commit")(groupCommitArrival.ready())
-        val currentMeta = timeLockPhase("lock_catalog_lookup")(MvCatalog.lookupForRelation(spark, name))
+        val lockedMeta = timeLockPhase("lock_catalog_lookup")(MvCatalog.lookupForRelation(spark, name))
         timeLockPhase("lock_registration_check") {
-          currentMeta.foreach(MaterializedViewLifecycle.requireFeatureLevel)
-          if (currentMeta.exists(meta => !viewLockKeys.contains(metaName(meta.name))))
+          lockedMeta.foreach(MaterializedViewLifecycle.requireFeatureLevel)
+          if (lockedMeta.exists(meta => !viewLockKeys.contains(metaName(meta.name))))
             throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} changed while acquiring locks")
-          currentMeta.foreach(RefreshLookups.held(spark, name, _))
+          lockedMeta.foreach(RefreshLookups.held(spark, name, _))
           declaration.foreach { cmd =>
             val live =
-              currentMeta.getOrElse(throw new IllegalStateException(s"CREATE OR REFRESH lost registration $name"))
+              lockedMeta.getOrElse(throw new IllegalStateException(s"CREATE OR REFRESH lost registration $name"))
             MaterializedViewReplacement.requireEquivalent(spark, cmd, live)
           }
-          currentMeta.foreach(MaterializedViewLifecycle.requireAttached(spark, name, _))
-          currentMeta.foreach { meta =>
+          lockedMeta.foreach(MaterializedViewLifecycle.requireAttached(spark, name, _))
+          lockedMeta.foreach { meta =>
             LostOuterSetFilter.requireSupported(spark, meta.name, meta.querySql, meta.refreshType, existing = true)
           }
         }
+        val currentMeta = lockedMeta.map(WriterTakeover.fence(spark, _))
         timeLockPhase("lock_publication_check") {
           // A CREATE that recovers the view with this refresh, or after an ALTER rebuilt it, records and publishes it.
           currentMeta

@@ -49,6 +49,14 @@ object StateSyncWriterLeaseSpec {
       clock
     )
 
+  /** Makes the next command take the writer lease of the local state-sync root `root` over from a driver that never
+    * released it.
+    */
+  def loseDriver(root: Path): Unit = {
+    OpenIvmStateSync.releaseWriterLeases(None)
+    lease(root, "lost", 1000L, () => System.currentTimeMillis() - 3600000L).acquire(None)
+  }
+
   /** Waits until the writer lease that a halted driver left on the local state-sync root `root` has expired, as a
     * fresh driver must before it writes there.
     */

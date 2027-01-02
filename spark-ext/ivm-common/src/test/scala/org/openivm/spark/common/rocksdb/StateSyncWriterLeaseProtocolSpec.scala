@@ -156,6 +156,58 @@ class StateSyncWriterLeaseProtocolSpec extends AnyFunSpec with Matchers {
     records(root).last.fence shouldBe Some("0000000000000000001-generation")
   }
 
+  it("names a takeover to every later holder once a tenure ended without a release or while a command still wrote") {
+    val root  = newRoot()
+    val clock = new Clock
+    def next(app: String): StateSyncWriterLease = {
+      val holder = lease(root, app, clock)
+      holder.acquire(None)
+      holder
+    }
+    val a = next("app-a")
+    a.release()
+    val b = next("app-b")
+    b.takeover shouldBe None
+
+    clock.now = 10000L
+    val c    = next("app-c")
+    val lost = c.takeover
+    lost.map(_.takeWhile(_ != '-')) shouldBe Some("10000")
+    c.renew()
+    c.takeover shouldBe lost
+    c.release()
+    val d = next("app-d")
+    d.takeover shouldBe lost
+    d.release(writing = true)
+    val e = next("app-e")
+    e.takeover should not be empty
+    e.takeover should not be lost
+  }
+
+  it("lets a command write tables only under the tenure it started with") {
+    val root  = newRoot()
+    val clock = new Clock
+    val a     = lease(root, "app-a", clock)
+    a.acquire(None)
+    val token = a.tenure
+    a.beforeWrite(token)
+    // Nobody took the expired lease over, so the holder extends it.
+    clock.now = 2000L
+    a.beforeWrite(token)
+    a.tenure shouldBe token
+
+    clock.now = 10000L
+    val b = lease(root, "app-b", clock)
+    b.acquire(None)
+    val lost = intercept[StateSyncWriterException](a.beforeWrite(token))
+    lost.errorClass shouldBe LeaseLost
+    lost.holder.map(_.applicationId) shouldBe Some("app-b")
+    b.release()
+    a.acquire(None)
+    intercept[StateSyncWriterException](a.beforeWrite(token)).errorClass shouldBe LeaseLost
+    a.beforeWrite(a.tenure)
+  }
+
   it("takes its own lease again after its records were replaced, but not one another application took over") {
     val root  = newRoot()
     val clock = new Clock
