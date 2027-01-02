@@ -344,12 +344,12 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     )
     txn.commit(PublishedTable.replace(txn, legacy), DeltaOperations.Write(SaveMode.Overwrite))
     sql("DELETE FROM pub_mixed_text_src WHERE k=1")
-    refreshMv(view)
+    MvCommandHelper.withSessionConf(spark, Map(DeltaSQLConf.DELTA_USER_METADATA.key -> "run-42"))(refreshMv(view))
     assertMvCorrect(out, query)
     val after = head(out)
     after.metadata.configuration.keySet shouldBe start.metadata.configuration.keySet
     after.deltaLog.getChanges(after.version, failOnDataLoss = true).next()._2.collectFirst { case info: CommitInfo =>
-      info.userMetadata.exists(_.endsWith(";text=exact-v1"))
+      info.userMetadata.exists(_.endsWith(";text=exact-v1;run-42"))
     } shouldBe Some(true)
     val actual = sql(
       s"SELECT hex(CAST(v AS BINARY)),_change_type FROM table_changes('$out',${after.version},${after.version})"
@@ -635,21 +635,28 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     consume(s"$seed,$added")
   }
 
-  Seq("full", "array", "handoff", "net").foreach { kind =>
-    it(s"restarts a skip-listed reader only at a publication that wrote every row again ($kind)") {
+  private val wholePublications = Seq("full", "array", "handoff", "redefined", "reclaimed", "takeover", "repaired")
+  (wholePublications :+ "net").foreach { kind =>
+    it(s"restarts a skip-listed reader only at a publication that wrote every row again or a foreign one's ($kind)") {
       val (src, out, view) = (s"pubskip_${kind}_src", s"pubskip_${kind}_out", s"pubskip_${kind}_mv")
+      val reader           = s"pubskip_${kind}_reader"
       val column           = if (kind == "array") "array(k) AS a" else "k AS a"
+      val replace          = ",'openivm.publish.replace'='true'"
       sql(s"CREATE TABLE $src USING DELTA AS SELECT k, $column FROM VALUES (1),(2),(3) AS t(k)")
       def query(filter: String) = s"SELECT k, a FROM $src WHERE $filter"
-      sql(publish(view, out, query("k<>3")))
+      kind match {
+        case "takeover" => sql(s"CREATE TABLE $out USING DELTA AS SELECT 7 AS k, 7 AS a")
+        case "repaired" => sql(publish(view, out, query("k<>3"), replace))
+        case _          => sql(publish(view, out, query("k<>3")))
+      }
       val files = head(out).numOfFiles
       sql(
-        s"CREATE MATERIALIZED VIEW pubskip_${kind}_reader REFRESH POLICY INCREMENTAL STRICT AS " +
+        s"CREATE MATERIALIZED VIEW $reader REFRESH POLICY INCREMENTAL STRICT AS " +
           s"SELECT k FROM $out WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
       )
       def reads(rows: String): Unit = {
-        refreshMv(s"pubskip_${kind}_reader")
-        assertMvCorrect(s"pubskip_${kind}_reader", s"SELECT * FROM VALUES $rows AS t(k)")
+        refreshMv(reader)
+        assertMvCorrect(reader, s"SELECT * FROM VALUES $rows AS t(k)")
       }
       kind match {
         case "full" =>
@@ -664,6 +671,43 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
           val owner = head(out).metadata.configuration("openivm.publication.generation")
           sql(publish(s"${view}_next", out, query("k>1"), s",'openivm.publish.previous'='$owner@${guard(out)}'"))
           reads("(2),(3)")
+        case "redefined" =>
+          sql(publish(view, out, query("k>1")).replace("CREATE ", "CREATE OR REPLACE "))
+          reads("(2),(3)")
+        case "reclaimed" =>
+          sql(s"DROP MATERIALIZED VIEW $view")
+          sql(publish(s"${view}_next", out, query("k>1"), replace))
+          reads("(2),(3)")
+        case "takeover" =>
+          sql(publish(view, out, query("k<>3"), replace))
+          reads("(1),(2)")
+        case "repaired" =>
+          val copy = s"SELECT * FROM VALUES (1,1),(9,9) AS t(k,a)"
+          sql(s"CREATE TABLE ${out}_copy USING DELTA AS $copy")
+          val original = head(out).version
+          val writes = Seq(
+            s"INSERT INTO $out VALUES (8,8)",
+            s"UPDATE $out SET k=8 WHERE k=1",
+            s"DELETE FROM $out WHERE k=1",
+            s"DELETE FROM $out",
+            s"INSERT OVERWRITE $out $copy",
+            s"CREATE OR REPLACE TABLE $out USING DELTA AS $copy",
+            s"DELETE FROM $out;CREATE OR REPLACE TABLE $out SHALLOW CLONE ${out}_copy",
+            s"RESTORE TABLE $out TO VERSION AS OF $original"
+          )
+          for ((write, i) <- writes.zipWithIndex; seen <- Seq(false, true)) withClue(s"$write, read before: $seen: ") {
+            sql(s"UPDATE $src SET a=${10 * i + 1} WHERE k=1")
+            refreshMv(view)
+            refreshMv(reader)
+            write.split(';').foreach(sql(_))
+            if (seen) refreshMv(reader)
+            MvCommandHelper.withSessionConf(spark, Map(DeltaSQLConf.DELTA_USER_METADATA.key -> "run-42"))(
+              refreshMv(view)
+            )
+            assertMvCorrect(out, query("k<>3"))
+            reads("(1),(2)")
+          }
+          sql(s"DESCRIBE HISTORY $out").head().getAs[String]("userMetadata") should endWith(";run-42")
         case _ =>
           files shouldBe 1L
           sql(s"UPDATE $src SET k=9 WHERE k=2")

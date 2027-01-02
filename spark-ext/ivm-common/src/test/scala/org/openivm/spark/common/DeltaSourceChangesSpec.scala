@@ -126,10 +126,11 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       val table  = create("publication_skip")
       val source = log(table)
       spark.sql(s"INSERT INTO $table VALUES (1,'a')")
-      def publish(tag: Option[String], retired: Int): DeltaSourceChanges.Plan = {
+      def publish(tag: Option[String], retired: Int, repairs: Boolean = false): DeltaSourceChanges.Plan = {
         val txn     = source.startTransaction(None, None)
         val version = txn.snapshot.version + 1L
-        val receipt = Map("generation" -> "g", "version" -> "1", "commit" -> version.toString, "refreshId" -> "r")
+        val receipt = (Map("generation" -> "g", "version" -> "1", "commit" -> version.toString, "refreshId" -> "r") ++
+          (if (repairs) Some("originalVersion" -> (version - 1L).toString) else None))
           .map { case (key, value) => s"openivm.publication.$key" -> value }
         txn.updateMetadata(txn.metadata.copy(configuration = txn.metadata.configuration ++ receipt))
         val removed   = txn.filterFiles().take(retired).map(_.remove)
@@ -147,6 +148,9 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       val partial = publish(None, 1)
       partial.overwrites shouldBe empty
       partial.skipped should have size 1
+      publish(None, 1, repairs = true).overwrites should have size 1
+      spark.sql(s"DELETE FROM $table")
+      publish(None, 0).overwrites should have size 1
     }
 
     it("skips a mixed MERGE atomically but keeps duplicate appends and business tombstones in both modes") {
