@@ -164,8 +164,10 @@ private[commands] object ReservedCreate {
     val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
     if (fs.exists(marker))
       require(
-        allowRetry && matches(spark, marker, binding.getBytes(UTF_8)) && retryable(spark, path),
-        "Reserved CREATE does not match an unfinished precommit declaration"
+        (allowRetry || emptyTarget(spark, new Path(path))) &&
+          matches(spark, marker, binding.getBytes(UTF_8)) && retryable(spark, path),
+        "Reserved CREATE does not match an unfinished precommit declaration. " +
+          "Retry the original definition; an empty location alone does not prove its writer has stopped."
       )
     else require(emptyTarget(spark, new Path(path)), "Reserved CREATE requires an empty target")
   }
@@ -349,10 +351,39 @@ private[commands] object ReservedCreate {
     retire(spark, path, token)
   }
 
+  def retirePublished(spark: SparkSession, path: String, head: Snapshot): Unit =
+    head.metadata.configuration.get(CreateCommitReceipt.TokenKey).foreach { token =>
+      val marker = pending(spark, path)
+      val intent = receipt(spark, path, token)
+      val files  = filesPath(intent)
+      val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
+      if (fs.exists(marker) || fs.exists(files) || fs.exists(intent)) {
+        val first = head.deltaLog.getChanges(0L, failOnDataLoss = true).take(1).toList
+        val metadata = first.collect { case (0L, actions) =>
+          actions.collect { case m: Metadata => m }
+        }.flatten
+        require(
+          metadata.size == 1 && metadata.head.id == head.metadata.id &&
+            metadata.head.configuration.get(CreateCommitReceipt.TokenKey).contains(token),
+          "Missing original registered CREATE generation; keeping its reservation"
+        )
+        val binding = metadata.head.configuration.getOrElse(
+          Key,
+          throw new IllegalStateException("Missing original registered CREATE binding; keeping its reservation")
+        )
+        require(
+          (!fs.exists(marker) || matches(spark, marker, binding.getBytes(UTF_8))) &&
+            (!fs.exists(files) || matches(spark, files, filesDigest(first.head._2))),
+          "Registered CREATE reservation changed before DROP"
+        )
+        retire(spark, path, token)
+      }
+    }
+
   def retire(spark: SparkSession, path: String, token: String): Unit = {
     val file = receipt(spark, path, token)
     val fs   = file.getFileSystem(spark.sessionState.newHadoopConf())
-    Seq(pending(spark, path), filesPath(file), file).foreach { entry =>
+    Seq(filesPath(file), file, pending(spark, path)).foreach { entry =>
       if (fs.exists(entry) && !fs.delete(entry, false))
         throw new java.io.IOException(s"Cannot retire CREATE reservation at $entry")
     }

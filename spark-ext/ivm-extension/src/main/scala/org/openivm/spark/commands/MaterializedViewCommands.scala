@@ -24954,7 +24954,9 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
           if (replacedBacking) meta.properties.get(MvMetadata.TargetDeltaTableIdKey) else ownership.dataTableId
         generation.foreach(recordDeletion(spark, meta, _))
         if (ownership.dataOwned)
-          ownership.dataTableId.foreach(CreateRecoveryProof.retire(spark, meta.location, _))
+          ownership.dataTableId.foreach(id =>
+            CreateRecoveryProof.retire(spark, meta.location, id, publishedDrop = true)
+          )
         fs.delete(hadoopPath, /* recursive = */ true)
         awaitOwnedPathAbsent(fs, hadoopPath)
       }
