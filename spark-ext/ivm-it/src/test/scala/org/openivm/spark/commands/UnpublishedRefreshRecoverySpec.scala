@@ -271,7 +271,14 @@ private[commands] object UnpublishedRefreshDriver {
       if (c.limited.nonEmpty)
         MvCatalog.upsert(
           spark,
-          meta(parent).copy(properties = meta(parent).properties + (RecomputeDiff.LoadMsProperty -> "0"))
+          meta(parent).copy(properties =
+            meta(parent).properties + (RecomputeDiff.LoadMsProperty -> "0") ++
+              // A repair that was as fast as computing the view, so the refresh starts one.
+              (if (c.limited == "search")
+                 Seq(RepairLimit.RepairMsProperty, RepairLimit.ComputeMsProperty)
+                   .map(_ -> RepairLimit.recorded(1, RepairLimit.cluster(spark)))
+               else Nil)
+          )
         )
       sql(s"INSERT INTO $labels VALUES (1, 'a')")
       if (c.sync) OpenIvmStateSync.backupNow(spark)

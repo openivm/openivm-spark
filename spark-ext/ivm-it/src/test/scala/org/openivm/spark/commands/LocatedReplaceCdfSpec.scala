@@ -50,6 +50,8 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
     b.exceptAll(a).count() shouldBe 0L
   }
 
+  private def took(ms: Long): String = RepairLimit.recorded(ms, RepairLimit.cluster(spark))
+
   /** The suites disable the limit, whose decisions depend on how long a load took. */
   private def withRepairLimit(minMs: String)(body: => Unit): Unit = {
     val suites = spark.conf.get(FeatureGate.RepairLimitMinMsKey)
@@ -343,6 +345,11 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
         changes.foreach(sql(_))
         shapes.foreach { case (view, body) =>
           withClue(s"$view, batch $batch: ") {
+            // A repair that was as fast as computing the view, so each refresh starts one.
+            Seq(view, s"${view}_free", s"${view}_moved").foreach { name =>
+              record(name, RepairLimit.RepairMsProperty  -> took(1))
+              record(name, RepairLimit.ComputeMsProperty -> took(1))
+            }
             val limited = refresh(view, body)
             val free    = refresh(s"${view}_free", body)
             val moved   = refresh(s"${view}_moved", body)
@@ -415,8 +422,8 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
               // The last repair of one view took much less than computing it.
               if (view == "lrf_zones") {
                 val meta = MvCatalog.lookup(spark, TableIdentifier(view)).get
-                meta.properties(RepairLimit.ComputeMsProperty).toLong should be > 0L
-                val costs = Map(RepairLimit.ComputeMsProperty -> "20000", RepairLimit.RepairMsProperty -> "100")
+                meta.properties(RepairLimit.ComputeMsProperty) should endWith(";" + RepairLimit.cluster(spark))
+                val costs = Map(RepairLimit.ComputeMsProperty -> took(20000), RepairLimit.RepairMsProperty -> took(100))
                 MvCatalog.upsert(spark, meta.copy(properties = meta.properties ++ costs))
               }
             } else first.ran("recompute_diff") shouldBe (view != "lrf_zones" && first.ran("window_recompute_diff"))
@@ -457,7 +464,7 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
       def meta(view: String) = MvCatalog.lookup(spark, TableIdentifier(view)).get
       def record(view: String, costs: (String, String)*): Unit =
         MvCatalog.upsert(spark, meta(view).copy(properties = meta(view).properties ++ costs))
-      def measured(key: String) = meta("lrd_first").properties.get(key).map(_.toLong)
+      def measured(key: String) = meta("lrd_first").properties.get(key).map(_.takeWhile(_ != ';').toLong)
       Seq("lrd_first" -> "20000", "lrd_repair" -> "0").foreach { case (name, load) =>
         EvaluationClock.withFixedClock(at(5))(sql(s"CREATE MATERIALIZED VIEW $name $strict AS $body"))
         // As after a change of the engine, no proof of the stored rows is left.
@@ -510,16 +517,20 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
                 "decision=compute_first;load_ms=20000;compute_ms=20000;repair_ms=none;proof_due=true"
               measured(RepairLimit.ComputeMsProperty).get should be > 0L
               measured(RepairLimit.RepairMsProperty) shouldBe None
-              record("lrd_first", RepairLimit.ComputeMsProperty -> "39000")
+              record("lrd_first", RepairLimit.ComputeMsProperty -> took(39000))
             case 7 =>
               // Without a recorded repair, a view that loads quickly is computed.
               first.step("window_repair_limit") shouldBe
                 "decision=compute_first;load_ms=20000;compute_ms=39000;repair_ms=none;proof_due=false"
-              record("lrd_first", RepairLimit.RepairMsProperty -> "50000", RepairLimit.ComputeMsProperty -> "39000")
+              record(
+                "lrd_first",
+                RepairLimit.RepairMsProperty  -> took(50000),
+                RepairLimit.ComputeMsProperty -> took(39000)
+              )
             case 8 =>
               first.step("window_repair_limit") shouldBe
                 "decision=compute_first;load_ms=20000;compute_ms=39000;repair_ms=50000;proof_due=false"
-              record("lrd_first", RepairLimit.ComputeMsProperty -> "41000")
+              record("lrd_first", RepairLimit.ComputeMsProperty -> took(41000))
             case 9 =>
               first.step("window_repair_limit") shouldBe
                 "decision=repair;load_ms=20000;compute_ms=41000;repair_ms=50000;proof_due=false"
@@ -569,6 +580,49 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
           include("INCREMENTAL STRICT")
         mvDataVersion("lrm_ranks") shouldBe version
       } finally before.fold(spark.conf.unset(stored))(spark.conf.set(stored, _))
+    }
+  }
+
+  it("computes lookups, calendar rankings and older views first once their repair took longer") {
+    withRepairLimit("10000") {
+      sql("CREATE TABLE lro_facts (k STRING, d DATE, id INT, n INT) USING DELTA")
+      sql("CREATE TABLE lro_names (k STRING, name STRING) USING DELTA")
+      sql(
+        "INSERT INTO lro_facts SELECT IF(id % 9 = 4, NULL, concat('k', id % 9)), DATE'2026-02-01' + CAST(id % 9 AS INT), " +
+          "CAST(id % 200 AS INT), CAST(id % 7 AS INT) FROM range(600)"
+      )
+      sql("INSERT INTO lro_names SELECT concat('k', id), concat('N', id) FROM range(8)")
+      def at(day: Int) = java.time.Instant.parse(s"2026-02-0${day}T12:00:00Z")
+      val shapes = Seq(
+        "lro_lookup" -> "SELECT f.k, f.d, f.id, f.n, n.name FROM lro_facts f LEFT JOIN lro_names n ON f.k = n.k",
+        "lro_latest" -> ("SELECT k, d, id FROM (SELECT k, d, id, ROW_NUMBER() OVER (PARTITION BY k ORDER BY d DESC, id DESC, " +
+          "STRUCT(*)) AS rn FROM lro_facts WHERE d >= DATE_SUB(CURRENT_DATE(), 7)) WHERE rn = 1")
+      )
+      for ((view, body) <- shapes; name <- Seq(view, s"${view}_old")) {
+        EvaluationClock.withFixedClock(at(5))(sql(s"CREATE MATERIALIZED VIEW $name $strict AS $body"))
+        val meta = MvCatalog.lookup(spark, TableIdentifier(name)).get
+        // An older engine recorded neither the load nor its cluster.
+        val kept =
+          if (name == view) meta.properties + (RecomputeDiff.LoadMsProperty -> "20000")
+          else meta.properties - RecomputeDiff.LoadMsProperty - RepairLimit.ClusterProperty
+        MvCatalog.upsert(spark, meta.copy(properties = kept + (RepairLimit.RepairMsProperty -> took(50000))))
+      }
+      sql("INSERT INTO lro_facts VALUES ('k1', DATE'2026-02-09', 900, 50), (NULL, DATE'2026-02-08', 901, 51)")
+      sql("DELETE FROM lro_facts WHERE k = 'k2' AND id < 60")
+      sql("UPDATE lro_names SET name = 'renamed' WHERE k = 'k3'")
+      for ((view, body) <- shapes; name <- Seq(view, s"${view}_old"))
+        withClue(s"$name: ") {
+          val done = EvaluationClock.withFixedClock(at(7)) {
+            refresh(name, body.replace("CURRENT_DATE()", "DATE'2026-02-07'"))
+          }
+          done.step("_repair_limit") should startWith("decision=compute_first;")
+          done.step("_repair_limit") should include(
+            if (name == view) "load_ms=20000;" else "load_ms=none;compute_ms=0;"
+          )
+          done.ran("_recompute_diff") shouldBe true
+          done.after shouldBe done.before + 1
+          MvCatalog.lookup(spark, TableIdentifier(name)).get.properties should contain key RepairLimit.ComputeMsProperty
+        }
     }
   }
 

@@ -81,6 +81,8 @@ private[commands] object ClockedCdf {
     def readsOnlyCounts: Boolean = false
     // Whether the exact calendar writer can publish the difference between all rows of the plan and the stored ones.
     def publishesWhole: Boolean = false
+    // How long computing all rows may take, in milliseconds, to do so before any repair of the view was measured.
+    def unknownMs: Long = 0L
     def changes(input: Inputs): Option[Result]
   }
 
@@ -616,16 +618,20 @@ private[commands] object ClockedCdf {
         val conf      = spark.sessionState.conf
         lazy val rows = pinned.initialRows(spark, plan.frozen)
         // Files that hold milliseconds store other values than the query returns, so the write proves nothing.
-        val lossless = conf.parquetOutputTimestampType != SQLConf.ParquetOutputTimestampType.TIMESTAMP_MILLIS
+        def lossless = conf.parquetOutputTimestampType != SQLConf.ParquetOutputTimestampType.TIMESTAMP_MILLIS
         for {
-          load <- RepairLimit.of(spark, meta).map(_.limitMs)
-          if lossless && plan.publishesWhole && agedNames.isEmpty && !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
+          costs <- Some(new RepairLimit.Costs(spark, meta))
+          if costs.enabled && lossless && plan.publishesWhole && agedNames.isEmpty && !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
             !meta.properties.get(TieOrder.DependentKey).contains("true") && !RepairLimit.returnsFloatSums(plan.frozen)
-          costs = new RepairLimit.Costs(meta, load)
-          first = (proofDue || costs.repairCostsMore(RepairLimit.CalendarUnknownMs)) && PublishedChanges.acceptsSlice(
-            current,
-            rows
-          )
+          first = (if (proofDue) costs.replacesProof
+                   else
+                     head.sizeInBytes <= RepairLimit.MaxComparedBytes && costs.computeFirst(
+                       plan.unknownMs
+                     )) && PublishedChanges
+            .acceptsSlice(
+              current,
+              rows
+            )
           _ = profile.appendStep(
             "window_repair_limit",
             s"decision=${if (first) "compute_first" else "repair"};${costs.detail};proof_due=$proofDue",

@@ -15076,17 +15076,20 @@ case class RefreshMaterializedViewCommand(
               update.step,
               program.state ++ (
                 if (program.plan.publishesWhole)
-                  RepairLimit.measured(spark, meta, update.step == ClockedCdf.WholeStep, started)
+                  RepairLimit.measured(spark, update.step == ClockedCdf.WholeStep, started)
                 else Map.empty
               ),
               repaired = update.repaired()
-            )(calendarSource.fold { started = System.nanoTime(); update.write() } { id =>
-              RefreshCommitEvidence.calendarWrite(
-                spark,
-                program.state(ClockedCdf.Property),
-                EvaluationClock.recorded(evaluationClock).get(EvaluationClock.LastBound),
-                id
-              )(update.write())
+            )({
+              started = System.nanoTime();
+              calendarSource.fold(update.write()) { id =>
+                RefreshCommitEvidence.calendarWrite(
+                  spark,
+                  program.state(ClockedCdf.Property),
+                  EvaluationClock.recorded(evaluationClock).get(EvaluationClock.LastBound),
+                  id
+                )(update.write())
+              }
             })
           case Some(ClockedCdf.RangeUpdate(pinned, update)) =>
             return publishRanges(pinned, update, clockedProgram.get.state)
@@ -15544,52 +15547,6 @@ case class RefreshMaterializedViewCommand(
           .map(plan => org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan) -> target)
       }
 
-      // Computed once and compared, whichever writer the repair would have used.
-      def computeFirst: Option[(String, DataFrame, StructType)] =
-        if (
-          meta.refreshType != RefreshTypeCode.WindowPartition || !requireCommittedCut || meta.usesBackingDataTable ||
-          filteredBackingCascade || policyChange.nonEmpty || preparedSourceAdvance.nonEmpty ||
-          executionSnapshotPinsByQualified.nonEmpty || layoutBatches.nonEmpty || agedFeeds.nonEmpty ||
-          wrapperResets.nonEmpty || staticSettingsChanged || replaceBatch || !cdfAppendAllowed || meta.lastVersion < 0L ||
-          changedInputs.isEmpty || changedInputs.size != changeBatches.size || cdfChangeBatches.exists(
-            !_.hasBaseline
-          ) ||
-          spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles ||
-          // The winners of an append are merged from its rows alone.
-          (batchInsertOnly && changeBatches.size == 1 &&
-            WindowRankOne.recognize(spark, meta.querySql, hiddenOrder = true).nonEmpty)
-        ) None
-        else
-          for {
-            costs <- RepairLimit.computeFirst(
-              spark,
-              meta,
-              DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().sizeInBytes)
-            )
-            if RepairLimit.repeatable(meta, signedPlan)
-            if Try(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery)).isSuccess
-            (rows, target) <- recomputeDiffPlan(costs)
-          } yield (costs, rows, target)
-      computeFirst match {
-        case Some((costs, rows, target)) =>
-          profile.appendStep("window_repair_limit", s"decision=compute_first;$costs", 0L)
-          val started = System.nanoTime()
-          return applyBoundedCdf(
-            cdfChangeBatches,
-            "window_recompute_diff",
-            RepairLimit.measured(spark, meta, whole = true, started)
-          ) {
-            withSessionConf(
-              spark,
-              Map(
-                DeltaCommitClassifier.CommitUserMetadataKey ->
-                  DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
-              )
-            )(writeRecomputeDiff(rows, target))
-          }
-        case None => ()
-      }
-
       // Prove the key directly on the query before compiling a separate
       // affected-row program for each occurrence of each UNION input.
       lazy val compiledUnion = groupRepairEnabled && AppendOnlyProjection.hasUnionAll(meta.querySql) &&
@@ -15630,6 +15587,58 @@ case class RefreshMaterializedViewCommand(
       lazy val projectedLayoutAllowed = strictLookup || (strictDistinctUnion && !filteredBackingCascade)
       if (propagation.mode == ChangeFeedMode.Cdf && groupedLookupChange && !strictLookup)
         return executeFull(MvCommandHelper.GroupedLookupReason)
+
+      // Computed once and compared, whichever writer the repair would have used.
+      def computeFirst: Option[(String, DataFrame, StructType)] =
+        if (
+          !(partitionedWindow || strictGroup || strictLookup || strictDistinctUnion) || !requireCommittedCut ||
+          (meta.usesBackingDataTable &&
+            !spark.read.format("delta").load(meta.location).schema.fieldNames.contains("openivm_left_key")) ||
+          filteredBackingCascade || policyChange.nonEmpty || preparedSourceAdvance.nonEmpty ||
+          executionSnapshotPinsByQualified.nonEmpty || layoutBatches.nonEmpty || agedFeeds.nonEmpty ||
+          wrapperResets.nonEmpty || staticSettingsChanged || replaceBatch || !cdfAppendAllowed || meta.lastVersion < 0L ||
+          changedInputs.isEmpty || changedInputs.size != changeBatches.size || cdfChangeBatches.exists(
+            !_.hasBaseline
+          ) ||
+          spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles ||
+          // The winners of an append are merged from its rows alone.
+          (batchInsertOnly && changeBatches.size == 1 &&
+            WindowRankOne.recognize(spark, meta.querySql, hiddenOrder = true).nonEmpty)
+        ) None
+        else
+          for {
+            costs <- RepairLimit.computeFirst(
+              spark,
+              meta,
+              DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().sizeInBytes)
+            )
+            if RepairLimit.repeatable(meta, signedPlan)
+            if Try(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery)).isSuccess
+            (rows, target) <- recomputeDiffPlan(costs)
+          } yield (costs, rows, target)
+      computeFirst match {
+        case Some((costs, rows, target)) =>
+          profile.appendStep(
+            s"${WindowPartitionKeys.kind(meta.refreshType)}_repair_limit",
+            s"decision=compute_first;$costs",
+            0L
+          )
+          val started = System.nanoTime()
+          return applyBoundedCdf(
+            cdfChangeBatches,
+            s"${WindowPartitionKeys.kind(meta.refreshType)}_recompute_diff",
+            RepairLimit.measured(spark, whole = true, started)
+          ) {
+            withSessionConf(
+              spark,
+              Map(
+                DeltaCommitClassifier.CommitUserMetadataKey ->
+                  DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+              )
+            )(writeRecomputeDiff(rows, target))
+          }
+        case None => ()
+      }
 
       // A composite lookup cannot use the native single-key repair. With
       // complete physical feeds we can consume the same verified cut here,
@@ -15682,7 +15691,7 @@ case class RefreshMaterializedViewCommand(
           applyBoundedCdf(
             cdfChangeBatches,
             reason,
-            if (partitionedWindow) RepairLimit.measured(spark, meta, whole = false, started) else Map.empty
+            RepairLimit.measured(spark, whole = false, started)
           ) {
             WindowPartitionKeys.refresh(
               spark,

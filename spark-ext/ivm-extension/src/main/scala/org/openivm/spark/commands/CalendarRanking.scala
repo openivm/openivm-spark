@@ -126,6 +126,7 @@ private[commands] object CalendarRanking extends PredicateHelper {
       numeric: Option[CalendarProjection.Projection]
   ) extends Plan {
     val reason                                         = Reason
+    override def publishesWhole                        = true
     val refreshType                                    = RefreshTypeCode.WindowPartition
     val refreshTypeName                                = "WINDOW_PARTITION"
     override def unchanged(previous: Instant): Boolean = lower.unchanged(previous)
