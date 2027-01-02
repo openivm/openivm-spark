@@ -218,7 +218,10 @@ private[commands] object LocatedReplace extends PredicateHelper {
     ) return false
     val bounds =
       if (deletes <= 1024L && head.metadata.partitionColumns.isEmpty)
-        RemovalScanBounds.predicate(keys, head, timestampRanges = true)
+        RemovalScanBounds
+          .predicate(keys, head, timestampRanges = true)
+          // Many copies of one key can hide a missing key in the total retirement count.
+          .filter(p => keys.where(s"NOT (($p) <=> true)").isEmpty)
       else None
     val all     = locate(read(spark, path, head, bounds), head, deletes, allowDistributed = true, marker = marker)
     var written = false
