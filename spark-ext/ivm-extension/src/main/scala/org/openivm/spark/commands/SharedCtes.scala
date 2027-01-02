@@ -16,7 +16,6 @@ import org.apache.spark.sql.catalyst.expressions.{
   PredicateHelper,
   SubqueryExpression
 }
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   CTERelationDef,
@@ -29,7 +28,6 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   LogicalPlan,
   Project,
   SetOperation,
-  SubqueryAlias,
   Union,
   Window,
   WithCTE
@@ -61,8 +59,7 @@ private[spark] object SharedCtes extends PredicateHelper {
         case p if p.expressions.exists(_.containsPattern(TreePattern.CURRENT_LIKE)) => p
       }.nonEmpty
       val shared =
-        if (clocked) plan
-        else plan.transformDownWithSubqueries { case w: WithCTE => share(spark, w, choose(w), staged) }
+        if (clocked) plan else plan.transformDownWithSubqueries { case w: WithCTE => share(spark, w, staged) }
       use(if (staged.isEmpty) rows else StreamingDatasetAccess.ofRows(spark, shared))
     } finally staged.foreach(_.unpersist(blocking = false))
   }
@@ -95,40 +92,14 @@ private[spark] object SharedCtes extends PredicateHelper {
     chosen.toSet
   }
 
-  // Returning the grouping key and counting rows read no value beyond what forming the groups already reads.
-  // Other aggregate arguments, even for an unused result, can throw on rows used only by another reader.
-  private def unconditional(plan: LogicalPlan): Set[Int] = plan match {
-    case s: SubqueryAlias => unconditional(s.child)
-    case a: Aggregate =>
-      a.aggregateExpressions.zipWithIndex.collect {
-        case (e, i) if a.groupingExpressions.exists(_.semanticEquals(e match {
-              case x: Alias => x.child
-              case x        => x
-            })) =>
-          i
-        case (Alias(e: AggregateExpression, _), i)
-            if !e.isDistinct && e.filter.isEmpty &&
-              e.aggregateFunction.isInstanceOf[Count] && e.aggregateFunction.children.forall(_.isInstanceOf[Literal]) =>
-          i
-      }.toSet
-    case _ => Set.empty
-  }
-
-  @scala.annotation.tailrec
-  private def share(
-      spark: SparkSession,
-      w: WithCTE,
-      chosen: Set[Long],
-      staged: mutable.Buffer[RDD[InternalRow]]
-  ): LogicalPlan = {
+  private def share(spark: SparkSession, w: WithCTE, staged: mutable.Buffer[RDD[InternalRow]]): LogicalPlan = {
+    val chosen = choose(w)
     if (chosen.isEmpty) return w
     val output = w.cteDefs.map(d => d.id -> d.output).toMap
-    val total  = w.cteDefs.iterator.filter(d => chosen(d.id)).map(d => d.id -> unconditional(d.child)).toMap
     // Per chosen definition, the filter at each of its references: None where a reference can use every row.
     val sites = mutable.Map.empty[Long, List[Option[Expression]]].withDefaultValue(Nil)
     // Per chosen definition, the positions of the columns some reference reads.
-    val columns      = mutable.Map.empty[Long, Set[Int]].withDefaultValue(Set.empty)
-    val incompatible = mutable.Set.empty[Long]
+    val columns = mutable.Map.empty[Long, Set[Int]].withDefaultValue(Set.empty)
     def restrict(d: CTERelationDef): LogicalPlan =
       if (sites(d.id).exists(_.isEmpty)) d.child
       else sites(d.id).flatten.reduceOption(Or).fold(d.child)(Filter(_, d.child))
@@ -156,11 +127,8 @@ private[spark] object SharedCtes extends PredicateHelper {
         case s @ (_: Union | _: SetOperation) => s.children.flatMap(_.output)
         case _                                => Nil
       })
-      def reads(id: Long, leaf: LogicalRDD): Unit = {
-        val used = leaf.output.indices.filter(i => read.contains(leaf.output(i))).toSet
-        if (columns.get(id).exists(prior => (prior -- total(id)) != (used -- total(id)))) incompatible += id
-        columns(id) = columns(id) ++ used
-      }
+      def reads(id: Long, leaf: LogicalRDD): Unit =
+        columns(id) = columns(id) ++ leaf.output.indices.filter(i => read.contains(leaf.output(i)))
       roots.flatMap(holder).foreach { case (id, leaf) =>
         sites(id) ::= None
         reads(id, leaf)
@@ -185,19 +153,14 @@ private[spark] object SharedCtes extends PredicateHelper {
     } catch {
       case NonFatal(_) => return w
     }
-    // A column needed at one site can throw on rows selected only by another. Inline that definition and discover
-    // its input demands again, rather than losing their filters or giving up sharing unrelated definitions.
-    if (incompatible.nonEmpty) share(spark, w, chosen -- incompatible, staged)
-    else {
-      val current = mutable.LinkedHashMap.empty[Long, CTERelationDef]
-      w.cteDefs.foreach { d =>
-        current(d.id) =
-          if (chosen(d.id) && sites(d.id).nonEmpty)
-            d.copy(child = stage(spark, restrict(d), d.output, columns(d.id), needed(d.child, current), staged))
-          else d
-      }
-      w.copy(cteDefs = current.values.toSeq)
+    val current = mutable.LinkedHashMap.empty[Long, CTERelationDef]
+    w.cteDefs.foreach { d =>
+      current(d.id) =
+        if (chosen(d.id) && sites(d.id).nonEmpty)
+          d.copy(child = stage(spark, restrict(d), d.output, columns(d.id), needed(d.child, current), staged))
+        else d
     }
+    w.copy(cteDefs = current.values.toSeq)
   }
 
   // The conjuncts of a filter on opaque rows `read` that hold for the definition's own `output` columns.
