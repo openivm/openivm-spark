@@ -890,7 +890,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
   def discardRetainedCreate(spark: SparkSession, name: TableIdentifier): Boolean = {
     val path = RetainedDeltaRows.statePath(spark, serializeName(name))
     openExistingPerMvDbAt(spark, path).exists { db =>
-      if (!RetainedDeltaRows.onlyStagedInput(db)) false
+      if (!RetainedDeltaRows.onlyUnpublishedCreate(db, MetaCf, PendingCreateKey)) false
       else {
         OpenIvmRocksDBRegistry.closeAndDelete(path)(canonical => deleteRecursively(Paths.get(canonical)))
         true

@@ -3878,7 +3878,10 @@ uses its accepted rows, not just the physical snapshot. A mismatch refuses
 CTAS using strict file reads, the creating driver can reuse its pinned cut on
 the first grouped refresh. The proof is specific to the build, target version,
 input identities and versions, query, clock and subscription state. Reused or
-recovered loads do not establish it.
+recovered loads do not establish it. A durable proof for clocked groups also
+covers the definitions of the catalog views the query reads. If a definition
+changes or its text is unavailable, the next grouped repair checks the stored
+rows again before using them.
 
 For eligible clocked groups over pinned Delta snapshots, CREATE also saves the
 proof with the source cursors, so a new driver can reuse it. Partitioned tables,
