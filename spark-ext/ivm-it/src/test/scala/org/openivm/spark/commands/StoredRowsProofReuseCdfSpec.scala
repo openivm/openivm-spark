@@ -5,7 +5,7 @@ import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, PublicOutputNames, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.util.concurrent.atomic.AtomicLong
@@ -215,6 +215,39 @@ class StoredRowsProofReuseCdfSpec extends IvmParitySpecBase("stored-rows-proof-r
     newDriver()
     change(src)
     refresh(view)._3 should startWith("outcome=reused;from=recorded")
+  }
+
+  it("reconstructs partition proofs using renamed public columns") {
+    Seq(false, true).foreach { distinct =>
+      val src  = if (distinct) "prmap_dist_src" else "prmap_proj_src"
+      val view = if (distinct) "prmap_dist_mv" else "prmap_proj_mv"
+      seed(src, 20)
+      val query =
+        if (distinct) s"SELECT DISTINCT g AS _region FROM $src"
+        else s"SELECT id AS dim_key, name, g AS _region, x FROM $src"
+      val key = if (distinct) "" else """, 'openivm.contract.uniqueKey'='["dim_key"]'"""
+      sql(
+        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES " +
+          s"('${MaterializedViewLifecycle.QueryHashKey}'='$hash'$key) " +
+          s"PARTITIONED BY (_region) REFRESH POLICY INCREMENTAL STRICT AS $query"
+      )
+      val physical = PublicOutputNames.of(meta(view).properties).physical("_region")
+      physical should not be "_region"
+      spark.sql(meta(view).querySql).columns should contain(physical)
+      DeltaLog.forTable(spark, new Path(meta(view).location)).update().metadata.partitionColumns should contain(
+        physical
+      )
+      sql(s"INSERT INTO $src VALUES (1000000, 'empty partition', '', 1.0000000000)")
+      refresh(view)._1 shouldBe "incremental_executed"
+      record(view, None)
+      newDriver()
+      change(src)
+      proved(view)
+      val expected = NetProjection.storedPartitions(spark.sql(query), Set("_region"))
+      val actual   = spark.table(view).selectExpr(expected.columns.toSeq: _*)
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
+    }
   }
 
   it("proves the rows again after another writer changed the view's table, and refuses or recomputes as before") {
