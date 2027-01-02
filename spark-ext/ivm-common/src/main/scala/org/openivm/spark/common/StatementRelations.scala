@@ -84,7 +84,7 @@ private[spark] object StatementRelations {
         table
       }
     }
-    val heads = paths.values.toSeq.map(path => LookupCache.start(spark)(DeltaLog.forTable(spark, path).update()))
+    val heads = paths.values.toVector.map(path => LookupCache.start(spark)(DeltaLog.forTable(spark, path).update()))
     tables.foreach { case (id, table) => table.answer().foreach(StatementSnapshots.rememberEntry(spark, id, _)) }
     heads.foreach(_.answer())
     val found = analyzed()
