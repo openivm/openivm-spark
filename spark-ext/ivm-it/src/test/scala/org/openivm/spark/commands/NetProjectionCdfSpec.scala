@@ -93,6 +93,17 @@ class NetProjectionCdfSpec extends IvmParitySpecBase("net-projection-cdf") with 
       contain theSameElementsAs Seq(Long.MinValue, 0L, 0L)
   }
 
+  it("consolidates change rows when Spark drops the grouping columns") {
+    val signed = spark.sql(
+      "SELECT * FROM VALUES (1,0.5D,1L),(1,0.5D,1L),(2,0.5D,1L),(2,0.5D,-1L) AS v(k,d,openivm_multiplicity)"
+    )
+    spark.conf.set("spark.sql.retainGroupColumns", "false")
+    val net =
+      try NetProjection.consolidated(signed)
+      finally spark.conf.unset("spark.sql.retainGroupColumns")
+    net.collect().toSeq shouldBe Seq(org.apache.spark.sql.Row(1, 0.5d, 2L))
+  }
+
   it("reconciles all exact rows in a changed hash bucket and keeps large change sets relational") {
     sql("CREATE TABLE names(id BIGINT, a STRING, b STRING) USING DELTA")
     // xxhash64 skips NULL inputs. Only the first tuple changes.

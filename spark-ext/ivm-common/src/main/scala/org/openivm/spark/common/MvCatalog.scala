@@ -14,6 +14,7 @@ import org.apache.spark.unsafe.types.UTF8String
 import org.openivm.spark.common.rocksdb.{
   OpenIvmRocksDB,
   OpenIvmRocksDBBatchOps,
+  OpenIvmRocksDBConf,
   OpenIvmRocksDBRegistry,
   OpenIvmStateBarrier,
   OpenIvmStateSync,
@@ -23,9 +24,10 @@ import org.slf4j.LoggerFactory
 
 import java.io.File
 import java.nio.file.attribute.BasicFileAttributes
-import java.nio.file.{FileVisitResult, Files, Path, Paths, SimpleFileVisitor}
+import java.nio.file.{FileVisitResult, Files, LinkOption, Path, Paths, SimpleFileVisitor}
 import java.security.MessageDigest
 import java.sql.Timestamp
+import java.util.concurrent.TimeUnit
 import scala.util.{Success, Try}
 import scala.util.control.NonFatal
 
@@ -1119,6 +1121,36 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       .sortBy(m => serializeName(m.name))
   }
 
+  def noneRegistered(spark: SparkSession, matches: MvMetadata => Boolean): Boolean = {
+    OpenIvmStateSync.maybeRestore(spark)
+    val waitNanos = TimeUnit.MILLISECONDS.toNanos(OpenIvmRocksDBConf.fromSpark(spark).lockTimeoutMs)
+    OpenIvmStatePaths.mvDbPathsForOwnershipProof(spark).forall { path =>
+      val stored = OpenIvmStateBarrier.withMetadataRead(path) {
+        val started = System.nanoTime()
+        var result  = Option.empty[Option[MvMetadata]]
+        while (result.isEmpty) {
+          if (OpenIvmRocksDBRegistry.isInitializingNewDb(path)) result = Some(None)
+          else
+            result = OpenIvmRocksDBRegistry
+              .read(spark, path, MetadataFamilies, None) { reader =>
+                val stored = readMetadataFrom(reader)
+                require(stored.nonEmpty || registration(reader.get).isEmpty, s"Incomplete MV registration at $path")
+                stored
+              }
+              .orElse(if (Files.notExists(Paths.get(path), LinkOption.NOFOLLOW_LINKS)) Some(None) else None)
+          // A DROP deletes the folder last, and a first open in multi-process mode creates it first.
+          if (result.isEmpty) {
+            if (System.nanoTime() - started > waitNanos)
+              throw new java.io.IOException(s"Cannot read MV registration at $path")
+            Thread.sleep(25L)
+          }
+        }
+        result.flatten
+      }
+      !stored.exists(matches)
+    }
+  }
+
   def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata] = {
     OpenIvmStateSync.maybeRestore(spark)
     dependentViewNames(spark, table)
@@ -2106,6 +2138,11 @@ object MvCatalog {
   /** [[list]] that creates nothing, so a statement can read it before it refuses without initializing the catalog. */
   def listReadOnly(spark: SparkSession): Seq[MvMetadata] =
     committedCatalog(spark).fold(backend(spark).listReadOnly(spark))(_.views)
+
+  /** Whether no registration matches, proven from every one of them: an unreadable registration fails. */
+  private[spark] def noneRegistered(spark: SparkSession)(matches: MvMetadata => Boolean): Boolean =
+    if (FeatureGate.deltaCatalogEnabled(spark)) DeltaMvCatalogBackend.noneRegistered(spark, matches)
+    else RocksDbMvCatalogBackend.noneRegistered(spark, matches)
 
   def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata] =
     OpenIvmStateBarrier.withMutation(spark, writer = false) { backend(spark).viewsForSource(spark, table) }

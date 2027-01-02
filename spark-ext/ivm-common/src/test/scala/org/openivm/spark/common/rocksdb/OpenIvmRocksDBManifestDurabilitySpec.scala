@@ -195,6 +195,7 @@ class OpenIvmRocksDBManifestDurabilitySpec extends AnyFunSpec with Matchers {
           rows += (it.key() -> it.value())
           it.next()
         }
+        it.status()
         rows.result()
       } finally it.close()
     }

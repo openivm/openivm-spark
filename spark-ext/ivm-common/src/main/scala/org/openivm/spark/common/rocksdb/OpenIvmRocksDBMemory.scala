@@ -46,6 +46,8 @@ private[rocksdb] object OpenIvmRocksDBMemory {
 
   def dbOptions(): DBOptions = {
     val options = new DBOptions()
+      .setMaxLogFileSize(1L << 20)
+      .setKeepLogFileNum(OpenIvmRocksDB.InfoLogFiles)
     if (enabled) options.setWriteBufferManager(shared.writers)
     options
   }

@@ -526,7 +526,7 @@ object DeltaCommitClassifier {
     }
 
   // The version a RESTORE commit returned the table to.
-  private def restoredVersion(actions: Seq[Action]): Option[Long] =
+  private[common] def restoredVersion(actions: Seq[Action]): Option[Long] =
     actions
       .collectFirst { case info: CommitInfo => info }
       .filter(_.operation.trim.equalsIgnoreCase("RESTORE"))
@@ -603,10 +603,10 @@ object DeltaCommitClassifier {
   /** After CDF preflight, allow ordinary overwrites and publisher receipts, not DDL or storage changes. */
   private[spark] def checkedOverwrite(snapshot: Snapshot, start: Long): BatchVerdict = {
     val log = snapshot.deltaLog
-    val receiptKeys = Set("generation", "version", "commit", "refreshId", "originalVersion", "reason")
-      .map("openivm.publication." + _)
     def contract(m: Metadata) = m.copy(configuration = m.configuration.filterNot { case (key, _) =>
-      receiptKeys(key) || DeltaSourceChanges.ReadNeutralProperties(key.toLowerCase(java.util.Locale.ROOT))
+      DeltaSourceChanges.isPublicationReceipt(key) || DeltaSourceChanges.ReadNeutralProperties(
+        key.toLowerCase(java.util.Locale.ROOT)
+      )
     })
     val before = contract(StatementSnapshots.at(log, start).metadata)
     if (contract(snapshot.metadata) != before || LogInputs.isLogInput(log)) return Replace

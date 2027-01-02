@@ -2,6 +2,8 @@ package org.openivm.spark.common.rocksdb
 
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.{CountDownLatch, ExecutionException, FutureTask, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import org.apache.hadoop.fs.Path
 import org.apache.logging.log4j.Level
 import org.apache.logging.log4j.core.{LogEvent, LoggerContext}
@@ -10,7 +12,11 @@ import org.apache.logging.log4j.core.config.Property
 import org.apache.logging.log4j.core.layout.PatternLayout
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.commands.{DropMaterializedViewCommand, OpenIvmCascadeDroppedException}
+import org.openivm.spark.commands.{
+  CommandConcurrencyInjection,
+  DropMaterializedViewCommand,
+  OpenIvmCascadeDroppedException
+}
 import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 import org.scalatest.LoneElement._
@@ -37,6 +43,123 @@ abstract class MaterializedDropCascadeScenarios extends IvmParitySpecBase("mv-dr
     FeatureGate.StatePathKey    -> new File(warehouseDir, "state").getAbsolutePath,
     FeatureGate.StateSyncUriKey -> new File(warehouseDir, "remote").toURI.toString
   )
+
+  it("replans an overlapping CASCADE after another DROP removes their shared reader") {
+    spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")
+    val db = s"mdc_overlap_$modeLabel"
+    sql(s"CREATE DATABASE $db")
+    sql(s"CREATE TABLE $db.src USING DELTA AS SELECT 1 AS id")
+    for (view <- Seq("a", "b", "keep"))
+      sql(s"CREATE MATERIALIZED VIEW $db.$view AS SELECT id FROM $db.src")
+    sql(s"CREATE MATERIALIZED VIEW $db.shared AS SELECT a.id FROM $db.a a JOIN $db.b b ON a.id = b.id")
+    sql(s"CREATE MATERIALIZED VIEW $db.only_a AS SELECT id FROM $db.a")
+
+    def drop(view: String): Seq[String] =
+      sql(s"DROP MATERIALIZED VIEW $db.$view CASCADE").collect().toSeq.map(_.getString(0))
+
+    val discovered = new CountDownLatch(1)
+    val resume     = new CountDownLatch(1)
+    val firstPlan  = new AtomicBoolean(true)
+    val first = new FutureTask[Seq[String]](() =>
+      CommandConcurrencyInjection.sampleStage.withValue(Some { stage =>
+        if (stage == "cascade_readers" && firstPlan.compareAndSet(true, false)) {
+          discovered.countDown()
+          assert(resume.await(90, TimeUnit.SECONDS))
+        }
+      })(drop("a"))
+    )
+    val planner = new Thread(first, "overlapping-cascade")
+    planner.setDaemon(true)
+    planner.start()
+    try {
+      discovered.await(30, TimeUnit.SECONDS) shouldBe true
+      drop("b") shouldBe Seq(s"spark_catalog.$db.shared")
+      for (behaviour <- Seq("CASCADE", "RESTRICT"))
+        intercept[AnalysisException](
+          sql(s"DROP MATERIALIZED VIEW $db.shared $behaviour").collect()
+        ).getSqlState shouldBe "42P01"
+      resume.countDown()
+      first.get(90, TimeUnit.SECONDS) shouldBe Seq(s"spark_catalog.$db.only_a")
+      assertMvCorrect(s"$db.keep", "SELECT 1 AS id")
+    } finally {
+      resume.countDown()
+      planner.join(90000L)
+    }
+  }
+
+  it("refuses a CASCADE when another session creates a reader after its plan") {
+    spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")
+    val db = s"mdc_late_$modeLabel"
+    sql(s"CREATE DATABASE $db")
+    sql(s"CREATE TABLE $db.src USING DELTA AS SELECT 1 AS id")
+    sql(s"CREATE MATERIALIZED VIEW $db.p AS SELECT id FROM $db.src")
+    sql(s"CREATE MATERIALIZED VIEW $db.leaf AS SELECT id FROM $db.p")
+
+    val planned = new CountDownLatch(1)
+    val resume  = new CountDownLatch(1)
+    val listed  = new AtomicInteger()
+    val drop = new FutureTask[Unit](() =>
+      CommandConcurrencyInjection.sampleStage.withValue(Some { stage =>
+        // The second listing is the leaf's: the readers of p are already in the plan.
+        if (stage == "cascade_readers" && listed.incrementAndGet() == 2) {
+          planned.countDown()
+          assert(resume.await(90, TimeUnit.SECONDS))
+        }
+      }) { sql(s"DROP MATERIALIZED VIEW $db.p CASCADE").collect(); () }
+    )
+    val session = new Thread(drop, "late-reader-cascade")
+    session.setDaemon(true)
+    session.start()
+    try {
+      planned.await(30, TimeUnit.SECONDS) shouldBe true
+      sql(s"CREATE MATERIALIZED VIEW $db.late AS SELECT id FROM $db.p")
+      resume.countDown()
+      val refusal = intercept[ExecutionException](drop.get(90, TimeUnit.SECONDS)).getCause
+      refusal.getMessage should include("dependencies changed during DROP admission")
+      for (view <- Seq("p", "leaf", "late")) assertMvCorrect(s"$db.$view", "SELECT 1 AS id")
+    } finally {
+      resume.countDown()
+      session.join(90000L)
+    }
+  }
+
+  Seq("late", "leaf", "stream").foreach { reader =>
+    it(s"refuses a CASCADE whose first plan failed when '$reader' was created after it listed the readers") {
+      spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")
+      val db = s"mdc_failed_${reader}_$modeLabel"
+      sql(s"CREATE DATABASE $db")
+      sql(s"CREATE TABLE $db.src USING DELTA AS SELECT 1 AS id")
+      sql(s"CREATE MATERIALIZED VIEW $db.p AS SELECT id FROM $db.src")
+      sql(s"CREATE MATERIALIZED VIEW $db.leaf AS SELECT id FROM $db.p")
+      val changed = new AtomicBoolean()
+      val session = spark.newSession()
+      val archive = FeatureGate.StreamingCheckpointArchiveUriKey
+      for (s <- Seq(spark, session)) s.conf.set(archive, new File(warehouseDir, "archive").toURI.toString)
+      val create  = if (reader == "stream") "STREAMING TABLE" else "MATERIALIZED VIEW"
+      val source  = if (reader == "stream") s"STREAM $db.p" else s"$db.p"
+      def writers = session.streams.active.toSeq
+      try
+        intercept[AnalysisException] {
+          CommandConcurrencyInjection.sampleStage.withValue(Some { stage =>
+            if (stage == "cascade_readers" && changed.compareAndSet(false, true)) {
+              val other = new FutureTask[Unit](() => {
+                session.sql(s"DROP MATERIALIZED VIEW $db.leaf").collect()
+                session.sql(s"CREATE $create $db.$reader AS SELECT id FROM $source").collect()
+                writers.foreach(_.processAllAvailable())
+                ()
+              })
+              new Thread(other).start()
+              other.get(90, TimeUnit.SECONDS)
+            }
+          })(sql(s"DROP MATERIALIZED VIEW $db.p CASCADE").collect())
+        }.getMessage should include("dependencies changed during DROP admission")
+      finally {
+        spark.conf.unset(archive)
+        writers.foreach(_.stop())
+      }
+      for (view <- Seq("p", reader)) assertMvCorrect(s"$db.$view", "SELECT 1 AS id")
+    }
+  }
 
   Seq(false, true).foreach { async =>
     it(s"reports a parent DROP, rebuilds both models and drops a three-level chain with IF EXISTS (async $async)") {

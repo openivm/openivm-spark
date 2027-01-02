@@ -388,6 +388,7 @@ private[spark] object CdfCreateSnapshots {
   // A reader that applies the change rows of every commit in the range can
   // also accept, with `keepContract`, a commit such as a RESTORE whose
   // metadata and protocol keep how those rows are read (#317).
+  // The same holds for later commits when the reader is pinned to the earlier, collected snapshot.
   // A reader of the input only at `end`, with `startUnread`, takes the
   // metadata and protocol of `start` from the last version before the first
   // commit that changes them, or from `end` when none does, so the log need
@@ -400,15 +401,17 @@ private[spark] object CdfCreateSnapshots {
       end: Long,
       allowMaintenance: Boolean = false,
       layout: Option[ProjectedLayout] = None,
+      remedy: String = "",
       read: Option[Set[String]] = None,
       keepContract: Boolean = false,
       startUnread: Boolean = false,
+      replacementDiff: Boolean = false,
       observe: (org.apache.spark.sql.delta.actions.Metadata, Seq[org.apache.spark.sql.delta.actions.Action]) => Unit =
         (_, _) => ()
   ): Long = {
     import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol}
     def verify(condition: Boolean, reason: => String): Unit =
-      if (!condition) throw new UnverifiedHistory(reason)
+      if (!condition) throw new UnverifiedHistory(reason + remedy)
     def commitRange = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
     val listed      = if (startUnread && end > start) Some(commitRange.toVector) else None
     val baseline = listed.fold(start) { commits =>
@@ -422,7 +425,7 @@ private[spark] object CdfCreateSnapshots {
     val base = StatementSnapshots.at(log, baseline)
     // A whole-table replacement that continued the log can give the table its ID `id` after `start` (#503). No commit
     // through `baseline` changes the table's metadata, so it has the ID it had at `start`.
-    val replaced = base.metadata.id != id
+    val replaced = base.metadata.id != id || replacementDiff
     verify(
       base.version == baseline && ReplacedTableIds.matches(log.dataPath.toString, id, start, base.metadata.id) &&
         start <= end,
@@ -459,7 +462,8 @@ private[spark] object CdfCreateSnapshots {
             priorProtocol = Some(protocol)
           )
         val changed = actions.filter {
-          case m: Metadata => !projectedChange(v, m, actions)
+          case m: Metadata =>
+            !projectedChange(v, m, actions) && !DeltaSourceChanges.neutralPublicationMetadata(previous, m)
           case _: Protocol => true
           case _           => false
         }
@@ -618,6 +622,7 @@ private[spark] object CdfCreateSnapshots {
         if (
           !(path(log.dataPath.toString) == path(dataPath) &&
             snapshot.metadata.id == tableId && version >= 0L && snapshot.version >= version &&
+            (!tracked || !SourceHistory.changed(properties, name, snapshot, version)) &&
             (!tracked || properties
               .get(s"${MvMetadata.WatermarkKeyPrefix}$name")
               .contains(ChangeWatermark.DeltaVersion(version).encode)))
@@ -695,7 +700,7 @@ private[spark] object CdfCreateSnapshots {
         // Delta can resolve a bounded change read against a later schema. Prove the newer
         // commits keep the collected schema and protocol.
         if (head.version > end.version)
-          verifyChanges(log, end.metadata.id, end.version, head.version, allowMaintenance = true)
+          verifyChanges(log, end.metadata.id, end.version, head.version, allowMaintenance = true, keepContract = true)
         end
       }
       val sourcePins = pins.filter(_.emitsResolved == name)

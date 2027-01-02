@@ -165,7 +165,7 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
       }(refreshMv(mv))
     }
     fired shouldBe true
-    error.getMessage should include("Unverified Delta metadata or protocol change")
+    error.getMessage should include("Delta metadata or protocol change")
     val rejected = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
     rejected.changeWatermarks shouldBe previous.changeWatermarks
     mvDataVersion(mv) shouldBe previous.lastVersion

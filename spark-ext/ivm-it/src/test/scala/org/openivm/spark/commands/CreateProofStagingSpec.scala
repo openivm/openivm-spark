@@ -3,12 +3,13 @@ package org.openivm.spark.commands
 import java.nio.file.FileAlreadyExistsException
 import java.util.UUID
 
+import com.fasterxml.jackson.databind.{ObjectMapper, SerializationFeature}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, OpenIvmPrecommitTransaction}
-import org.apache.spark.sql.delta.actions.Action
+import org.apache.spark.sql.delta.actions.{Action, AddFile}
 import org.openivm.spark.analyzer.DeltaWriteTransactions
-import org.openivm.spark.common.OpenIvmCreateNotAdoptedException
+import org.openivm.spark.common.{OpenIvmCreateNotAdoptedException, RewriteLineage}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.collection.mutable.ArrayBuffer
@@ -19,6 +20,17 @@ class CreateProofStagingSpec extends IvmParitySpecBase("create-proof-staging") w
       "spark.databricks.delta.skipEmptyCommits.enabled" -> "true",
       "spark.databricks.delta.stalenessLimit"           -> "1h"
     )
+
+  it("#798 preserves the original CREATE digest for sorted, escaped and supplementary characters") {
+    val json    = new ObjectMapper().configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true)
+    val file    = AddFile("z.parquet", Map("p" -> "雪🌍\n\"\\", "a" -> "x"), 12L, 1L, dataChange = true)
+    val actions = Seq(file, file.copy(path = "a.parquet"), file)
+    val canonical = actions.map { action =>
+      json.writeValueAsString(json.readValue(Action.fromJson(action.json).json, classOf[Object]))
+    }
+    CreateRecoveryProof.actionDigest(actions) shouldBe
+      RewriteLineage.sha256Utf8(json.writeValueAsString(canonical.sorted.toArray))
+  }
 
   for (retry <- Seq("same_version", "own_commit", "foreign_commit")) {
     it(s"stages only verified CREATE history during an actual Delta retry: $retry") {

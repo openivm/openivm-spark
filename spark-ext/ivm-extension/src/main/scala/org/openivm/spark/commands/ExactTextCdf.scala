@@ -19,7 +19,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.functions.{col, count, lit}
 import org.apache.spark.sql.delta.Snapshot
-import org.apache.spark.sql.types.StringType
+import org.apache.spark.sql.types.{BooleanType, DateType, NumericType, StringType, TimestampNTZType, TimestampType}
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{SparkExpressionPrepass, SparkTimeTravelSql}
 
@@ -31,11 +31,18 @@ import scala.util.control.NonFatal
 
 /** STRING inputs must stay in Catalyst until the projection, key or extremum has been evaluated. */
 private[commands] object ExactTextCdf {
-  private def text(e: Expression): Boolean = e match {
+  private def textAttribute(e: Expression): Boolean = e match {
     case a: Attribute           => a.dataType == StringType
     case Alias(a: Attribute, _) => a.dataType == StringType
     case _                      => false
   }
+
+  /** Whether `e` is text whose bytes come from an input: a literal or the text of a number or date has no others. */
+  private def text(e: Expression): Boolean =
+    e.dataType == StringType && AppendOnlyProjection.rowLocal(e) && e.references.exists(_.dataType match {
+      case _: NumericType | BooleanType | DateType | TimestampType | TimestampNTZType => false
+      case _                                                                          => true
+    })
 
   def applies(meta: MvMetadata, query: => LogicalPlan): Boolean = {
     val multiple = meta.sourceTables.size > 1
@@ -44,7 +51,7 @@ private[commands] object ExactTextCdf {
     // Local subscriptions can have pending positives under the legacy expression decoder.
     val ordinarySingle = !multiple && !meta.properties.contains(DeltaSourcePolicy.Property)
     def readsText(e: Expression): Boolean =
-      ordinarySingle && e.references.exists(text) && AppendOnlyProjection.rowLocal(e)
+      ordinarySingle && e.exists(text) && AppendOnlyProjection.rowLocal(e)
     def extrema(e: Expression): Boolean = e.exists {
       case m: Min => readsText(m.child)
       case m: Max => readsText(m.child)
@@ -58,15 +65,15 @@ private[commands] object ExactTextCdf {
       case other => WindowRefreshSources.identifier(other).nonEmpty
     }
     def filtersText(plan: LogicalPlan): Boolean = plan.exists {
-      case f: Filter           => f.condition.references.exists(text)
-      case j: Join if multiple => j.condition.exists(_.references.exists(text))
+      case f: Filter           => f.condition.exists(text)
+      case j: Join if multiple => j.condition.exists(_.exists(text))
       case _                   => false
     }
     def projection(plan: LogicalPlan): Boolean = plan match {
       case p: Project =>
         source(p.child) && (p.projectList.exists(e => text(e) || readsText(e)) || filtersText(p.child))
-      case u: Union if multiple && !u.byName && !u.allowMissingCol => u.children.forall(projection)
-      case _                                                       => false
+      case u: Union if !u.byName && !u.allowMissingCol => u.children.forall(projection)
+      case _                                           => false
     }
     lazy val expanded = InlineCTE(alwaysInline = true)(query)
     def grouped(plan: LogicalPlan): Boolean = plan match {
@@ -83,8 +90,8 @@ private[commands] object ExactTextCdf {
       case RefreshTypeCode.GroupRecompute if multiple => false
       case RefreshTypeCode.AggregateGroup | RefreshTypeCode.GroupRecompute =>
         expanded match {
-          case Distinct(p: Project) if !multiple => projection(p)
-          case other                             => grouped(other)
+          case Distinct(child) if !multiple => projection(child)
+          case other                        => grouped(other)
         }
       case _ => false
     }
@@ -115,12 +122,14 @@ private[commands] object ExactTextCdf {
   private val verified = ConcurrentHashMap.newKeySet[Key]()
 
   /** The rows a view stores at `version` are not the rows its definition gives at the input versions its last
-    * refresh recorded, such as rows an earlier build derived differently (#363). Raised before any write.
+    * refresh recorded, such as rows an earlier build derived differently (#363), or are not `comparable` with them
+    * because that build didn't register the query that loads them. Raised before any write.
     */
-  final class StoredRowsChanged(val version: Long)
+  final class StoredRowsChanged(val version: Long, comparable: Boolean = true)
       extends IllegalStateException(
-        s"its historical CDF text cut does not hold: the rows it stores at version $version are not the rows its " +
-          "definition gives at the input versions its last refresh recorded"
+        s"its historical CDF text cut does not hold: the rows it stores at version $version " +
+          (if (comparable) "are not the rows its definition gives at the input versions its last refresh recorded"
+           else "cannot be compared with its definition, because it was registered without the query that loads them")
       )
 
   object StoredRowsChanged {
@@ -132,7 +141,8 @@ private[commands] object ExactTextCdf {
     def refusal(view: String, changed: StoredRowsChanged): AnalysisException =
       RecordedProjection.error(
         s"$view cannot refresh incrementally: ${changed.getMessage}, so no change can be applied to them, and " +
-          s"ordinary INCREMENTAL STRICT refresh never recomputes a view. Run REFRESH MATERIALIZED VIEW $view FULL " +
+          "ordinary INCREMENTAL STRICT refresh never recomputes a view. " +
+          s"Run ${MvCommandHelper.fullRefreshRecovery(view)} " +
           "to rebuild it once in place without changing its policy, let a refresh recompute it with " +
           s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO, switch to FULL with ALTER MATERIALIZED VIEW " +
           s"$view SET REFRESH POLICY FULL, or DROP MATERIALIZED VIEW $view and CREATE it again. " +
@@ -190,7 +200,7 @@ private[commands] object ExactTextCdf {
                 version,
                 storedProof = true
               )
-            case None => new Cut(meta, captured).verify(spark, query, version, versions)
+            case None => new Cut(meta, captured, head).verify(spark, query, version, versions)
           }
           false
         }
@@ -294,16 +304,18 @@ private[commands] object ExactTextCdf {
     def remember(version: Long): Unit = if (key.build.nonEmpty) record(key.copy(version = version))
   }
 
-  final class Cut(meta: MvMetadata, captured: CdfCreateSnapshots.Captured) {
+  /** The input cut of a refresh of `registered`, whose table is at `head`. A view an earlier build registered without
+    * its table's ID or its inputs' identities is proven against the tables it has: the proof compares their rows.
+    */
+  final class Cut(registered: MvMetadata, captured: CdfCreateSnapshots.Captured, head: => Snapshot) {
+    private val targetId = registered.properties.getOrElse(MvMetadata.TargetDeltaTableIdKey, head.metadata.id)
+    private val meta =
+      registered.copy(properties = registered.properties.updated(MvMetadata.TargetDeltaTableIdKey, targetId))
     private val inputs = captured.sources.map(s => s.name -> s).toMap
     require(
       inputs.nonEmpty && inputs.size == captured.sources.size && inputs.keySet == meta.sourceTables.toSet &&
         captured.sources.forall(_.tracked),
       "Incomplete CDF text input cut"
-    )
-    private val targetId = meta.properties.getOrElse(
-      MvMetadata.TargetDeltaTableIdKey,
-      throw new IllegalStateException("Unverifiable CDF text target identity")
     )
     // A source read before a replacement gave it its table ID is known by the ID it had there (#503).
     private def key(targetVersion: Long, cut: CdfCreateSnapshots.Captured): Key =
@@ -414,7 +426,7 @@ private[commands] object ExactTextCdf {
       if (meta.properties.get(CdfCreateSnapshots.Property) == prior.properties.get(CdfCreateSnapshots.Property))
         return "outcome=skipped;reason=create_cut"
       require(
-        prior.sources.forall(s =>
+        !meta.properties.contains(CdfCreateSnapshots.Property) || prior.sources.forall(s =>
           CdfCreateSnapshots.trackedAtCreate(meta.properties, s.name, s.dataPath, s.tableId, s.version)
         ),
         "Unverifiable CDF text source identity"
@@ -451,10 +463,12 @@ private[commands] object ExactTextCdf {
         case Distinct(input: Project)
             if inputs.size == 1 && meta.refreshType == RefreshTypeCode.AggregateGroup &&
               !meta.properties.get(DistinctPresence.Property).contains("true") =>
-          val keys = prior.initialRows(spark, input)
+          val keys    = prior.initialRows(spark, input)
+          val columns = keys.columns.toSeq.map(k => col(DistinctPresence.quote(k)))
           val counts = keys
-            .groupBy(keys.columns.toSeq.map(k => col(DistinctPresence.quote(k))): _*)
-            .agg(count(lit(1)).as(DistinctPresence.CountColumn))
+            .groupBy(columns.map(_.as(NetProjection.unusedName(keys, "openivm_group"))): _*)
+            .agg(count(lit(1)).as(DistinctPresence.CountColumn), columns: _*)
+            .select(columns :+ col(DistinctPresence.CountColumn): _*)
           val held = MvProjectionSource.project(
             rows,
             query.schema,
@@ -462,11 +476,12 @@ private[commands] object ExactTextCdf {
             PublicOutputNames.of(meta.properties)
           )
           (counts, held, None)
-        case a: Aggregate if inputs.size == 1 && meta.usesBackingDataTable && !a.groupingExpressions.exists(text) =>
+        case a: Aggregate
+            if inputs.size == 1 && meta.usesBackingDataTable && !a.groupingExpressions.exists(textAttribute) =>
           // Public rows can hide a derived group key or its count. Replay CREATE's physical projection.
           val sql = meta.properties.getOrElse(
             SparkExpressionPrepass.RestoredInitialLoadProperty,
-            throw new IllegalArgumentException("Unverifiable historical CDF text cut: missing grouping state")
+            throw new StoredRowsChanged(targetVersion, comparable = false)
           )
           val (physical, floating) = derived(spark.sql(sql).queryExecution.analyzed)
           (physical, rows, floating)
@@ -483,7 +498,7 @@ private[commands] object ExactTextCdf {
             if (counts.nonEmpty) {
               val sql = meta.properties.getOrElse(
                 SparkExpressionPrepass.RestoredInitialLoadProperty,
-                throw new IllegalArgumentException("Unverifiable historical CDF text cut: missing count state")
+                throw new StoredRowsChanged(targetVersion, comparable = false)
               )
               val physical = prior.initialRows(spark, spark.sql(sql).queryExecution.analyzed)
               val columns = (proof.keys.map(k => names.physical(k.name)) ++ counts).distinct

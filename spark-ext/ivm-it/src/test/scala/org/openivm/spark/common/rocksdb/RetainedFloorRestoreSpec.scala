@@ -221,7 +221,7 @@ class RetainedFloorRestoreSpec extends IvmParitySpecBase("retained-floor-restore
     val written = mvDataVersion(input.mv)
     OpenIvmRocksDBRegistry.closeAll()
 
-    input.refreshAt(day0.plusDays(3)).getString(5) shouldBe "incremental_executed"
+    input.refreshAt(day0.plusDays(3)).getString(5) shouldBe "no_pending_deltas"
     mvDataVersion(input.mv) shouldBe written
     input.check(day0.plusDays(3))
     input.floor.get("instant").asText() shouldBe noon(day0.plusDays(1)).toString

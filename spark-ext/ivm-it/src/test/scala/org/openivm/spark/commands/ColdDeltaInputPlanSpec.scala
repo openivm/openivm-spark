@@ -18,7 +18,7 @@ class ColdDeltaInputPlanSpec extends IvmParitySpecBase("cold-delta-input") with 
     "spark.sql.catalog.dip_catalog"      -> classOf[DeltaInputAliasCatalog].getName
   )
 
-  it("admits concurrent first CREATEs on a shared session but rejects a changed Hive setting") {
+  it("admits concurrent first CREATEs on a shared session but rejects a changed SQL setting that affects rows") {
     val json   = new ObjectMapper()
     val source = "dip_catalog.default.cold_dip_src"
     spark.sql(s"CREATE TABLE $source USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS SELECT 7 AS id")
@@ -47,7 +47,7 @@ class ColdDeltaInputPlanSpec extends IvmParitySpecBase("cold-delta-input") with 
     }
     (0 until workers).foreach(i => assertMvCorrect(view(i), s"SELECT id FROM $source"))
 
-    val key = "spark.sql.hive.convertMetastoreParquet"
+    val key = "spark.sql.ansi.enabled"
     val sql = statement(workers)
     approved(sql) {
       spark.conf.set(key, !spark.conf.get(key).toBoolean)

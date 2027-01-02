@@ -1,6 +1,6 @@
 package org.openivm.spark.streaming
 
-import org.apache.hadoop.fs.{FileSystem, Path}
+import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -48,6 +48,30 @@ private[spark] object StreamingDependencyWitness extends Logging {
   private def upgraded(deltaId: String): String = s"upgraded-${sha256(deltaId)}"
   private def child(identity: String, tableId: String, deltaId: String): String =
     "child-" + sha256(s"$identity\n$tableId\n$deltaId")
+
+  private def firstCreationMarkers(spark: SparkSession, path: String, deltaId: String): Seq[FileStatus] = {
+    val dir = directory(path)
+    val fs  = dir.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(dir)) Seq.empty
+    else {
+      require(fs.getFileLinkStatus(dir).isDirectory, s"Invalid dependency witness directory at '$path'")
+      val prefix = s".${owner(deltaId)}."
+      fs.listStatus(dir)
+        .iterator
+        .filterNot { entry =>
+          val name = entry.getPath.getName
+          name.startsWith(prefix) && name
+            .substring(prefix.length)
+            .matches(
+              "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\.tmp"
+            ) && {
+            val status = fs.getFileLinkStatus(entry.getPath)
+            status.isFile && status.getLen == 0L
+          }
+        }
+        .toVector
+    }
+  }
 
   private def mark(fs: FileSystem, path: Path): Unit =
     if (!fs.exists(path)) StreamingTableMetadata.writeNewAtomically(fs, path, Array.emptyByteArray)
@@ -197,7 +221,10 @@ private[spark] object StreamingDependencyWitness extends Logging {
       require(digest.matches("[0-9a-f]{64}"), "Invalid staged CREATE receipt")
       if (!fs.exists(new Path(live, owner(id)))) {
         requireNativeGeneration(spark, stage, id)
-        require(!fs.exists(live), s"Unexpected replacement dependency witnesses at '$path'")
+        require(
+          firstCreationMarkers(spark, path, id).isEmpty,
+          s"Unexpected replacement dependency witnesses at '$path'"
+        )
         initialize(spark, path, id)
       }
       requireNativeGeneration(spark, path, id)
@@ -441,13 +468,16 @@ private[spark] object StreamingDependencyWitness extends Logging {
   /** The load of a CREATE that never reached certification: its receipt and nonce exist, and no owner or child
     * marker does. Registration, publication and every reader follow certification, so none can use this load.
     */
-  def uncertifiedMaterializedCreate(spark: SparkSession, path: String, properties: Map[String, String]): Boolean =
+  def uncertifiedMaterializedCreate(
+      spark: SparkSession,
+      path: String,
+      deltaId: String,
+      properties: Map[String, String]
+  ): Boolean =
     configured(spark) && properties.contains(CreateKey) && {
       val pending = receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, path))
-      val dir     = directory(path)
-      val fs      = dir.getFileSystem(spark.sessionState.newHadoopConf())
       pending.getFileSystem(spark.sessionState.newHadoopConf()).exists(pending) &&
-      (!fs.exists(dir) || fs.listStatus(dir).isEmpty)
+      firstCreationMarkers(spark, path, deltaId).isEmpty
     }
 
   def discardMaterializedCreate(spark: SparkSession, path: String): Unit = {
@@ -482,9 +512,7 @@ private[spark] object StreamingDependencyWitness extends Logging {
           "if no other relation uses that location, remove it and run CREATE again"
       )
     if (!hasOwnerWitness(spark, path, deltaId)) {
-      val dir   = directory(path)
-      val dirFs = dir.getFileSystem(spark.sessionState.newHadoopConf())
-      if (!certified || (dirFs.exists(dir) && dirFs.listStatus(dir).nonEmpty))
+      if (!certified || firstCreationMarkers(spark, path, deltaId).nonEmpty)
         StreamingTableErrors.invalid(s"Cannot certify interrupted materialized CREATE at '$path'")
       initialize(spark, path, deltaId)
     }
@@ -511,10 +539,7 @@ private[spark] object StreamingDependencyWitness extends Logging {
       target: StreamingTableTarget,
       bound: Boolean
   ): Unit = {
-    val dir     = directory(target.dataPath)
-    val fs      = dir.getFileSystem(spark.sessionState.newHadoopConf())
-    val entries = if (fs.exists(dir)) fs.listStatus(dir).toSeq else Seq.empty
-    val expected = entries match {
+    val expected = firstCreationMarkers(spark, target.dataPath, target.deltaTableId) match {
       case Seq() => !bound
       case Seq(marker) =>
         marker.isFile && marker.getLen == 0L && marker.getPath.getName == owner(target.deltaTableId)

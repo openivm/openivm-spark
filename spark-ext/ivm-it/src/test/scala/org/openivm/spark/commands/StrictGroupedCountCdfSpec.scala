@@ -73,6 +73,58 @@ class StrictGroupedCountCdfSpec extends IvmParitySpecBase("strict-grouped-count"
     check("sgc_star", "k", "COUNT(*) AS members")
   }
 
+  it("maintains MAP-derived grouping through nested maps under STRICT and AUTO") {
+    val shapes = Seq(
+      ("MAP<STRING,STRING>", "mp", (m: String) => m),
+      ("STRUCT<mp:MAP<STRING,STRING>>", "mp.mp", (m: String) => s"named_struct('mp',$m)"),
+      ("ARRAY<MAP<STRING,STRING>>", "size(mp)", (m: String) => s"array($m)")
+    )
+    for {
+      kind                                  <- Seq("group", "join", "window", "distinct", "union")
+      ((dataType, expression, wrap), index) <- shapes.zipWithIndex
+      if kind == "group" || index == 0
+      policy <- Seq("INCREMENTAL STRICT", "AUTO")
+    } {
+      val view  = s"sgc_map_${index}_${if (policy == "AUTO") "auto" else "strict"}_$kind"
+      val table = s"${view}_src"
+      val key   = if (index == 2) expression else s"element_at($expression,'tag')"
+      val query = kind match {
+        case "group" => s"SELECT $key AS k, COUNT(*) AS n FROM $table GROUP BY $key"
+        case "join" =>
+          s"SELECT element_at(s.mp,'tag') AS k, COUNT(*) AS n FROM $table s JOIN $table d ON s.id=d.id " +
+            "GROUP BY element_at(s.mp,'tag')"
+        case "window" =>
+          s"SELECT id, $key AS k, ROW_NUMBER() OVER (PARTITION BY $key ORDER BY id) AS rn FROM $table"
+        case "distinct" => s"SELECT DISTINCT $key AS k FROM $table"
+        case "union" =>
+          s"SELECT id, $key AS k FROM $table WHERE id<3 UNION ALL SELECT id, $key AS k FROM $table WHERE id>=3"
+      }
+      def payload(value: String): String = wrap(s"map('tag',$value,'other','unused')")
+      def check(): Unit = {
+        sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS")
+          .head()
+          .getAs[String]("outcome") shouldBe "incremental_executed"
+        assertMvCorrect(view, query)
+      }
+      withClue(s"$view: ") {
+        sql(s"CREATE TABLE $table (id INT, mp $dataType) USING DELTA")
+        val (before, after) =
+          if (kind == "distinct" || kind == "union") ("'old'", "'new'")
+          else ("CAST(X'81' AS STRING)", "CAST(X'82' AS STRING)")
+        sql(s"INSERT INTO $table VALUES (1,${payload("'ordinary'")}),(2,${payload(before)})")
+        sql(
+          s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+            s"REFRESH POLICY $policy AS $query"
+        )
+        sql(s"INSERT INTO $table VALUES (3,${payload("'other'")}),(3,${payload("'other'")}),(4,NULL)")
+        check()
+        sql(s"UPDATE $table SET mp=${payload(after)} WHERE id=2")
+        sql(s"DELETE FROM $table WHERE id=1 OR id=3")
+        check()
+      }
+    }
+  }
+
   it("publishes COUNT(*) and SUM to a STRICT child when groups disappear and return") {
     check("sgc_child", "k", "COUNT(*) AS n, SUM(v) AS total", child = true)
   }

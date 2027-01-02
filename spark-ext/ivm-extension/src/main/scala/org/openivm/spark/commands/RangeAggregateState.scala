@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import org.openivm.spark.common.SparkRelease
+
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
 import scala.util.control.NonFatal
@@ -109,7 +111,8 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
         batch.startVersionExclusive,
         batch.endVersionInclusive,
         allowMaintenance = true,
-        read = read
+        read = read,
+        keepContract = true
       )
       // A log input is read from its Delta log (LogInputs).
       val raw =
@@ -532,8 +535,8 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
           !snapshots.versions.get(b.baseTable).contains(b.endVersionInclusive)
       )
     ) return None
-    val settings = Seq(
-      spark.version,
+    def settings(version: String) = Seq(
+      version,
       conf.ansiEnabled.toString,
       conf.caseSensitiveAnalysis.toString,
       conf.sessionLocalTimeZone,
@@ -553,8 +556,9 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
         .json
     def keyNames(input: Input, keys: Vector[Key]): String =
       keys.map(k => s"${input.source.schema(k.position).name}${if (k.plusOne) "+1" else ""}").mkString("[", ",", "]")
-    def sign(versions: Seq[String], groups: Seq[String]): String = hash(settings + versions.mkString + groups.mkString)
-    def signed(read: Map[String, Set[String]], before: Boolean): String = {
+    def sign(versions: Seq[String], groups: Seq[String], version: String): String =
+      hash(settings(version) + versions.mkString + groups.mkString)
+    def signed(read: Map[String, Set[String]], before: Boolean, version: String): String = {
       val versions = snapshots.sources.sortBy(_.name).map { s =>
         val version = if (before) bySource.get(s.name).map(_.startVersionExclusive).getOrElse(s.version) else s.version
         Seq(
@@ -570,14 +574,14 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
       val groups = plan.inputs.map { in =>
         Seq(in.source.name, keyNames(in, in.positive), keyNames(in, in.negative)).map(hash).mkString
       }
-      sign(versions, groups)
+      sign(versions, groups, version)
     }
-    def digest(before: Boolean): String = signed(read, before)
+    def digest(before: Boolean): String = signed(read, before, SparkRelease.of(spark, query))
     // An engine before #319 signed every column a `SELECT *` in a CTE or a subquery brings in.
-    def referenced: String = signed(SourceReadColumns.referenced(query), before = true)
+    def referenced(version: String): String = signed(SourceReadColumns.referenced(query), true, version)
     // The signature a generation stamped before #297: every column, with comments, and key positions, as the
     // sources were when it was stamped.
-    def legacy: Option[String] = scala.util.Try {
+    def legacy(version: String): Option[String] = scala.util.Try {
       def at(s: Source): StructType = bySource.get(s.name).fold(s.schema) { b =>
         DeltaTableVersion.schemaAt(spark, DeltaLog.forTable(spark, new Path(s.dataPath)), b.startVersionExclusive)
       }
@@ -598,11 +602,16 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
           keys.map(k => k.copy(position = stamped.fieldIndex(in.source.schema(k.position).name)))
         Seq(in.source.name, positions(in.positive).toString, positions(in.negative).toString).map(hash).mkString
       }
-      sign(versions, groups)
+      sign(versions, groups, version)
     }.toOption
     val old = previous.map(v =>
       decode(v)
-        .filter(g => g.signature == digest(true) || g.signature == referenced || legacy.contains(g.signature))
+        .filter(g =>
+          Seq(SparkRelease.of(spark, query), spark.version).distinct.exists(version =>
+            g.signature == signed(read, true, version) ||
+              g.signature == referenced(version) || legacy(version).contains(g.signature)
+          )
+        )
         .getOrElse(return None)
     )
     val prior = old.map(_.read(spark, location))

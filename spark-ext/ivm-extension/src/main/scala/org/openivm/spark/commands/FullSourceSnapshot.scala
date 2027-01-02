@@ -32,7 +32,13 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, MapType, StringType, StructType, UserDefinedType}
-import org.openivm.spark.common.{DeltaTableVersion, MvMetadata, SqlSettingsDigestInput, StatementSnapshots}
+import org.openivm.spark.common.{
+  DeltaTableVersion,
+  MvMetadata,
+  SparkRelease,
+  SqlSettingsDigestInput,
+  StatementSnapshots
+}
 
 import java.security.MessageDigest
 import scala.util.control.NonFatal
@@ -87,8 +93,9 @@ private[commands] object FullSourceSnapshot {
       plans: Seq[LogicalPlan] = Nil
   ): String =
     settingsDigest(
-      spark.version,
-      SqlSettingsDigestInput(spark, ignoredBy(spark, plans)),
+      s"${SparkRelease(spark.version)}:semantic",
+      SqlSettingsDigestInput.semantic(spark, ignoredBy(spark, plans)) ++ SqlSettingsDigestInput
+        .readVersion(spark, plans),
       ignoreBinaryOutputStyle,
       ignorePartitionSizing
     )
@@ -103,9 +110,9 @@ private[commands] object FullSourceSnapshot {
       plans: Seq[LogicalPlan] = Nil
   ): List[String] = {
     val input = SqlSettingsDigestInput(spark, ignoredBy(spark, plans))
-    (input :: SqlSettingsDigestInput.registrations(spark, input))
-      .map(settingsDigest(spark.version, _, ignoreBinaryOutputStyle, ignorePartitionSizing))
-      .distinct
+    (settings(spark, ignoreBinaryOutputStyle, ignorePartitionSizing, plans) ::
+      (input :: SqlSettingsDigestInput.registrations(spark, input))
+        .map(settingsDigest(spark.version, _, ignoreBinaryOutputStyle, ignorePartitionSizing))).distinct
   }
 
   private def ignoredBy(spark: SparkSession, plans: Seq[LogicalPlan]): Set[String] =
@@ -115,7 +122,7 @@ private[commands] object FullSourceSnapshot {
     val input = SqlSettingsDigestInput(spark, ignoredBy(spark, plans))
     def matches(settings: Map[String, String]): Boolean =
       settingsDigest(spark.version, settings, ignoreBinaryOutputStyle = false, ignorePartitionSizing = false) == stored
-    matches(input) || SqlSettingsDigestInput
+    stored == settings(spark, plans = plans) || matches(input) || SqlSettingsDigestInput
       .registrations(spark, input)
       .exists(settings => settings != input && matches(settings))
   }
@@ -151,14 +158,21 @@ private[commands] object FullSourceSnapshot {
       spark: SparkSession,
       clockPlan: LogicalPlan,
       scopePlan: LogicalPlan,
-      legacy: Boolean
+      legacy: Boolean,
+      semantic: Boolean = false
   ): Iterator[(String, String, Boolean)] = {
     val conf    = spark.sessionState.conf
     val ignored = ignoredBy(spark, Seq(clockPlan, scopePlan))
     val raw =
-      if (legacy) SqlSettingsDigestInput(spark, ignored)
+      if (semantic)
+        SqlSettingsDigestInput.semantic(spark, ignored) ++
+          SqlSettingsDigestInput.readVersion(spark, Seq(clockPlan, scopePlan))
+      else if (legacy) SqlSettingsDigestInput(spark, ignored)
       else SqlSettingsDigestInput.effective(spark, ignored)
-    val version                     = if (legacy) spark.version else s"${spark.version}:effective"
+    val version =
+      if (semantic) s"${SparkRelease(spark.version)}:semantic:effective"
+      else if (legacy) spark.version
+      else s"${spark.version}:effective"
     val flags                       = if (legacy) readFlags else Vector("false", "true")
     val corrupt                     = "spark.sql.files.ignoreCorruptFiles"
     val missing                     = "spark.sql.files.ignoreMissingFiles"
@@ -180,7 +194,8 @@ private[commands] object FullSourceSnapshot {
     val current          = (Iterator.single(live) ++ Iterator.single(raw).filterNot(_ == live)).map(_ -> lenient)
     (current ++ prior)
       .flatMap { case (input, wasLenient) =>
-        SqlSettingsDigestInput.registrations(spark, input).iterator.map(_ -> wasLenient)
+        (if (semantic) List(input) else SqlSettingsDigestInput.registrations(spark, input)).iterator
+          .map(_ -> wasLenient)
       }
       .map { case (input, wasLenient) =>
         def digest(ignoreStyle: Boolean) =

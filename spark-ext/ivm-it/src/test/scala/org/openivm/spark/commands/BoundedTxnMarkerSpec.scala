@@ -146,11 +146,10 @@ class BoundedTxnMarkerSpec extends IvmParitySpecBase("bounded-txn-marker") with 
     refuse(json.writeValueAsString(legacy))
 
     RetainedDeltaRows.prepare(spark, view, intent.get)
-    guarded(view) shouldBe "incremental_executed"
+    guarded(view) shouldBe "no_pending_deltas"
     mvDataVersion(view) shouldBe end
     RetainedDeltaRows.pending(spark, view) shouldBe None
     assertMvCorrect(view, query)
-    guarded(view) shouldBe "no_pending_deltas"
     sql(s"DELETE FROM $src WHERE id = 2")
     guarded(view) shouldBe "incremental_executed"
     val next = log(view).update().transactions

@@ -86,6 +86,73 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
   }
 
   describe("DeltaSourceChanges") {
+    it("replays exact partial publications but refuses unstamped or stale-receipt unscoped overwrites") {
+      val table = create("publication", cdf = true)
+      spark.sql(s"INSERT INTO $table VALUES (1,'a')")
+      spark.sql(s"INSERT INTO $table VALUES (2,'b')")
+      val source = log(table)
+      val txn    = source.startTransaction(None, None)
+      val receipt = Map(
+        "openivm.publication.generation" -> source.update().metadata.id,
+        "openivm.publication.version"    -> "1",
+        "openivm.publication.commit"     -> "3",
+        "openivm.publication.refreshId"  -> "partial-publication"
+      )
+      txn.updateMetadata(txn.metadata.copy(configuration = txn.metadata.configuration ++ receipt))
+      val operation = DeltaOperations.Write(org.apache.spark.sql.SaveMode.Overwrite, Some(Nil))
+      txn.commit(txn.writeFiles(spark.sql("SELECT 3 AS id, 'c' AS v")), operation)
+      Seq("log", "cdf").foreach { mode =>
+        val changes = plan(table, 2, 3, mode)
+        changes.overwrites shouldBe empty
+        assertChanges(changes, "(3,'c','insert',3L)")
+        val skipListed = plan(table, 2, 3, mode, skip = true)
+        skipListed.overwrites shouldBe empty
+        skipListed.insertOnly shouldBe true
+        assertChanges(skipListed, "(3,'c','insert',3L)")
+      }
+      Seq(false, true).foreach { restamp =>
+        val next = source.startTransaction(None, None)
+        if (restamp) next.updateMetadata(next.metadata.copy(configuration = next.metadata.configuration ++ receipt))
+        val version = next.commit(next.writeFiles(spark.sql("SELECT 4 AS id, 'd' AS v")), operation)
+        Seq("log", "cdf").foreach { mode =>
+          intercept[IllegalArgumentException](plan(table, version - 1, version, mode)).getMessage should include(
+            "Incomplete unscoped Delta overwrite"
+          )
+        }
+      }
+    }
+
+    it("skips a publication of net changes but restarts at one that replaced every row or doesn't say so") {
+      val table  = create("publication_skip")
+      val source = log(table)
+      spark.sql(s"INSERT INTO $table VALUES (1,'a')")
+      def publish(tag: Option[String], retired: Int, repairs: Boolean = false): DeltaSourceChanges.Plan = {
+        val txn     = source.startTransaction(None, None)
+        val version = txn.snapshot.version + 1L
+        val receipt = (Map("generation" -> "g", "version" -> "1", "commit" -> version.toString, "refreshId" -> "r") ++
+          (if (repairs) Some("originalVersion" -> (version - 1L).toString) else None))
+          .map { case (key, value) => s"openivm.publication.$key" -> value }
+        txn.updateMetadata(txn.metadata.copy(configuration = txn.metadata.configuration ++ receipt))
+        val removed   = txn.filterFiles().take(retired).map(_.remove)
+        val operation = DeltaOperations.Write(org.apache.spark.sql.SaveMode.Overwrite, Some(Nil), userMetadata = tag)
+        txn.commit(removed ++ txn.writeFiles(spark.sql("SELECT 3 AS id, 'c' AS v")), operation)
+        plan(table, version - 1L, version, skip = true)
+      }
+      publish(Some(DeltaSourceChanges.NetPublication + ";more"), 1).overwrites shouldBe empty
+      for (tag <- Seq(Some(DeltaSourceChanges.WholePublication), None)) {
+        val whole = publish(tag, 1)
+        whole.overwrites should have size 1
+        whole.skipped shouldBe empty
+      }
+      spark.sql(s"INSERT INTO $table VALUES (4,'d')")
+      val partial = publish(None, 1)
+      partial.overwrites shouldBe empty
+      partial.skipped should have size 1
+      publish(None, 1, repairs = true).overwrites should have size 1
+      spark.sql(s"DELETE FROM $table")
+      publish(None, 0).overwrites should have size 1
+    }
+
     it("skips a mixed MERGE atomically but keeps duplicate appends and business tombstones in both modes") {
       val table = create("mixed", cdf = true)
       spark.sql(s"INSERT INTO $table VALUES (1,'old'),(2,'copy'),(2,'copy')")

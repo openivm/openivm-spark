@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import org.openivm.spark.common.SparkRelease
+
 import com.fasterxml.jackson.databind.node.ArrayNode
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.internal.Logging
@@ -776,7 +778,8 @@ private[commands] object MaintainedReads extends Logging {
       meta: MvMetadata,
       index: Int,
       summary: Summary,
-      inputs: Seq[(CdfCreateSnapshots.Source, Policy)]
+      inputs: Seq[(CdfCreateSnapshots.Source, Policy)],
+      release: String
   ): String = {
     val conf = spark.sessionState.conf
     def signed(source: CdfCreateSnapshots.Source, policy: Policy): Seq[String] =
@@ -816,7 +819,7 @@ private[commands] object MaintainedReads extends Logging {
         index.toString,
         summary.input
       ) ++ content(summary) ++ read ++ baselines(meta, inputs) ++ Seq(
-        spark.version,
+        release,
         conf.ansiEnabled.toString,
         conf.caseSensitiveAnalysis.toString,
         conf.sessionLocalTimeZone,
@@ -840,6 +843,8 @@ private[commands] object MaintainedReads extends Logging {
       }
     }
   }
+
+  @volatile private[commands] var exactBuildForTesting = false
 
   private[commands] final case class Generation(version: Long, path: Path)
 
@@ -1310,7 +1315,15 @@ private[commands] object MaintainedReads extends Logging {
         } yield (source, policy)
       }
       if (inputs.size != summary.inputs.size) unavailable(summary, "no_replay_policy", -1L)
-      else Some((group, inputs, signature(spark, input.meta, index, summary, inputs)))
+      else {
+        def folder(release: String): String = signature(spark, input.meta, index, summary, inputs, release)
+        val current = folder(if (exactBuildForTesting) spark.version else SparkRelease.of(spark, summary.node))
+        // An earlier engine signed the exact Spark build. Its folder stays in use in place, since not every store
+        // renames a folder atomically.
+        val kept =
+          Seq(current, folder(spark.version)).find(name => Try(fs.exists(new Path(root, name))).getOrElse(false))
+        Some((group, inputs, kept.getOrElse(current)))
+      }
     }
     // The cut and policy are fixed for each input; summaries can start from different generations.
     val imagesAt = mutable.Map.empty[(String, Long), DataFrame]

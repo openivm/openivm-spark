@@ -3,6 +3,13 @@
 The bridge classifies materialized-view queries (via openivm's `PRAGMA
 compile_refresh`) and dispatches to one of several Spark-side rewrite paths:
 
+On Spark 3.5, generated source-change consolidation leaves signed rows
+separate when its keys read a MAP, including one nested in a STRUCT or ARRAY.
+The downstream scalar projection or grouping still consumes every change
+with its original weight; this does not switch the view to full refresh.
+Spark 4.1 keeps its native consolidation. Existing output-key and row-bag
+comparison type restrictions are unchanged.
+
 A qualified source can share the MV's unqualified name when it lives in a
 different schema. OpenIVM keeps the input and MV separate without changing the
 view definition or its Spark table names.
@@ -105,12 +112,40 @@ uses it. Removing the opt-in or changing another declaration property still refu
 An identical CREATE IF NOT EXISTS on a previously published view leaves foreign
 destination rows untouched until REFRESH; first CREATE and interrupted first-publication
 retries still publish the new view's own snapshot.
+If an interrupted first publication has no registered destination, `SHOW OPENIVM
+REFRESH ELIGIBILITY` returns `lifecycle_required` with `public_relation_missing`.
+Repeat the identical CREATE IF NOT EXISTS to finish publication before REFRESH.
 Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
 (subject to retention) and `openivm.publication.reason=replace_takeover`.
 A concurrent destination change refuses the commit. Schema/type/location checks
-and other-publisher ownership still refuse; the default remains parity-only.
+and a still-registered publisher's ownership still refuse; the default remains parity-only.
+After an OpenIVM DROP, a new CREATE with `openivm.publish.replace=true` may
+reclaim the retained table when its previous generation is no longer registered.
+Do not reclaim after restoring OpenIVM state to an older point than the live
+catalog and Delta tables: an out-of-date catalog can omit a live publisher.
 Existing STRICT consumers, including clocked views, consume a takeover's proven
 row changes; its publication reason is a receipt, not a change to the table contract.
+Exact log/CDF readers also replay partial publications when joined to skip-listed
+inputs, preserving those inputs' accepted rows. This requires the publication's
+own commit receipt; inherited or stale receipt metadata is not proof.
+When the published table itself is skip-listed, the reader accepts insert-only
+publications and skips publications that change or remove existing rows. It
+restarts the input, as at any replacement of the whole table, at these:
+
+- a `REFRESH ... FULL` of the publisher, with or without `openivm.publish.replace`
+- an `ALTER ... RESUME INPUTS` or `ALTER ... SET REFRESH POLICY` of the publisher
+  that publishes
+- a `CREATE OR REPLACE` of the publisher with another definition, and a handoff
+  with `openivm.publish.previous`
+- a CREATE that takes over or reclaims the table with `openivm.publish.replace`,
+  and a REFRESH that repairs what another writer changed
+- every change to a table with an ARRAY, MAP or STRUCT column
+
+With `spark.openivm.deltaInputs.skipChangeCommits.onReset=fail` the reader's
+refresh refuses instead. The publication's commit says which kind it is, in front
+of the session's own `spark.databricks.delta.commitInfo.userMetadata`. One from a
+build that didn't say so restarts the input if it rewrote every file or repaired
+another writer's change.
 Multiple CREATE OR REPLACE rebuilds in the same continuous Delta log are read as
 the net change from the accepted cut, including before the publisher retakes the
 table. Each intervening commit must preserve the reader's other contracts.
@@ -139,7 +174,10 @@ the full-copy writer from the schedule. Do not use adapter drop/rebuild for
 cutover. Existing external readers still use `sales`; `ref()` names the MV.
 
 **Recovery.** If CREATE stops, replay the identical `IF NOT EXISTS` statement
-with the original guard. After a stopped refresh, retry REFRESH. The MV's
+with the original guard. After a stopped refresh, retry REFRESH. An identical
+CREATE IF NOT EXISTS may precede that retry: when the backing cut is ahead of
+its acknowledgement, it validates the existing declaration and destination
+but leaves rows and metadata unchanged for REFRESH to recover. The MV's
 committed state can be ahead of publication, never use an unacknowledged cut
 as a source. A committed publication records its cursor atomically with the
 rows; an idle refresh advances only metadata. Row-local changes use signed
@@ -149,9 +187,19 @@ snapshots. Use `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1 FULL` for an explicit
 rebuild when change history has expired. If the identity, schema or external
 write guard fails, stop and reconcile; never advance the guard blindly.
 
+A recovered CREATE retains its original source-commit witnesses. A rewritten
+source commit at the same table ID and version refuses before the saved load
+is reused or published.
+
 A downstream `INCREMENTAL STRICT` view can consume a public table's ordinary
 overwrite-mode writes (including `INSERT OVERWRITE`) from a verified Delta
 change feed. A receipt-only publication has no row changes. The public table
+can be published again without invalidating the consumer's maintained state:
+the six `openivm.publication.*` receipt fields (`generation`, `version`,
+`commit`, `refreshId`, `originalVersion`, and `reason`) do not change its read
+contract. This includes range aggregates and publications that arrive after a
+refresh has collected its source cut; that refresh keeps the collected cut
+and leaves the later rows for its next run. The public table
 must keep its registered identity and compatible metadata, and its complete
 feed must be readable from the consumer's acknowledged version. This does
 not change `skipChangeCommits` or treat a dropped and recreated table as the
@@ -589,8 +637,25 @@ An unprovable scope fails before the target or its consumption cursors change.
 If a snapshot-pinned lookup precludes keyed repair, the rejection does not
 leave a pending pinned operation.
 
-CREATE and each snapshot rebuild record the Spark version and a digest of
-the SQL settings that computed the rows. Ordinary incremental refreshes check
+CREATE and each snapshot rebuild record the Apache Spark line (major.minor)
+and a digest of the SQL settings that computed the rows. Patch releases and
+numeric vendor builds with dot or hyphen separators within one line are equivalent
+(for example, `4.1.1.101`, `4.1.2.202` and `4.1.1.5.5-20270115`);
+moving between `3.5` and `4.1` still requires a new baseline.
+New fingerprints use effective values of named semantic settings (time zone,
+ANSI, legacy, parser, datetime, decimal, collation, timestamp write precision
+and file-read policies), whether set or defaulted, plus the registrations and
+options of catalogs the
+query reads. The optimizer settings that can change rows, not only the plan,
+count once they differ from Spark's default. Other settings, including unknown
+vendor settings, do not count, whether explicit or defaulted. Execution sizing,
+adaptive tuning, UI retention and V-Order settings do not change these fingerprints.
+For `spark.sql.parquet.outputTimestampType`, `INT96` and `TIMESTAMP_MICROS`
+are equivalent because both preserve microseconds; switching to or from
+`TIMESTAMP_MILLIS` changes the fingerprint because it truncates persisted values.
+Existing fingerprints retain their historical checks
+on the same build; rebuild under the new engine to adopt the new format.
+Ordinary incremental refreshes check
 both before retaining rows, even on idle, metadata-only or net-zero cuts.
 For example, the session time zone can change `CAST(ts AS DATE)`
 ([#651](https://github.com/openivm/openivm-spark/issues/651)). With ANSI off,
@@ -601,6 +666,9 @@ changing `spark.sql.legacy.sizeOfNull` from `true` to `false` changes
 On mismatch, `INCREMENTAL STRICT` refuses before writing or advancing cursors
 (`sql_settings_unproven`). Restore the original settings or run `REFRESH
 MATERIALIZED VIEW name FULL` to record a new baseline under the same policy.
+Run `FULL` in the scheduled refresh's session profile, or match its effective
+SQL settings before running the command. The command records the settings of
+the session that executes it, not those of the next scheduled refresh.
 `AUTO` and `INCREMENTAL` recompute from captured inputs (`full_refresh_executed`,
 reason `sql_settings_changed`), then can refresh incrementally again.
 `ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS` cannot recompute;
@@ -766,16 +834,14 @@ matches NaN, and only `<=>` matches NULL to NULL. The row comparison
 still checks the original floating-point bits, so a sign-only payload
 change is not lost.
 
-**Settings a view records.** OpenIVM reads `spark.sql.*` entries from the
-SQLConf registry through their typed getters and string converters. Unlike
-the display list this includes internal entries and resolves fallback values.
-An internal default is represented by absence, even after lazy registration
-or an explicit `SET` to that default. Explicit unregistered settings count
-too. This covers ANSI, parser, time policy, reader and new SQL options without
-a list of semantic switches. Older digests must still match their original
-representation on the same runtime.
+**Settings a view records.** OpenIVM reads the named settings above through
+their typed getters and string converters, so internal entries and fallback
+values resolve as Spark uses them. A setting outside that list does not count,
+even when a Spark extension or vendor build lets it change rows: recreate or
+rebuild the view after changing one. Older digests must still match their
+original representation on the same runtime.
 
-For ordinary incremental rows, the digest excludes execution tuning
+Execution tuning stays outside the list
 (`spark.sql.adaptive.*`, `spark.sql.autoBroadcastJoinThreshold`,
 `spark.sql.optimizer.runtime*`), `spark.sql.shuffle.partitions` and
 `spark.sql.files.{openCostInBytes,maxPartitionBytes,minPartitionNum,maxPartitionNum}`.
@@ -795,13 +861,11 @@ them, a second digest must match even the formerly excluded values.
 
 The shared settings input also leaves out
 `spark.sql.warehouse.dir`, which only places tables a statement creates, and
-the options `spark.sql.catalog.<name>.<option>` of a registered catalog whose
-tables and functions the view's query never uses. The registration
-`spark.sql.catalog.<name>` always counts, because it changes how names
-resolve. A view recorded before this rule keeps matching while those settings
-keep their values; after it is recreated or rebuilt they can change freely.
-The opt-in grouped window state still hashes every setting, so an earlier
-release can read it; after either kind changes, its view refreshes through the
+the registration `spark.sql.catalog.<name>` and options of a catalog whose
+tables and functions the view's query never uses. A view recorded before this
+rule keeps matching while those settings keep their values; after it is
+recreated or rebuilt they can change freely. The opt-in grouped window state
+records the same settings; after one changes, its view refreshes through the
 ordinary incremental window path.
 
 **Upgrading incremental views.**
@@ -1360,13 +1424,16 @@ GROUP BY s.region_id, r.label;
 
 `log` reads affected Delta files, including deletion vectors. `cdf` requires
 an enabled change feed and reads bounded ranges. Delta's standard CDF text
-decoding can replace malformed UTF-8. A non-skipping, single-source
-projection that copies a `STRING` column or filters on it, or an aggregate
-that groups by a `STRING` column, can instead preserve the original bytes
-on both change images and in the corresponding intercept cascade. This
-applies to supported, non-clocked scalar results without joins. A derived
-expression such as `hex(s)` alone does not select this path. Retained
-appends keep their existing decoder.
+decoding can replace malformed UTF-8. Supported non-skipping projections,
+DISTINCT and grouping keys preserve text in Catalyst until their expressions
+have been evaluated, including map/array elements, struct fields, substring,
+JSON functions, concatenation, CASE and BINARY-to-STRING casts. Supported
+UNION arms use the same exact-text path even when they share one source.
+The existing deterministic-expression, result-type and historical-state
+proofs still apply; unsupported shapes keep their existing refusal or
+recovery decisions rather than bypassing those proofs. Change images and
+their intercept cascades retain the original bytes. Retained appends keep
+their existing decoder.
 
 Single-source CDF windows partitioned by `STRING` also use the original
 bytes to identify changed partitions. Clocked event windows and ranked
@@ -2333,6 +2400,9 @@ STRICT reader uses the change feed instead when its acknowledged source ID,
 path, watermark, metadata and complete file range are verified (see
 [Publishing to a plain Delta table](#publishing-to-a-plain-delta-table-and-taking-over-production-data)). `spark.openivm.deltaInputs.replacementDiff.enabled=false` turns it
 off.
+This also covers a replacement that changed the input's ID before a `RESTORE`
+returned it to a snapshot with the original ID, when the log proves both
+transitions. Appends preserved by or made after the restore are included.
 `INCREMENTAL STRICT` normally rejects that recomputation without writing.
 `REFRESH MATERIALIZED VIEW <name> FULL` recomputes it in place and keeps its
 policy and the views that read it, and the refusal names it. A
@@ -2525,6 +2595,14 @@ with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this
 proof. Older interrupted loads without the precommit proof retain their existing
 recovery restrictions.
 
+For an unpublished `INCREMENTAL STRICT` partitioned window over ordinary CDF
+inputs (no clock, per-source policy or time-travel pin), a retry can reuse the
+sealed table without a `FULL` refresh. After verifying the original CREATE proof,
+it compares the stored rows, including duplicates, with the defining query at
+the recorded input versions. Only a match establishes the retry's window SQL
+settings. Missing files or different rows prevent publication; a client query
+hash alone does not establish those settings.
+
 Initial-load proofs are published through a no-replace atomic rename. Publishing
 identical bytes again is idempotent, including concurrent publishers and Delta
 commit retries. Different bytes refuse with `OPENIVM_CREATE_PROOF_CONFLICT`
@@ -2533,6 +2611,11 @@ Abandoned
 temporary files or partial final proofs never authorize recovery: an incomplete
 final proof can fall back only to the exact matching durable precommit evidence.
 A complete mismatched final proof still refuses.
+If the driver stopped before renaming the first dependency owner marker, an
+empty temporary file written for that exact Delta generation does not prevent
+the original CREATE from finishing. The temporary is not an ownership proof:
+the original CREATE receipts are still required, and a child marker, another
+generation's owner, or an unfamiliar file prevents first certification.
 If a recorded CREATE attempt has lost its Delta history, its surviving files are
 kept and the retry refuses rather than treating them as an uncommitted load.
 Retiring a known Delta generation during DROP or replacement also retires its
@@ -2905,6 +2988,11 @@ resolved Delta source by physical identity, even through an alias or path.
 
 ### Interrupted CREATE
 
+If a CDF CREATE stopped after installing its public view but before registering the materialized view,
+repeat the identical `CREATE MATERIALIZED VIEW IF NOT EXISTS`. The retry keeps the public view only if
+its definition and properties match, it reads the original backing table, and that table's completed
+CREATE proof verifies. It does not drop or replace a different view with the same name.
+
 With a Delta catalog and intercepted changes, CREATE publishes the catalog row
 and then a completed-refresh witness in the view's state. If that witness write
 fails, or the driver stops between the two, the next `REFRESH` of the same
@@ -2919,6 +3007,31 @@ After the initial load, `CREATE` reads the committed Delta table ID before
 publishing the view. For connection or socket timeouts and service-busy
 responses such as HTTP 503, it retries only that read, not the load, after
 0.5, 1 and 1.5 seconds. A missing or unreadable ID still prevents publication.
+
+With required (`NOT NULL`) columns, the first Delta commit declares the schema
+before the initial rows are written. If the driver stops, rerun the same CREATE.
+For a proved, unpublished CDF load, the retry can seal an already committed
+append without rewriting it. If only the empty declaration committed, it can
+instead replay the original input snapshots and recorded clock, committing the
+rows and seal together. Both keep the table ID and leave uncommitted Parquet
+files untouched. Another catalog claim, an unproved commit, or an input cut
+that cannot be replayed prevents recovery.
+
+For a fresh CDF load without required columns, CREATE writes the direct or backing table
+in a private directory when the destination supports a same-filesystem, no-overwrite
+rename (local filesystem or ABFS). In a managed `Tables` layout the private directory
+is under `Files`; for an absent external destination it is under the work root.
+A stop before promotion leaves no partial table at the public name. Repeat CREATE to
+load a fresh input cut. A stop after promotion uses the existing committed-load checks.
+This does not authorize recovery of historical unlogged Parquet: if a previous
+attempt of a view stored directly under its public name left files but its Delta
+history is missing, CREATE still refuses. A separate backing folder without Delta
+history is OpenIVM's own: CREATE clears it and loads there.
+
+For an unregistered direct CDF table with required columns and only empty Delta log
+directories, repeat `CREATE MATERIALIZED VIEW IF NOT EXISTS`. CREATE verifies the
+target is unclaimed and installs just the pending schema in version zero before writing
+any rows. It neither deletes the directories nor adopts any data.
 
 A managed lakehouse such as Fabric registers every table folder that holds a
 `_delta_log`. A CREATE cancelled before its initial load's first Delta commit
@@ -4007,8 +4120,8 @@ Spark value is then used unchanged. It is applied only to the REFRESH's isolated
 session: CREATE, the calling session, sibling refreshes and ordinary SQL keep
 their own value. It tunes planning cost only, so it does not change refresh
 types or rows. Persisted-state fingerprints (the FULL no-op source snapshot and
-the grouped-state identity) are computed from the value the refresh inherited,
-so toggling the gate never invalidates existing state.
+the grouped-state identity) leave the setting out, and earlier ones are checked with
+the value the refresh inherited, so toggling the gate never invalidates existing state.
 
 Set `spark.openivm.profile.refresh` in the issuing session to override its startup default for subsequent commands.
 With `spark.openivm.profile.refresh=true`, `SHOW OPENIVM REFRESH PROFILE` records
@@ -4306,8 +4419,13 @@ retry. With no pending deletion, dropping a missing view with `IF EXISTS`
 neither opens the state-sync destination nor creates a snapshot. It does
 remove an initial load that an interrupted CREATE of that name left before
 certification, as described in [Streaming tables](STREAMING_TABLES.md).
-If an older CREATE failed while capturing a retained input, the next CREATE
-can report `Incomplete MV registration` even though no table exists.
+A sibling's snapshot can capture an unfinished CREATE's input store before
+its registration. The eligibility probe reports `registration_missing`, so
+the identical `CREATE MATERIALIZED VIEW IF NOT EXISTS` can perform guarded
+recovery before REFRESH. Recovery still checks declaration, ownership and
+load proofs; a V3 restore keeps the portable Delta-input identity when the
+new driver uses a different local state directory.
+For an older failed retained-input capture with no table,
 `DROP MATERIALIZED VIEW name` (with or without `IF EXISTS`) removes the
 unpublished input store and publishes its removal. It refuses a partial
 catalog record, an existing target, or state it cannot identify as an
@@ -4361,11 +4479,13 @@ returns `PASS`, `FAIL` or `UNAVAILABLE` with a reason.
 `RESTRICT`. A root with dependent materialized views or streaming tables
 raises `OPENIVM_DROP_RESTRICTED` before any reader is removed or stopped.
 `IF EXISTS` ignores a missing root only. `CASCADE` explicitly removes the
-readers, leaves first. A successful DROP returns one row per dependent (`dropped_dependent`, `kind`)
-in removal order, not a row for the requested view. `dropped_dependent` is
-fully qualified (for example, `spark_catalog.sales.daily`). A leaf or a
-missing `IF EXISTS` target returns no rows. An MV-only cascade also logs a
-single `WARN` listing the same qualified names in the same order.
+readers, leaves first. Overlapping cascades recheck the remaining readers
+before dropping them; an already-removed root is a no-op even without
+`IF EXISTS`. A successful DROP returns one row per dependent it removed
+(`dropped_dependent`, `kind`) in removal order, not a row for the requested view.
+`dropped_dependent` is fully qualified (for example, `spark_catalog.sales.daily`).
+A leaf or an ignored missing root returns no rows. An MV-only cascade also
+logs a single `WARN` listing the same qualified names in the same order.
 
 Before upgrading a job that intentionally removes a whole graph, change the
 statement to `DROP MATERIALIZED VIEW IF EXISTS p CASCADE` or drop leaves first.

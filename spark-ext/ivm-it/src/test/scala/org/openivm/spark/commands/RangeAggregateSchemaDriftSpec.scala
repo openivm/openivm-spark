@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 
-import org.openivm.spark.common.{MvCatalog, MvMetadata, MvProjectionSource, RefreshProfileCatalog}
+import org.openivm.spark.common.{MvCatalog, MvMetadata, MvProjectionSource, RefreshProfileCatalog, SourceColumns}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** Range groups stay incremental across source edits that no group reads (#297). */
@@ -117,7 +117,7 @@ class RangeAggregateSchemaDriftSpec extends IvmParitySpecBase("range-schema-drif
   }
 
   // The signature a generation carried before #297: every source column with its comment, and key positions.
-  private def legacySignature(m: MvMetadata): String = {
+  private def legacySignature(m: MvMetadata, readColumns: Boolean = false): String = {
     def hash(data: String): String =
       MessageDigest
         .getInstance("SHA-256")
@@ -136,19 +136,50 @@ class RangeAggregateSchemaDriftSpec extends IvmParitySpecBase("range-schema-drif
     val schemas   = m.sourceTables.map(n => n -> spark.table(n).schema).toMap
     val snapshots = CdfCreateSnapshots.capture(spark, m.sourceTables, schemas, Nil, query)
     val plan      = RangeAggregateState.analyze(spark, snapshots, query).get
+    val read      = SourceReadColumns.of(query)
     val versions = snapshots.sources.sortBy(_.name).map { s =>
-      Seq(
-        s.name,
-        s.dataPath,
-        s.tableId,
-        s.schema.json,
-        s.version.toString,
-        MvProjectionSource.outputNames(spark, s.name).toString
-      ).map(hash).mkString
+      val schema = if (readColumns) {
+        val physical = org.apache.spark.sql.delta.DeltaLog
+          .forTable(spark, new org.apache.hadoop.fs.Path(s.dataPath))
+          .getSnapshotAt(s.version)
+          .metadata
+          .schema
+        Seq(
+          SourceColumns.withoutComments(SourceColumns.readOnly(s.schema, read.get(s.name))).json,
+          SourceColumns.readOnly(SourceColumns.withIdentityOnly(physical), read.get(s.name)).json
+        )
+      } else Seq(s.schema.json)
+      (Seq(s.name, s.dataPath, s.tableId) ++ schema ++
+        Seq(s.version.toString, MvProjectionSource.outputNames(spark, s.name).toString)).map(hash).mkString
     }
-    val groups =
-      plan.inputs.map(in => Seq(in.source.name, in.positive.toString, in.negative.toString).map(hash).mkString)
+    val groups = plan.inputs.map { in =>
+      val keys = if (readColumns) {
+        Seq(in.positive, in.negative).map { positions =>
+          positions
+            .map(k => s"${in.source.schema(k.position).name}${if (k.plusOne) "+1" else ""}")
+            .mkString("[", ",", "]")
+        }
+      } else Seq(in.positive.toString, in.negative.toString)
+      (in.source.name +: keys).map(hash).mkString
+    }
     hash(settings + versions.mkString + groups.mkString)
+  }
+
+  it("reuses same-build range state signed with the full Spark version before semantic fingerprints") {
+    val v = new Views("rgd_frozen")
+    create(v)
+    val applied = steps(v.auto, "range_input_groups_apply")
+    Seq(v.strict, v.auto).foreach { view =>
+      val m                   = meta(view)
+      val Array(id, table, _) = m.properties(RangeAggregateState.Property).split(":", -1)
+      val stamp               = s"$id:$table:${legacySignature(m, readColumns = true)}"
+      stamp should not be m.properties(RangeAggregateState.Property)
+      MvCatalog.upsert(spark, m.copy(properties = m.properties + (RangeAggregateState.Property -> stamp)))
+    }
+    sql(s"INSERT INTO ${v.segments} (k, a, b) VALUES ('b', 1, 2)")
+    refresh(v)
+    steps(v.auto, "range_input_groups_apply") shouldBe applied + 1
+    steps(v.auto, "range_input_groups_rebaseline") shouldBe 0
   }
 
   it("accepts range groups stamped before #297 and signs them anew after a comment") {

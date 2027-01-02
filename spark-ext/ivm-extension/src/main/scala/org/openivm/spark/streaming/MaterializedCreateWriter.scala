@@ -1,5 +1,7 @@
 package org.openivm.spark.streaming
 
+import org.openivm.spark.common.SparkRelease
+
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
@@ -27,7 +29,7 @@ private[spark] object MaterializedCreateWriter {
       .put("applicationId", sc.applicationId)
       .put("runIdSource", source)
       .put("runId", run)
-      .put("sparkVersion", spark.version)
+      .put("sparkVersion", SparkRelease(spark.version))
   }
 
   def nonce(spark: SparkSession): String = {

@@ -716,9 +716,36 @@ object DeltaSourceChanges {
       else {
         val commit    = info.getOrElse(throw new IllegalStateException(s"Missing Delta commit info at $version"))
         val operation = operationName(commit)
-        val overwrite = !managed && version > 0L && isOverwrite(commit) &&
+        val receipt = entries.collectFirst {
+          case m: Metadata
+              if operation == "WRITE" && compatible(current, m, readColumns) &&
+                m.configuration.get("openivm.publication.commit").contains(version.toString) &&
+                Seq("generation", "version", "refreshId").forall { key =>
+                  m.configuration.get("openivm.publication." + key).exists(_.nonEmpty)
+                } =>
+            m.configuration
+        }
+        val publication = receipt.isDefined
+        // A skipping reader restarts at a publication that replaced every row or what another writer left. An earlier
+        // build's doesn't say so: only files it kept or masked rows of, or change files, prove that it wrote no more
+        // than its changes, and a receipt that names the version before it as its original repaired another's write.
+        def replacedAll = !noRows && (commit.userMetadata.map(DeltaCommitClassifier.marker) match {
+          case Some(NetPublication)   => false
+          case Some(WholePublication) => true
+          case _ =>
+            receipt.exists(_.get("openivm.publication.originalVersion").contains((version - 1L).toString)) ||
+            tombstones.size >= before && cdc.isEmpty && tombstones.map(_.path).intersect(files.map(_.path)).isEmpty
+        })
+        // A reader that cannot compare the rows of two files, or that lacks an expired file to replay, restarts at a
+        // publication that replaced them all.
+        val exact = publication && (if (skip) !replacedAll
+                                    else
+                                      tombstones.isEmpty || tombstones.size < before ||
+                                      ((cdf || SourceVersionDelta.supportsBagDiff(readSnapshot.schema)) &&
+                                        checks.present(added, removed, cdc)))
+        val overwrite = !managed && version > 0L && isOverwrite(commit) && !exact && ((skip && publication) ||
           files.size == added.size && tombstones.size == removed.size &&
-          wholeSource(current, commit, skip, before, removed, added, reviewAmbiguous(version))
+          wholeSource(current, commit, skip, before, removed, added, reviewAmbiguous(version)))
         if (overwrite) reset(operation, before)
         else if (noRows) maintenance += version
         else
@@ -824,6 +851,26 @@ object DeltaSourceChanges {
 
   private[spark] val AdaptiveFileSize = "delta.targetFileSize.adaptive"
   private[spark] val CheckpointPolicy = "delta.checkpointpolicy"
+
+  /** What a publication's commit says it wrote: the net changes of its own last rows, or a table that no longer
+    * follows from them. More can follow a `;`.
+    */
+  private[spark] val NetPublication   = "openivm.publication.net"
+  private[spark] val WholePublication = "openivm.publication.whole"
+
+  private val PublicationReceiptProperties =
+    Set("generation", "version", "commit", "refreshId", "originalVersion", "reason")
+      .map("openivm.publication." + _)
+
+  private[spark] def isPublicationReceipt(key: String): Boolean = PublicationReceiptProperties(key)
+
+  // A publication receipt records provenance, not a change to the source's reader contract.
+  private[spark] def neutralPublicationMetadata(before: Metadata, after: Metadata): Boolean = {
+    def contract(m: Metadata) = m.copy(configuration = m.configuration.filterNot { case (key, _) =>
+      isPublicationReceipt(key)
+    })
+    contract(before) == contract(after)
+  }
 
   // Each governs retention, checkpoint/statistics layout, future write behavior, or file layout. None changes the
   // values in a version; a file continues to decode under the same logical schema.
@@ -1135,10 +1182,12 @@ object DeltaSourceChanges {
           case m: Metadata => compatible(base, m) && bindings(base) == bindings(m)
           case _           => false
         }
-      case Seq(_) =>
+      case Seq(operation) =>
         allowProperties && actions.size == 2 && actions.exists {
-          case m: Metadata => commentsOnly(base, m) || read.exists(unreadColumnsOnly(base, m, _))
-          case _           => false
+          case m: Metadata =>
+            (operation == "WRITE" && neutralPublicationMetadata(base, m)) ||
+            commentsOnly(base, m) || read.exists(unreadColumnsOnly(base, m, _))
+          case _ => false
         }
       case _ => false
     }
@@ -1228,8 +1277,8 @@ object DeltaSourceChanges {
       }
       ._2
 
-  /** Whether a commit of `log` after `start` through `end` replaced the whole table in place, by CREATE OR REPLACE
-    * TABLE or REPLACE TABLE, while each commit kept its ID `tableId`. `false` when the log no longer holds the range.
+  /** Whether a commit of `log` after `start` through `end` replaced the whole table by CREATE OR REPLACE TABLE or
+    * REPLACE TABLE, keeping its ID `tableId` or restoring a snapshot with that ID.
     */
   private[spark] def replacedInPlace(log: DeltaLog, tableId: String, start: Long, end: Long): Boolean =
     start >= 0L && end > start && end - start <= Int.MaxValue && (try {
@@ -1238,9 +1287,34 @@ object DeltaSourceChanges {
         .take((end - start).toInt)
         .map { case (version, actions) => version -> actions.toVector }
         .toVector
-      commits.map(_._1) == (start + 1L to end) &&
-      commits.forall(_._2.forall { case m: Metadata => m.id == tableId; case _ => true }) &&
-      commits.exists(_._2.exists { case info: CommitInfo => replacesTable(info); case _ => false })
+      def replacement(actions: Seq[Action]): Boolean =
+        actions.exists { case info: CommitInfo => replacesTable(info); case _ => false }
+      def restoresOriginal(version: Long, actions: Seq[Action]): Boolean =
+        DeltaCommitClassifier.restoredVersion(actions).filter(v => v >= 0L && v < version).exists { v =>
+          val restored = StatementSnapshots.at(log, v)
+          restored.version == v && restored.metadata.id == tableId
+        }
+      if (commits.map(_._1) != (start + 1L to end) || !commits.exists(c => replacement(c._2))) false
+      else if (commits.forall(_._2.forall { case m: Metadata => m.id == tableId; case _ => true })) true
+      else {
+        val base = StatementSnapshots.at(log, start)
+        base.version == start && base.metadata.id == tableId &&
+        commits
+          .foldLeft(Option(tableId)) { case (prior, (version, actions)) =>
+            prior.flatMap { id =>
+              if (actions.count(_.isInstanceOf[CommitInfo]) > 1) None
+              else
+                actions.collect { case m: Metadata => m.id } match {
+                  case Seq()                                                => Some(id)
+                  case Seq(next) if next == id                              => Some(id)
+                  case Seq(`tableId`) if restoresOriginal(version, actions) => Some(tableId)
+                  case Seq(next) if next != tableId && replacement(actions) => Some(next)
+                  case _                                                    => None
+                }
+            }
+          }
+          .contains(tableId)
+      }
     } catch { case scala.util.control.NonFatal(_) => false })
 
   /** Whether the log of `end` still holds version `start` under the table ID `tableId`, and every commit after it
@@ -1480,11 +1554,19 @@ object DeltaSourceChanges {
     private val conf = log.newDeltaHadoopConf()
     private val seen = mutable.Set.empty[Path]
 
-    def verify(change: Change): Unit =
-      if (cdf && change.cdc.nonEmpty) change.cdc.foreach(f => check(absolute(f.path), Some(f.size)))
+    def verify(change: Change): Unit = verify(change.added, change.removed, change.cdc)
+
+    def present(added: Seq[AddFile], removed: Seq[AddFile], cdc: Seq[AddCDCFile]): Boolean =
+      try {
+        verify(added, removed, cdc)
+        true
+      } catch { case _: java.io.FileNotFoundException => false }
+
+    private def verify(added: Seq[AddFile], removed: Seq[AddFile], cdc: Seq[AddCDCFile]): Unit =
+      if (cdf && cdc.nonEmpty) cdc.foreach(f => check(absolute(f.path), Some(f.size)))
       else {
-        change.added.foreach(data)
-        change.removed.foreach(data)
+        added.foreach(data)
+        removed.foreach(data)
       }
 
     def data(file: AddFile): Unit = {
@@ -1499,9 +1581,10 @@ object DeltaSourceChanges {
       if (path.isAbsolute) path else new Path(log.dataPath, path)
     }
 
-    private def check(path: Path, size: Option[Long]): Unit = if (seen.add(path)) {
+    private def check(path: Path, size: Option[Long]): Unit = if (!seen(path)) {
       val status = path.getFileSystem(conf).getFileStatus(path)
       require(status.isFile && size.forall(_ == status.getLen), s"Invalid Delta replay file $path")
+      seen += path
     }
   }
 }

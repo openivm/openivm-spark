@@ -234,6 +234,28 @@ class CreateLoadCompactionSpec extends IvmParitySpecBase("create-load-compaction
     }
   }
 
+  it("leaves optimized write to the caller for full native loads and keyed overwrites") {
+    val session = spark.newSession()
+    session.conf.set("spark.sql.shuffle.partitions", "4")
+    val plan     = session.range(4).queryExecution.analyzed
+    val ordinary = WriteSizing.optimizedWrite(session)
+    def check(expected: Map[String, String]): Unit = {
+      WriteSizing.sliceConf(session) shouldBe expected
+      WriteSizing.loadConf(session, Map.empty, plan) shouldBe expected
+    }
+    session.conf.set("spark.native.enabled", "true")
+    session.conf.set("spark.gluten.enabled", "false")
+    check(ordinary)
+    session.conf.set("spark.gluten.enabled", "true")
+    check(Map.empty)
+    session.conf.set("spark.gluten.sql.columnar.scanOnly", "true")
+    check(ordinary)
+    session.conf.set("spark.gluten.sql.columnar.scanOnly", "false")
+    check(Map.empty)
+    session.conf.set("spark.native.enabled", "false")
+    check(ordinary)
+  }
+
   it("shuffles a load to size its files only where its rows are few for the files it would write") {
     sql(
       "CREATE TABLE large_in USING DELTA AS SELECT id, id % 40 AS k, sha2(CAST(id AS STRING), 256) AS v FROM range(0, 20000, 1, 4)"
@@ -268,6 +290,21 @@ class CreateLoadCompactionSpec extends IvmParitySpecBase("create-load-compaction
         assertMvCorrect(view, query)
       }
     }
+  }
+
+  it("seals a partitioned NOT NULL append before auto-compaction can replace its files") {
+    sql("CREATE TABLE clc_regions(id BIGINT, region STRING) USING DELTA")
+    sql("INSERT INTO clc_regions SELECT id, 'a' FROM range(51)")
+    val query = "SELECT id, region FROM clc_regions"
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.files.maxRecordsPerFile" -> "1")) {
+      sql(
+        s"""CREATE MATERIALIZED VIEW clc_required USING DELTA
+           |TBLPROPERTIES ('${MvColumnContract.Property}'='["id"]') PARTITIONED BY (region)
+           |REFRESH POLICY INCREMENTAL STRICT AS $query""".stripMargin
+      )
+    }
+    operations(s"delta.`${mvDataLocation("clc_required")}`") should not contain "OPTIMIZE"
+    assertMvCorrect("clc_required", query)
   }
 
   it("leaves the session's own compaction setting alone") {

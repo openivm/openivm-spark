@@ -169,6 +169,12 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
     else committedRows(spark).orderBy(col(Name)).collect().toSeq.map(decode)
   }
 
+  def noneRegistered(spark: SparkSession, matches: MvMetadata => Boolean): Boolean =
+    committedRows(spark).collect().forall { row =>
+      require(!row.anyNull, "Incomplete MV registration in the Delta catalog")
+      !matches(decode(row))
+    }
+
   override def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata] = {
     ensureTables(spark)
     committedRows(spark)

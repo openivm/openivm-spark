@@ -234,8 +234,9 @@ class WindowStateCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       } finally state.close()
     }
 
-    it("keeps the grouped-state identity of frozen main under the REFRESH projection-candidate cap") {
+    it("reuses grouped state from frozen main under the REFRESH projection-candidate cap without rebuilding") {
       import com.fasterxml.jackson.databind.ObjectMapper
+      import org.openivm.spark.common.rocksdb.OpenIvmRocksDBBatchOps
       import org.apache.spark.sql.{DataFrame, Row}
       import org.apache.spark.sql.functions._
       import org.apache.spark.sql.types._
@@ -289,36 +290,54 @@ class WindowStateCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
           state
             .prepareBootstrap(summary(session.createDataFrame(Seq(Row(1L, 1L)).asJava, schema)), epoch)
             .publish(Array[Byte](0))
-        def storedIdentity(): String = {
-          val db = OpenIvmRocksDBRegistry.getOrOpen(
-            spark,
-            OpenIvmStatePaths.perMvDbPath(spark, view),
-            OpenIvmStatePaths.PerMvColumnFamilies
+        def database = OpenIvmRocksDBRegistry.getOrOpen(
+          spark,
+          OpenIvmStatePaths.perMvDbPath(spark, view),
+          OpenIvmStatePaths.PerMvColumnFamilies
+        )
+        val headerKey = RocksDBCodec.utf8("grouped_distinct:v1:header")
+        val mapper    = new ObjectMapper()
+        def storedIdentity(): String =
+          mapper.readTree(database.get("default", headerKey).get).get(0).asText()
+        def writeIdentity(identity: String): Unit = {
+          val header    = mapper.readTree(database.get("default", headerKey).get)
+          val rewritten = Array(identity, header.get(1).asText(), header.get(2).asText())
+          database.withBatch(batch =>
+            OpenIvmRocksDBBatchOps.put(database, batch, "default", headerKey, mapper.writeValueAsBytes(rewritten))
           )
-          new ObjectMapper()
-            .readTree(db.get("default", RocksDBCodec.utf8("grouped_distinct:v1:header")).get)
-            .get(0)
-            .asText()
+        }
+        def exact(state: GroupedDistinctState, session: SparkSession, epoch: String): Unit = {
+          val expected = summary(session.createDataFrame(Seq(Row(1L, 1L)).asJava, schema))
+          state.all(epoch).exceptAll(expected).count() shouldBe 0L
+          expected.exceptAll(state.all(epoch)).count() shouldBe 0L
         }
 
         val creator = caller()
         val state   = newState(creator)
         try {
           bootstrap(creator, state, "0")
-          storedIdentity() should endWith("\n" + frozenFingerprint(creator))
+          val current = storedIdentity()
+          val legacy  = current.take(current.lastIndexOf('\n') + 1) + frozenFingerprint(creator)
+          (legacy != current) shouldBe true
+          writeIdentity(legacy)
           newState(caller()).cachedSize("0") shouldBe 0L
           newState(refreshClone()).cachedSize("0") shouldBe 0L
-
-          val clone = refreshClone()
-          bootstrap(clone, newState(clone), "1")
-          storedIdentity() should endWith("\n" + frozenFingerprint(creator))
-          newState(caller()).cachedSize("1") shouldBe 0L
+          exact(newState(caller()), creator, "0")
+          exact(newState(refreshClone()), creator, "0")
+          storedIdentity() shouldBe legacy
 
           val raw = caller()
           raw.conf.set(limitKey, "1")
-          intercept[IllegalArgumentException] { newState(raw).cachedSize("1") }.getMessage should include(
+          intercept[IllegalArgumentException] { newState(raw).cachedSize("0") }.getMessage should include(
             "stale demand-state generation"
           )
+
+          val clone = refreshClone()
+          bootstrap(clone, newState(clone), "1")
+          storedIdentity() shouldBe current
+          newState(caller()).cachedSize("1") shouldBe 0L
+          newState(raw).cachedSize("1") shouldBe 0L
+          exact(newState(raw), creator, "1")
         } finally state.close()
       }
     }
@@ -371,14 +390,18 @@ class WindowStateCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
         val input   = SqlSettingsDigestInput.complete(spark)
         val written = fingerprint(input)
         val earlier = fingerprint(input - "spark.sql.collation.allowInMapKeys")
-        header.get(0).asText() should endWith("\n" + written)
         (earlier != written) shouldBe spark.version.startsWith("4.1.")
-        val identity  = header.get(0).asText().stripSuffix(written) + earlier
+        val current   = header.get(0).asText()
+        val identity  = current.take(current.lastIndexOf('\n') + 1) + earlier
         val rewritten = Array(identity, header.get(1).asText(), header.get(2).asText())
         db.withBatch(batch =>
           OpenIvmRocksDBBatchOps.put(db, batch, "default", key, mapper.writeValueAsBytes(rewritten))
         )
         newState().cachedSize("0") shouldBe 0L
+        val expected = summary(spark.createDataFrame(Seq(Row(1L, 1L)).asJava, schema))
+        newState().all("0").exceptAll(expected).count() shouldBe 0L
+        expected.exceptAll(newState().all("0")).count() shouldBe 0L
+        mapper.readTree(db.get("default", key).get).get(0).asText() shouldBe identity
       } finally state.close()
     }
 

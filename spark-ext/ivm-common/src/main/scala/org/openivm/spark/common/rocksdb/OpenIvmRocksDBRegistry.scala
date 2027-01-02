@@ -12,7 +12,7 @@ import org.slf4j.LoggerFactory
 
 import java.io.{File, IOException}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Paths}
+import java.nio.file.{Files, LinkOption, Paths}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
@@ -70,16 +70,57 @@ object OpenIvmRocksDBRegistry {
     // ("lock hold by current process"). A retired slot refuses `getOrOpen` so
     // the registry re-fetches the current slot instead.
     // Written under `lock` and never cleared, so a reader may check it without the lock.
-    @volatile private var retired: Boolean = false
+    @volatile private var retired: Boolean   = false
+    @volatile var initializingNewDb: Boolean = false
     // A store that `transient` left open under `lock` for the next thread already waiting in `transient`, so a queue
     // of writers opens it once. Every other use of the slot closes it first.
     private var handedOver: Handover = null
     private val transientWaiters     = new AtomicInteger(0)
+    // Timed operations in the order they arrived, guarded by itself. Only the first one waits for `lock`, so an
+    // operation whose deadline moves keeps its place.
+    private val timedQueue = new java.util.ArrayDeque[AnyRef]()
+    // When a timed operation last ran to its end, written under `lock`.
+    @volatile private var finished = Option.empty[Long]
 
     private def closeHandover(): Unit = {
       val open = handedOver
       handedOver = null
       if (open != null) open.db.close()
+    }
+
+    /** When a timed operation last finished, or `began` if none has since. */
+    def progressSince(began: Long): Long = finished.filter(_ - began > 0L).getOrElse(began)
+
+    private def deadline(conf: OpenIvmRocksDBConf, began: Long): Long =
+      progressSince(began) + TimeUnit.MILLISECONDS.toNanos(conf.lockTimeoutMs)
+
+    private def awaitTurn(conf: OpenIvmRocksDBConf, began: Long, turn: AnyRef): Unit = {
+      def left: Long = deadline(conf, began) - System.nanoTime()
+      def expired(): Nothing =
+        throw OpenIvmStateLockedException.busy(
+          canonicalPath,
+          conf.lockTimeoutMs,
+          new java.util.concurrent.TimeoutException
+        )
+      try {
+        timedQueue.synchronized {
+          timedQueue.add(turn)
+          while (timedQueue.peek ne turn) {
+            if (left <= 0L) expired()
+            TimeUnit.NANOSECONDS.timedWait(timedQueue, left)
+          }
+        }
+        if (!lock.tryLock(left, TimeUnit.NANOSECONDS)) expired()
+      } catch {
+        case e: InterruptedException =>
+          Thread.currentThread().interrupt()
+          throw OpenIvmStateLockedException.busy(canonicalPath, conf.lockTimeoutMs, e)
+      }
+    }
+
+    private def endTurn(turn: AnyRef): Unit = timedQueue.synchronized {
+      timedQueue.remove(turn)
+      timedQueue.notifyAll()
     }
 
     def getOrOpen(spark: SparkSession, appId: String, requestedColumnFamilies: Set[String]): OpenIvmRocksDB = {
@@ -103,7 +144,9 @@ object OpenIvmRocksDBRegistry {
             conf,
             requestedColumnFamilies.toSeq.sorted.filterNot(_ == OpenIvmRocksDB.DefaultColumnFamilyName)
           )
+          initializingNewDb = !conf.multiProcess && Files.notExists(Paths.get(canonicalPath), LinkOption.NOFOLLOW_LINKS)
           try {
+            if (initializingNewDb) beforeFirstOpenForTesting(canonicalPath)
             db.load()
             OpenIvmMaintenanceCoordinator.register(db, conf)
             entry = Entry(db, requestedColumnFamilies, Set(appId))
@@ -112,7 +155,7 @@ object OpenIvmRocksDBRegistry {
           } catch {
             case error: Throwable =>
               cleanupFailedOpen(db, error)
-          }
+          } finally initializingNewDb = false
         }
       } finally {
         lock.unlock()
@@ -239,7 +282,7 @@ object OpenIvmRocksDBRegistry {
       * waits for it opens the store or prunes the slot itself.
       */
     def retireIfEmpty(): Boolean =
-      !lock.hasQueuedThreads && lock.tryLock() && {
+      !lock.hasQueuedThreads && timedQueue.synchronized(timedQueue.isEmpty) && lock.tryLock() && {
         try {
           if (entry == null && scoped == null && handedOver == null) retired = true
           retired
@@ -267,38 +310,42 @@ object OpenIvmRocksDBRegistry {
       * stays locked throughout, so no other thread of this JVM opens the store natively meanwhile. A thread that
       * waits without a deadline can take over an open handle. Timed waiters may leave the queue, so they
       * never participate in handoff and release the store for other drivers after each operation.
+      *
+      * `timedFrom` is when a timed operation began. It fails once none has finished for a whole lock timeout since, be
+      * it for an operation of this JVM or another driver's lock, however long a queue that keeps moving takes.
       */
-    def transient[A](conf: OpenIvmRocksDBConf, requestedColumnFamilies: Set[String], deadline: Option[Long])(
+    def transient[A](conf: OpenIvmRocksDBConf, requestedColumnFamilies: Set[String], timedFrom: Option[Long])(
         body: OpenIvmRocksDB => A
     ): A = {
-      deadline match {
+      // An operation nested in another one of this thread shares its turn.
+      timedFrom.filterNot(_ => lock.isHeldByCurrentThread) match {
         case None =>
           transientWaiters.incrementAndGet()
           lock.lock()
           transientWaiters.decrementAndGet()
-        case Some(end) =>
+          locked(conf, requestedColumnFamilies, timedFrom)(body)
+        case Some(began) =>
+          val turn = new Object
           try {
-            if (!lock.tryLock(end - System.nanoTime(), TimeUnit.NANOSECONDS))
-              throw OpenIvmStateLockedException.busy(
-                canonicalPath,
-                conf.lockTimeoutMs,
-                new java.util.concurrent.TimeoutException
-              )
-          } catch {
-            case e: InterruptedException =>
-              Thread.currentThread().interrupt()
-              throw OpenIvmStateLockedException.busy(canonicalPath, conf.lockTimeoutMs, e)
-          }
+            awaitTurn(conf, began, turn)
+            locked(conf, requestedColumnFamilies, timedFrom)(body)
+          } finally endTurn(turn)
       }
+    }
+
+    /** [[transient]] once this thread has `lock`, which it releases. */
+    private def locked[A](conf: OpenIvmRocksDBConf, requestedColumnFamilies: Set[String], timedFrom: Option[Long])(
+        body: OpenIvmRocksDB => A
+    ): A =
       try {
         if (retired) throw SlotRetiredSignal
         val current = if (entry != null) entry else scoped
-        if (current != null) {
+        val result = if (current != null) {
           assertSubset(canonicalPath, current, requestedColumnFamilies)
           body(current.db)
         } else {
           if (
-            handedOver != null && (deadline.isDefined || handedOver.conf != conf || handedOver.columnFamilies != requestedColumnFamilies)
+            handedOver != null && (timedFrom.isDefined || handedOver.conf != conf || handedOver.columnFamilies != requestedColumnFamilies)
           )
             closeHandover()
           val received = handedOver
@@ -310,7 +357,7 @@ object OpenIvmRocksDBRegistry {
                 canonicalPath,
                 conf,
                 requestedColumnFamilies.toSeq.sorted.filterNot(_ == OpenIvmRocksDB.DefaultColumnFamilyName),
-                lockDeadlineNanos = deadline
+                lockDeadlineNanos = timedFrom.map(deadline(conf, _))
               )
           var failure: Throwable = null
           try {
@@ -319,7 +366,7 @@ object OpenIvmRocksDBRegistry {
               maintainTransient(db, conf)
               result
             }
-            if (deadline.isDefined) db.withSession {
+            if (timedFrom.isDefined) db.withSession {
               scoped = Entry(db, requestedColumnFamilies, Set.empty)
               run()
             }
@@ -333,7 +380,7 @@ object OpenIvmRocksDBRegistry {
               throw error
           } finally {
             scoped = null
-            if (deadline.isEmpty && failure == null && transientWaiters.get() > 0)
+            if (timedFrom.isEmpty && failure == null && transientWaiters.get() > 0)
               handedOver = Handover(db, conf, requestedColumnFamilies)
             else
               try db.close()
@@ -343,8 +390,9 @@ object OpenIvmRocksDBRegistry {
               }
           }
         }
+        if (timedFrom.isDefined && lock.getHoldCount == 1) finished = Some(System.nanoTime())
+        result
       } finally lock.unlock()
-    }
 
     /** Recovers a transaction whose owner stopped before publishing it, as any open of the store would, when no
       * other process holds the store. In single-process mode this JVM must not hold it either: its own commits
@@ -443,6 +491,14 @@ object OpenIvmRocksDBRegistry {
   // slot lock is acquired. Lets a deterministic test force the exact
   // select-then-retire-then-open interleaving. A volatile no-op in production.
   @volatile private var afterSlotSelectionHookForTesting: String => Unit = (_: String) => ()
+  @volatile private var beforeFirstOpenForTesting: String => Unit        = (_: String) => ()
+
+  private[spark] def setBeforeFirstOpenForTesting(hook: String => Unit): Unit =
+    beforeFirstOpenForTesting = hook
+
+  // The slot is still opening a path that did not exist before this open. No registration can be written there yet.
+  private[common] def isInitializingNewDb(dbPath: String): Boolean =
+    Option(entries.get(canonicalLocalPath(dbPath))).exists(_.initializingNewDb)
 
   // Internal control signal: a `getOrOpen` reached a slot that was retired by a
   // concurrent prune. The caller re-fetches the current slot and retries. Never
@@ -648,11 +704,12 @@ object OpenIvmRocksDBRegistry {
       case NonFatal(_) => ""
     }
 
-  private def recoverAbandoned(canonicalPath: String, conf: OpenIvmRocksDBConf, deadline: Long): Boolean = {
-    val slot = slotFor(canonicalPath)
-    try slot.recoverIfUnheld(conf, deadline - System.nanoTime())
-    finally pruneSlotIfEmpty(canonicalPath)
-  }
+  private[rocksdb] def recoverAbandoned(canonicalPath: String, conf: OpenIvmRocksDBConf, deadline: Long): Boolean =
+    OpenIvmStateBarrier.withDbOperation(canonicalPath) {
+      val slot = slotFor(canonicalPath)
+      try slot.recoverIfUnheld(conf, deadline - System.nanoTime())
+      finally pruneSlotIfEmpty(canonicalPath)
+    }
 
   /** Runs `body` with a writable handle to the store at `dbPath` without keeping the store open: this JVM's handle
     * when it keeps one, else one opened for `body` alone and closed after it, so another application can take the
@@ -678,17 +735,17 @@ object OpenIvmRocksDBRegistry {
           _ == OpenIvmRocksDB.DefaultColumnFamilyName
         )
       def underBarrier(): A = {
-        val deadline =
-          if (bounded) Some(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(conf.lockTimeoutMs)) else None
-        var result   = Option.empty[A]
-        var attempts = 0
+        var timedFrom = if (bounded) Some(System.nanoTime()) else None
+        var result    = Option.empty[A]
+        var attempts  = 0
         while (result.isEmpty) {
           val slot = slotFor(canonicalPath)
           if (bounded) afterSlotSelectionHookForTesting(canonicalPath)
-          try result = Some(slot.transient(conf, requested, deadline)(body))
+          try result = Some(slot.transient(conf, requested, timedFrom)(body))
           catch {
             case SlotRetiredSignal =>
               evictIfRetired(canonicalPath, slot)
+              timedFrom = timedFrom.map(slot.progressSince)
               attempts += 1
               if (attempts >= MaxSlotRetries)
                 throw new IllegalStateException(

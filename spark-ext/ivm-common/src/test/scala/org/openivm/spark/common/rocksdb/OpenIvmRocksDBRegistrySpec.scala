@@ -7,6 +7,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
 import org.scalatest.BeforeAndAfterEach
+import org.scalatest.concurrent.Eventually.{eventually, interval, timeout}
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -612,6 +613,39 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }
       snapshot(spark, dir.getAbsolutePath).path("available").asBoolean() shouldBe true
       OpenIvmRocksDBRegistry.close(dir.getAbsolutePath)
+    }
+
+    it("orders abandoned recovery before a queued capture without holding the ledger slot") {
+      val spark = newSpark("registry-recovery-order", Seq(OpenIvmRocksDBConf.LockTimeoutKey -> "2s"))
+      val root  = newDir("recovery-order").getCanonicalFile.toPath
+      val path  = root.resolve("rocksdb").toString
+      val conf  = OpenIvmRocksDBConf.fromSpark(spark)
+      putRow(spark, root, path, "before")
+
+      withPool(2) { ec =>
+        val capturing  = Promise[Unit]()
+        val worker     = Promise[Thread]()
+        var recovering = Option.empty[Future[Boolean]]
+        OpenIvmStateBarrier.withMutationRootForTesting(root) {
+          Future(OpenIvmStateBarrier.withCaptureRootForTesting(root) { capturing.success(()); () })(ec)
+          waitUntil(5.seconds)(OpenIvmStateBarrier.captureQueuedForTesting(root))
+          val recovery = Future {
+            worker.success(Thread.currentThread())
+            OpenIvmRocksDBRegistry.recoverAbandoned(path, conf, 10.seconds.fromNow.time.toNanos)
+          }(ec)
+          recovering = Some(recovery)
+          val thread = Await.result(worker.future, 5.seconds)
+          waitUntil(5.seconds)(thread.getState == Thread.State.WAITING && !recovery.isCompleted)
+          OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"), bounded = true) { db =>
+            db.withBatch { batch =>
+              OpenIvmRocksDBBatchOps.put(db, batch, "meta", RocksDBCodec.utf8("during"), Array[Byte](1))
+            }
+          }
+        }
+        Await.result(capturing.future, 5.seconds)
+        Await.result(recovering.get, 5.seconds) shouldBe true
+        hasRow(spark, path, "during") shouldBe true
+      }
     }
 
     it("snapshot API waits for the checkpoint root without holding the registry slot") {
@@ -1286,6 +1320,35 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
         OpenIvmRocksDBRegistry.closeAll()
         OpenIvmRocksDBRegistry.handleSnapshotForTesting shouldBe NoLiveOrReachableRocksDbHandles
       }
+    }
+
+    it("runs timed operations in order, and fails none while the queue before it keeps moving") {
+      val spark = newSpark("registry-long-queue", Seq(OpenIvmRocksDBConf.LockTimeoutKey -> "2s"))
+      val path  = newDir("long-queue-db").getCanonicalPath
+      // From the fourth on, each arrives while the third still waits, past its own timeout.
+      val pauses   = Seq(0L, 200L, 200L, 1100L, 1200L, 1200L)
+      val ran      = java.util.Collections.synchronizedList(new java.util.ArrayList[Int]())
+      val failures = new java.util.concurrent.ConcurrentLinkedQueue[Throwable]()
+      val queued = pauses.zipWithIndex.map { case (pause, i) =>
+        Thread.sleep(pause)
+        val thread = new Thread(() =>
+          try
+            OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"), bounded = true) { _ =>
+              ran.add(i)
+              Thread.sleep(1200)
+            }
+          catch { case error: Throwable => failures.add(error) }
+        )
+        thread.start()
+        eventually(timeout(30.seconds), interval(5.millis)) {
+          assert(ran.contains(i) || !failures.isEmpty || thread.getStackTrace.exists(_.getMethodName == "timedWait"))
+        }
+        thread
+      }
+      queued.foreach(_.join(60000L))
+      failures.asScala shouldBe empty
+      ran.asScala shouldBe pauses.indices
+      OpenIvmRocksDBRegistry.handleSnapshotForTesting shouldBe NoLiveOrReachableRocksDbHandles
     }
 
     it("serializes 48 shared CREATEs, bounds contention and preserves every edge across concurrent reads") {

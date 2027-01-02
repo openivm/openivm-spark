@@ -286,6 +286,26 @@ class StoredRowsProofReuseCdfSpec extends IvmParitySpecBase("stored-rows-proof-r
     assertMvCorrect(auto, aggregate(src))
   }
 
+  it("needs no proof under another build for a view that reads no text, whatever literals it names") {
+    sql("CREATE TABLE pnt_src (id INT, d DATE, ts TIMESTAMP, x INT) USING DELTA")
+    sql("INSERT INTO pnt_src VALUES (1, DATE'2024-02-01', TIMESTAMP'2024-02-01 10:00:00', 5)")
+    val month = "date_trunc('month', ts)"
+    val views = Seq(
+      "pnt_proj" -> "SELECT id, x, 'eur' AS unit, CAST(d AS STRING) AS day FROM pnt_src WHERE d >= '2024-01-01'",
+      "pnt_agg"  -> s"SELECT $month AS g, COUNT(*) AS n, SUM(x) AS s FROM pnt_src GROUP BY $month"
+    )
+    views.foreach { case (view, query) => create(view, "INCREMENTAL STRICT", query) }
+    sql("INSERT INTO pnt_src VALUES (2, DATE'2024-03-01', TIMESTAMP'2024-02-02 10:00:00', 6)")
+    newDriver()
+    withBuild("next") {
+      views.foreach { case (view, query) =>
+        val (outcome, _, proof) = refresh(view)
+        (view, outcome, proof) shouldBe ((view, "incremental_executed", "none"))
+        assertMvCorrect(view, query)
+      }
+    }
+  }
+
   it("never reuses the proof of a definition that changed") {
     val src     = "prd_src"
     val view    = "prd_proj"

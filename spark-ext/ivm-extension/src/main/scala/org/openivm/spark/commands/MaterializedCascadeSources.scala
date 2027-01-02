@@ -37,7 +37,10 @@ private[spark] final class MaterializedCascadeSources(
   import MaterializedCascadeSources.Relation
   import MvCommandHelper._
 
-  private lazy val views = MvCatalog.list(spark).map(new Inputs(_))
+  /** Every registered view, as this pass reads them. */
+  lazy val registered: Seq[MvMetadata] = MvCatalog.list(spark)
+
+  private lazy val views = registered.map(new Inputs(_))
   private val logs       = mutable.Map.empty[String, DeltaLog]
   private val prefetched = mutable.Set.empty[String]
   private val resolved   = mutable.Map.empty[String, Option[Relation]]

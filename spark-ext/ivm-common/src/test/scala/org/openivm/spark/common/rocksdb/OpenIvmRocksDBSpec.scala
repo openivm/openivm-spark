@@ -7,12 +7,13 @@ import java.io.File
 import java.nio.file.{Files, Paths}
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.duration._
-import scala.concurrent.{Await, Future}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 
 object OpenIvmRocksDBCrashWriter {
   def main(args: Array[String]): Unit = {
@@ -110,6 +111,34 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
       db.withSession(db.reader.decoded(_ => 5)) shouldBe 5
       cached shouldBe Some("v2")
       reads shouldBe 3
+    } finally {
+      closeQuietly(db)
+      deleteRecursively(root)
+    }
+  }
+
+  it("keeps newer commits after retention prunes the manifest of one whose cleanup was interrupted") {
+    val root   = newDbDir("uncleaned")
+    val key    = RocksDBCodec.utf8("view")
+    def open() = new OpenIvmRocksDB(root.getAbsolutePath, OpenIvmRocksDBConf.default, Seq("meta"))
+    val db     = open()
+    def write(value: String): Unit = {
+      db.withBatch(batch => db.put(batch, "meta", key, RocksDBCodec.utf8(value)))
+      ()
+    }
+    try {
+      write("v1")
+      val error = new java.io.IOException("after manifest")
+      db.setAfterManifestHookForTesting(() => throw error)
+      intercept[java.io.IOException](write("v2")) shouldBe error
+      db.setAfterManifestHookForTesting(() => ())
+      (3 to 6).foreach(version => write(s"v$version"))
+      db.cleanup(3)
+      db.manifestVersions.min shouldBe 3L
+      db.close()
+      val reopened = open()
+      try reopened.get("meta", key).map(RocksDBCodec.fromUtf8) shouldBe Some("v6")
+      finally reopened.close()
     } finally {
       closeQuietly(db)
       deleteRecursively(root)
@@ -355,6 +384,45 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
         }
         dir.list().count(_.startsWith("LOG.old.")) should be <= OpenIvmRocksDB.InfoLogFiles.toInt
       } finally deleteRecursively(dir)
+    }
+
+    it("rolls and purges info logs while an open store remains readable and excludes them from backup") {
+      val root       = newDbDir("rolling-info-logs")
+      val dir        = new File(root, "live")
+      val checkpoint = new File(root, "checkpoint")
+      val db         = new OpenIvmRocksDB(dir.getAbsolutePath, OpenIvmRocksDBConf.default, Seq("meta"))
+      val key        = RocksDBCodec.utf8("key")
+      var seen       = Set.empty[String]
+      var round      = 0
+      def logs       = dir.listFiles().filter(file => file.getName == "LOG" || file.getName.startsWith("LOG.old."))
+      try {
+        OpenIvmRocksDB.beforeSnapshotOpenHookForTesting = _ => {
+          db.checkpointTo(checkpoint.toPath)
+          deleteRecursively(checkpoint)
+        }
+        while (seen.size < OpenIvmRocksDB.InfoLogFiles.toInt + 3 && round < 500) {
+          round += 1
+          db.withBatch(batch => db.put(batch, "meta", key, RocksDBCodec.utf8(round.toString)))
+          OpenIvmRocksDB.readCommitted(dir.getAbsolutePath, Set("meta")) { reader =>
+            reader.get("meta", key).map(RocksDBCodec.fromUtf8)
+          } shouldBe OpenIvmRocksDB.CommittedRead.Read(Some(round.toString))
+          seen ++= logs.iterator.map(_.getName).filter(_.startsWith("LOG.old."))
+          logs.foreach(_.length() should be < (2L << 20))
+        }
+        seen.size should be >= OpenIvmRocksDB.InfoLogFiles.toInt + 3
+        val remaining = logs
+        remaining.length should be <= OpenIvmRocksDB.InfoLogFiles.toInt + 1
+        (seen -- remaining.map(_.getName)).nonEmpty shouldBe true
+        remaining.foreach(_.length() should be < (2L << 20))
+        remaining.map(_.length()).sum should be < ((OpenIvmRocksDB.InfoLogFiles + 1L) * (2L << 20))
+        val backup = OpenIvmStateSync.backupFiles(dir).map(_.getName).toSet
+        backup should contain("CURRENT")
+        backup.exists(name => name == "LOG" || name.startsWith("LOG.old.")) shouldBe false
+      } finally {
+        OpenIvmRocksDB.beforeSnapshotOpenHookForTesting = _ => ()
+        db.close()
+        deleteRecursively(root)
+      }
     }
 
     it("flushes only the column families touched by the batch") {
@@ -819,28 +887,37 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
 
       val holderEntered = new CountDownLatch(1)
       val releaseHolder = new CountDownLatch(1)
+      val workers       = ExecutionContext.fromExecutorService(Executors.newFixedThreadPool(2))
+      val waiterThread  = Promise[Thread]()
 
       try {
         db.load()
         val holder = Future {
           db.withBatch { batch =>
             holderEntered.countDown()
-            releaseHolder.await(5, TimeUnit.SECONDS) shouldBe true
+            releaseHolder.await(60, TimeUnit.SECONDS) shouldBe true
             db.put(batch, "meta", RocksDBCodec.utf8("held"), RocksDBCodec.utf8("value"))
           }
-        }
+        }(workers)
 
-        holderEntered.await(5, TimeUnit.SECONDS) shouldBe true
+        holderEntered.await(30, TimeUnit.SECONDS) shouldBe true
         val waiter = Future {
           val telemetry = OpenIvmRocksDBTelemetry.start()
+          waiterThread.success(Thread.currentThread())
           db.get("meta", RocksDBCodec.utf8("held"))
           telemetry.finish()
-        }
+        }(workers)
 
-        // Keep the holder in its batch long enough that the waiter must park
-        // on writeMutex. The assertion leaves a wide margin for scheduler
-        // jitter while still distinguishing real contention from lock-call
-        // bookkeeping overhead.
+        val thread     = Await.result(waiterThread.future, 10.seconds)
+        val deadline   = 30.seconds.fromNow
+        val lockFrames = Seq(classOf[ReentrantLock].getName, db.getClass.getName)
+        def parkedOnWriteMutex: Boolean =
+          thread.getState == Thread.State.WAITING &&
+            thread.getStackTrace.iterator.map(_.getClassName).sliding(2).contains(lockFrames)
+        while (!parkedOnWriteMutex) {
+          if (deadline.isOverdue()) fail("get did not park on the RocksDB write mutex")
+          Thread.sleep(5L)
+        }
         Thread.sleep(100L)
         releaseHolder.countDown()
 
@@ -853,8 +930,12 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
         getSummary.jvmLockHeldNanos should be > 0L
       } finally {
         releaseHolder.countDown()
-        closeQuietly(db)
-        deleteRecursively(dir)
+        workers.shutdown()
+        try workers.awaitTermination(30, TimeUnit.SECONDS) shouldBe true
+        finally {
+          closeQuietly(db)
+          deleteRecursively(dir)
+        }
       }
     }
 

@@ -172,7 +172,7 @@ abstract class ParserRefreshScenarios extends IvmParitySpecBase("parser-refresh"
       intercept[Exception](guarded("ensure_unmanaged_p14"))
       decline("`ensure_unmanaged_p14`", "registration_missing")
       MvCatalog.prepareCreate(spark, TableIdentifier("ensure_corrupt_p14", Some("default")))
-      intercept[Exception](eligibility("`default`.`ensure_corrupt_p14`"))
+      decline("`default`.`ensure_corrupt_p14`", "registration_missing")
     }
 
     it("resolves legacy bare keys only for their live namespace") {

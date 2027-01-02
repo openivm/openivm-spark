@@ -265,7 +265,7 @@ class DeltaInputTargetContinuitySpec extends IvmParitySpecBase("delta-input-targ
     failure.getMessage should include("after rebuild")
     OpenIvmRocksDBRegistry.closeAll()
     val written = mvDataVersion(view.mv)
-    view.refresh() shouldBe rebuilt
+    view.refresh() shouldBe ("no_pending_deltas" -> null)
     mvDataVersion(view.mv) shouldBe written
     view.correct()
     view.consistent()
