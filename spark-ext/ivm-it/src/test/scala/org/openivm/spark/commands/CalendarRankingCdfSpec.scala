@@ -91,7 +91,15 @@ class CalendarRankingCdfSpec extends IvmParitySpecBase("calendar-ranking") with 
     )
     if (spark.version.startsWith("4.")) {
       val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("live_alerts")).map(_.stepName)
-      steps should contain("calendar_exact_publication")
+      steps should contain allOf (
+        "calendar_exact_publication",
+        "calendar_exact_compare",
+        "calendar_exact_files",
+        "calendar_exact_write",
+        "calendar_exact_changes",
+        "calendar_exact_commit"
+      )
+      steps should contain oneOf ("calendar_exact_retire", "calendar_exact_locate")
     }
   }
 

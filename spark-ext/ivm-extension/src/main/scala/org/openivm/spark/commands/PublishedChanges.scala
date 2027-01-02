@@ -71,7 +71,9 @@ private[commands] object PublishedChanges {
         if (changes.nonEmpty) {
           val mode = if (changes.exists(_.isInstanceOf[AddCDCFile])) SaveMode.Overwrite else SaveMode.Append
           val tag  = DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
-          txn.commit(changes, DeltaOperations.Write(mode, Some(Nil), userMetadata = Some(tag)))
+          RefreshProfile.timeActiveStep("calendar_exact_commit") {
+            txn.commit(changes, DeltaOperations.Write(mode, Some(Nil), userMetadata = Some(tag)))
+          }
           true
         } else false
       }
@@ -167,17 +169,21 @@ private[commands] object PublishedChanges {
       currentRows: Option[() => DataFrame] = None
   ): Seq[Action] = {
     val head = txn.snapshot
-    def observed[A](step: String)(body: => A): A =
-      if (explicitCdf) body else RefreshProfile.timeObservedActiveStep(step)(body)
+    // A calendar slice names its own parts; a publication keeps its phases.
+    def observed[A](step: String, part: String = "")(body: => A): A =
+      if (!explicitCdf) RefreshProfile.timeObservedActiveStep(step)(body)
+      else if (part.isEmpty) body
+      else RefreshProfile.timeActiveStep(s"calendar_exact_$part")(body)
     def write(data: DataFrame): Seq[Action] =
-      if (explicitCdf) txn.writeFiles(data) else PublishedTable.write(txn, data)
+      if (explicitCdf) RefreshProfile.timeActiveStep("calendar_exact_write")(txn.writeFiles(data))
+      else PublishedTable.write(txn, data)
     val budget          = math.max(0L, spark.sessionState.conf.autoBroadcastJoinThreshold)
     var readComplete    = false
     lazy val inputBytes = ShuffleSizing.inputBytes(signed.queryExecution.analyzed)
     def staged: Seq[Action] =
       WindowRankOne.withStagedChanges(NetProjection.consolidated(signed), budget, Some(inputBytes)) { net =>
         val sign = col(SignColumn)
-        val stats = observed("publish_read") {
+        val stats = observed("publish_read", "compare") {
           ShuffleSizing.withSized(spark, inputBytes) {
             net
               .agg(
@@ -204,7 +210,7 @@ private[commands] object PublishedChanges {
               spark.sessionState.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
               DeletionVectorUtils.deletionVectorsWritable(txn.protocol, txn.metadata)
           // filterFiles drops the row counts required to distinguish partial from complete file retirement.
-          val files = observed("publish_read") {
+          val files = observed("publish_read", "files") {
             if (canVectorize) {
               val tracked = head.allFiles.collect().toSeq
               txn.trackFilesRead(tracked)
@@ -241,7 +247,7 @@ private[commands] object PublishedChanges {
             .filter(col("ordinal") <= col("copies"))
           def dataActions: Seq[Action] = {
             val (retired, replacement) = if (vectors) {
-              val (actions, deleted, _) = observed("publish_write") {
+              val (actions, deleted, _) = observed("publish_write", "retire") {
                 ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(selected.queryExecution.analyzed)) {
                   LocatedReplace.retire(spark, head.deltaLog, txn, files, selected)
                 }
@@ -250,7 +256,7 @@ private[commands] object PublishedChanges {
               actions -> WriteSizing.measured(NetProjection.expand(changed.filter(col(SignColumn) > 0)), addedCopies)
             } else {
               // Without deletion vectors, rewrite only files holding the requested copies, not the whole table.
-              val counts = observed("publish_read") {
+              val counts = observed("publish_read", "locate") {
                 ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(selected.queryExecution.analyzed)) {
                   selected.groupBy(col(File)).count().collect()
                 }
@@ -289,7 +295,8 @@ private[commands] object PublishedChanges {
               .withColumn("_change_type", lit("delete"))
             val images = WriteSizing.measured(inserts.unionByName(deletes), addedCopies + removedCopies)
             WindowChangeFiles.withImages(head.metadata.id, head.version, images) {
-              WindowChangeFiles.forCommit(txn, dataActions)
+              val actions = dataActions
+              RefreshProfile.timeActiveStep("calendar_exact_changes")(WindowChangeFiles.forCommit(txn, actions))
             }
           }
         }
