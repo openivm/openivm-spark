@@ -255,6 +255,27 @@ class DeltaCommitClassifierSpec extends AnyFunSpec with BeforeAndAfterAll with M
       classify(table, before) shouldBe Noop
     }
 
+    it("preserves contradictory OPTIMIZE file counts in refresh evidence") {
+      val table = createTable("evidence_count")
+      spark.sql(s"INSERT INTO $table VALUES (1, 'a'), (2, 'b')")
+      val log  = DeltaTableVersion.registeredDeltaLogOption(spark, table).get
+      val snap = log.update()
+      val meta = snap.metadata
+      val next = meta.copy(configuration = meta.configuration.updated(DeltaSourceChanges.AdaptiveFileSize, "128m"))
+      val info = CommitInfo.empty(None).copy(operation = "OPTIMIZE")
+      val file = snap.allFiles.head()
+      val old  = file.remove.copy(dataChange = false, stats = """{"numRecords":2}""")
+      def actions(n: Int): Vector[Action] =
+        Vector(
+          info,
+          next,
+          old,
+          file.copy(path = "compacted.parquet", dataChange = false, stats = s"""{"numRecords":$n}""")
+        )
+      DeltaCommitClassifier.evidenceActions(log, snap.version + 1, actions(2)) shouldBe Vector(info)
+      DeltaCommitClassifier.evidenceActions(log, snap.version + 1, actions(1)) shouldBe actions(1)
+    }
+
     it("classifies an empty commit range as Noop") {
       val table  = createTable("empty")
       val before = latest(table)

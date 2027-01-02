@@ -82,7 +82,7 @@ private[commands] object BoundedLeftJoinFact {
     require(CdfCreateSnapshots.trackedAtCreate(meta.properties, source, path, id, start))
     // An edit of a fact column the view does not read, or of a comment, changes no row it reads (#297).
     val read = scala.util.Try(SourceReadColumns.ofView(spark, meta)).toOption.flatMap(_.get(source))
-    CdfCreateSnapshots.verifyChanges(log, id, start, end, allowMaintenance = true, read = read)
+    CdfCreateSnapshots.verifyChanges(log, id, start, end, allowMaintenance = true, read = read, keepContract = true)
     def reader = spark.read.format("delta").option("ignoreMissingFiles", "false").option("ignoreCorruptFiles", "false")
     val rows   = reader.option("versionAsOf", end).load(path)
     CdfCreateSnapshots.verifyRead(rows, source, path, id, end)
