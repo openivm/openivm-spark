@@ -5389,7 +5389,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         else None
       val byInput = planner.mostlyChanged(WholeViewMinRows) && wholeLimit.nonEmpty
       if (byInput && writeWhole("input")) return
-      val applied = limit.filter(_ => keyless && planner.repeatable(meta))
+      // Any columns that compare exactly can name the rows that differ, also where the search ended before choosing some.
+      val comparable = table.schema.fields.toSeq.filter(f => CdfNetChangeGrouping.lossless(f.dataType)).map(_.name)
+      val applied    = limit.filter(_ => keyless && comparable.nonEmpty && planner.repeatable(meta))
       val traced = planner.limited(applied) {
         planner.scoped(table.schema, leadingOwner(ordinal, groupedOwner), emptyOrdinal)
       }
@@ -5405,7 +5407,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val Slice(keys, scoped, writeFields, marker) = traced.getOrElse {
         val rows = planner.wholeView
         require(UnionRepairKeys.matches(spark.emptyDataFrame, rows, table.schema), "Window output schema changed")
-        Slice(spark.emptyDataFrame, rows, planner.writeKeys)
+        Slice(spark.emptyDataFrame, rows, if (planner.writeKeys.isEmpty) comparable else planner.writeKeys)
       }
       // The stored rows of the owners hold their keys' values, so a view ordered by a key column reads only the files
       // that can hold them.

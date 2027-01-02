@@ -698,6 +698,50 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
     }
   }
 
+  it("computes the view once where the limit ends a search that names its keys last") {
+    Seq("lre_left", "lre_right").foreach { t =>
+      sql(s"CREATE TABLE $t (i INT, label STRING, units DOUBLE) USING DELTA")
+      sql(
+        s"INSERT INTO $t SELECT CAST(id % 60 AS INT), IF(id % 7 = 0, NULL, concat('l', id % 7)), id % 3 FROM range(300)"
+      )
+    }
+    val views = Seq(
+      "lre_union" ->
+        """WITH lanes AS (
+          |  SELECT 'left' AS lane, label, CAST(i AS INT) AS qty FROM lre_left WHERE i IS NOT NULL
+          |  UNION ALL SELECT 'right', label, CAST(i AS INT) FROM lre_right WHERE i IS NOT NULL
+          |), labels AS (
+          |  SELECT DISTINCT lane, label, qty, CASE WHEN lane = 'left' THEN CONCAT_WS(':', lane, label)
+          |    ELSE CONCAT_WS(':', COALESCE(label, '?'), CAST(qty AS STRING)) END AS caption FROM lanes
+          |) SELECT * FROM labels""".stripMargin,
+      "lre_numbered" ->
+        """WITH tuples AS (
+          |  SELECT i, label, ROW_NUMBER() OVER (ORDER BY i, label) AS id FROM (SELECT DISTINCT i, label FROM lre_left)
+          |), matches AS (
+          |  SELECT t.id, r.units, ROW_NUMBER() OVER (PARTITION BY t.id ORDER BY r.units) AS place
+          |  FROM tuples t JOIN lre_right r ON t.i = r.i AND r.units > 0
+          |) SELECT t.i, t.label, m.units FROM tuples t LEFT JOIN matches m ON t.id = m.id AND m.place = 1""".stripMargin
+    )
+    views.foreach { case (view, body) => sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body") }
+    MvCatalog.lookup(spark, TableIdentifier("lre_union")).get.refreshTypeName shouldBe "GROUP_RECOMPUTE"
+    withRepairLimit("0") {
+      Seq(
+        Seq("INSERT INTO lre_left VALUES (3, 'new', 0.5), (3, 'new', 0.5), (NULL, NULL, -0.0)"),
+        Seq("DELETE FROM lre_left WHERE i < 3", "UPDATE lre_right SET label = NULL WHERE label = 'l2'")
+      ).foreach { changes =>
+        changes.foreach(sql(_))
+        views.foreach { case (view, body) =>
+          withClue(s"$view: ") {
+            val meta = MvCatalog.lookup(spark, TableIdentifier(view)).get
+            val cost = Seq(RepairLimit.RepairMsProperty, RepairLimit.ComputeMsProperty).map(_ -> took(1))
+            MvCatalog.upsert(spark, meta.copy(properties = meta.properties ++ cost))
+            refresh(view, body).step("_repair_limit") should startWith("decision=recompute;limit_ms=1;")
+          }
+        }
+      }
+    }
+  }
+
   it("leaves a view that writes no deletion vectors to the MERGE") {
     val (view, body) = ("lrp_status", joined("lrp"))
     tables("lrp")
