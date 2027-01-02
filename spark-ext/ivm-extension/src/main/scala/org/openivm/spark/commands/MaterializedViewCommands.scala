@@ -15994,7 +15994,16 @@ case class RefreshMaterializedViewCommand(
                         val columns = hashed.map(f => keys.col(quoteCol(f.name))).toSeq
                         hashedKeyPredicate(keys.select(columns: _*), qualifier = "v.", pruning = true)
                       }
-                    WindowActiveKeys.replaceKeys(target, keys, rows, among = among)
+                    // A stored row of these keys holds their values, so a view ordered by a key column is read only in
+                    // the files that can hold them.
+                    val ordered =
+                      if (PublishedTable.orderedBacking(meta)) PublishedTable.backingClusterKeys(meta) else Nil
+                    val bounds =
+                      if (ordered.isEmpty) Nil
+                      else KeyBound.of(keys.select(hashed.map(f => keys.col(quoteCol(f.name))).toSeq: _*), ordered)
+                    val within = (among.toSeq ++ bounds.map(b => b.sql("v." + quoteCol(b.column))))
+                      .reduceOption((a, b) => s"($a) AND ($b)")
+                    WindowActiveKeys.replaceKeys(target, keys, rows, among = within)
                   }
               }
             }

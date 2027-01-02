@@ -584,7 +584,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       nonNull: Set[Int] = Set.empty,
       sharedLookup: Boolean = false,
       beforeRank: Boolean = false,
-      supported: DataType => Boolean = CdfNetChangeGrouping.lossless
+      supported: DataType => Boolean = CdfNetChangeGrouping.lossless,
+      bounds: Map[Int, KeyBound] = Map.empty
   ) {
     unsafeKey(terms, keys.output, supported).foreach { reason =>
       throw new Unproven(
@@ -603,8 +604,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         }
         .reduce(And(_, _))
 
-    def restrict(plan: LogicalPlan): LogicalPlan =
-      Join(plan, keys, LeftSemi, Some(condition), JoinHint.NONE)
+    // A row the keys select holds a key's value in each column, so it lies within that column's bound, and an input
+    // ordered by the column skips the files outside it. Only a column read as it is: the filter evaluates nothing the
+    // join would not.
+    def restrict(plan: LogicalPlan): LogicalPlan = {
+      val within = bounds.toSeq.sortBy(_._1).collect {
+        case (i, b) if i < terms.size && terms(i).isInstanceOf[Attribute] && terms(i).dataType == b.dataType =>
+          b.expression(terms(i))
+      }
+      Join(within.reduceOption(And(_, _)).fold(plan)(Filter(_, plan)), keys, LeftSemi, Some(condition), JoinHint.NONE)
+    }
 
     def subset(indices: Seq[Int]): Domain = {
       val kept = indices.map(terms)
@@ -612,7 +621,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         kept,
         project(keys, indices.map(keys.output)),
         indices.indices.filter(i => nonNull(indices(i))).toSet,
-        sharedLookup = sharedBy(kept)
+        sharedLookup = sharedBy(kept),
+        bounds = indices.zipWithIndex.flatMap { case (i, at) => bounds.get(i).map(at -> _) }.toMap
       )
     }
 
@@ -814,6 +824,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   // The owners' stored rows are counted only where their number of keys makes a majority plausible.
   private val WholeViewProbeFraction = 0.05
 
+  /** How many times fewer than the limit on owned rows a projection's keys must be to go uncounted (see `publish`). */
+  private val FewKeysFactor = 10L
+
   // One in this many rows, chosen by the hash of their values, tells what share of a view changed.
   private val ChangeSample = 16
 
@@ -924,7 +937,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       profile: RefreshProfile = RefreshProfile.NoOp,
       joinedOwner: Set[String] = Set.empty,
       dry: Boolean = false,
-      equalPayloads: () => Boolean = () => false
+      equalPayloads: () => Boolean = () => false,
+      clustered: Seq[String] = Nil
   ) {
     val kind: String          = WindowPartitionKeys.kind(refreshType)
     private val groupedInput  = refreshType == RefreshTypeCode.GroupRecompute && cut.hasLogicalInputs
@@ -4316,6 +4330,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // otherwise (see untraced).
     var pickedOwners = false
 
+    // The bounds of the owners' keys in the columns the view is clustered by.
+    private var bounded: Seq[KeyBound] = Nil
+    def keyBounds: Seq[KeyBound]       = bounded
+
     // The columns a repair compares and writes rows by, known before any of its keys is.
     var writeKeys: Seq[String]             = Nil
     private var limit: Option[RepairLimit] = None
@@ -4435,7 +4453,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         case other => other
       }
       val keys = share(rows(unique).toDF(readFields.map(_.name): _*).distinct().queryExecution.analyzed)
-      probe(readFields, keys) -> writeKeys
+      bounded = if (clustered.isEmpty || dry) Nil else KeyBound.of(rows(keys), clustered)
+      if (bounded.nonEmpty)
+        profile.appendStep(
+          s"${kind}_key_bounds",
+          s"columns=${bounded.size};ranges=${bounded.map(_.ranges.size).sum}",
+          0L
+        )
+      val resolve = spark.sessionState.conf.resolver
+      val at = keys.output.indices.flatMap { i =>
+        bounded.find(b => resolve(b.column, keys.output(i).name)).map(i -> _)
+      }.toMap
+      probe(readFields, keys).copy(bounds = at) -> writeKeys
     }
 
     def lookupRows(target: StructType): Slice = {
@@ -5145,7 +5174,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       profile = profile,
       joinedOwner =
         if (ordinal.isEmpty && meta.refreshType == RefreshTypeCode.WindowPartition) joinedOwner else Set.empty,
-      equalPayloads = () => viewKeepsEqual(spark, meta, analyzed)
+      equalPayloads = () => viewKeepsEqual(spark, meta, analyzed),
+      clustered = PublishedTable.backingClusterKeys(meta)
     )
     WindowRepairPlanning.scoped(spark, meta.refreshType == RefreshTypeCode.WindowPartition) {
       publish(
@@ -5345,6 +5375,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         require(UnionRepairKeys.matches(spark.emptyDataFrame, rows, table.schema), "Window output schema changed")
         Slice(spark.emptyDataFrame, rows, planner.writeKeys)
       }
+      // The stored rows of the owners hold their keys' values, so a view ordered by a key column reads only the files
+      // that can hold them.
+      val held = (if (traced.isEmpty || !PublishedTable.orderedBacking(meta)) Nil else planner.keyBounds)
+        .map(b => b.sql(DistinctPresence.quote(b.column)))
+        .reduceOption((a, b) => s"$a AND $b")
+        .fold(stored)(p => LocatedReplace.read(spark, meta.location, head, Some(p)))
       def ofOwners(rows: DataFrame): DataFrame = if (traced.isEmpty) rows else UnionRepairKeys.restrict(rows, keys)
       planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
       prove(comparableResult(stored.schema, writeFields), "Unsupported window result schema")
@@ -5353,14 +5389,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         profile.appendStep(s"${kind}_execution_scope", "scope=affected_keys;changed_keys=0;selected_rows=0", 0L)
         return
       }
-      val most = !byInput && traced.nonEmpty && whole && keyCount(keys.queryExecution.analyzed)
+      val keyed = keyCount(keys.queryExecution.analyzed)
+      // A projection's key is its row, less the columns that can't key it. Keys this far below the limit hold most of
+      // the view only through many copies of a row, and counting their rows reads the whole view.
+      lazy val few = meta.refreshType == RefreshTypeCode.SimpleProjection &&
+        keyed.exists(_ * FewKeysFactor <= total * LeftJoinKeyedRepairGuard.MaxAffectedFraction)
+      val most = !byInput && traced.nonEmpty && whole && !few && keyed
         .filter(_ >= WholeViewMinRows * WholeViewProbeFraction)
         .exists { owners =>
           val limit = total * LeftJoinKeyedRepairGuard.MaxAffectedFraction
           if (owners <= limit && planner.uniqueOwners(keys)) {
             profile.appendStep(s"${kind}_affected_count_bound", s"rows_at_most=$owners", 0L)
             false
-          } else profile.timeStep(s"${kind}_affected_count")(UnionRepairKeys.restrict(stored, keys).count()) > limit
+          } else profile.timeStep(s"${kind}_affected_count")(UnionRepairKeys.restrict(held, keys).count()) > limit
         }
       if (most && writeWhole("owners")) return
       val optimized = ranged(scoped)
@@ -5400,7 +5441,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         else
           LocatedReplace
             .locate(
-              stored,
+              held,
               head,
               fresh.size,
               allowDistributed = compactRepair,
@@ -5423,7 +5464,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           val staged = planner.stage(numbered, "window_ordinal_suffix", forWrite = true)
           profile.appendStep("window_ordinal_suffix", s"prefix=$offset;rows=${staged.size}", 0L)
           staged -> tail
-        case None => fresh -> located.fold(ofOwners(stored))(s => LocatedReplace.rows(s.rows))
+        case None => fresh -> located.fold(ofOwners(held))(s => LocatedReplace.rows(s.rows))
       }
       // A fixed UNION member may share the leading key, but never the positive rank.
       val fields = ordinal.filter(_.hasConstant).fold(writeFields)(o => Seq(o.rank))
