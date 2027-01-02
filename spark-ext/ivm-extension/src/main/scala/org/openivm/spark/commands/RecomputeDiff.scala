@@ -341,7 +341,7 @@ private[commands] object RecomputeDiff {
             ()
           }
         }
-      finally spark.catalog.dropTempView(view)
+      finally TempViewSql.dropPrivateView(spark, view)
     } else if (count > 0L)
       timed(AppendStep) { commit { compact(appended).write.format("delta").mode("append").save(location) } }
     (deleted, count)

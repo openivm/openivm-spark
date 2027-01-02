@@ -279,7 +279,7 @@ private[commands] object RefreshPolicyTransition {
     rows.createOrReplaceTempView(view)
     // The returned plan is analyzed, so it no longer looks the view up by name.
     try publicView(spark, meta, schema, PublicOutputNames.of(meta.properties), s"`$view`", identity)
-    finally spark.catalog.dropTempView(view)
+    finally TempViewSql.dropPrivateView(spark, view)
   }
 
   private def publicView(

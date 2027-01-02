@@ -91,7 +91,7 @@ private[spark] final class RefreshStartHeads(spark: SparkSession, view: String) 
 
   def release(): Unit = synchronized {
     views.values.foreach { name =>
-      try spark.catalog.dropTempView(name)
+      try TempViewSql.dropPrivateView(spark, name)
       catch { case NonFatal(_) => () }
     }
     views.clear()
