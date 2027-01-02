@@ -208,6 +208,12 @@ must still bind the same inputs to the same expressions. Recreate a reader
 if the binding changes or cannot be proven: positional aliases can select a
 different column, and `STRUCT(*)` can change which row a window ranks first
 even when the input rows have not changed.
+In interception mode, an older reader without a recorded column order adopts
+the current order on its first successful refresh after upgrade. It cannot
+detect an earlier reorder. Recreate the reader if the published table changed
+order before that refresh and the query depends on column positions.
+CDF readers use the same readable baseline as the refresh. If unread commits
+expired, the usual history recovery policy applies.
 Do not reclaim after restoring OpenIVM state to an older point than the live
 catalog and Delta tables: an out-of-date catalog can omit a live publisher.
 Existing STRICT consumers, including clocked views, consume a takeover's proven
