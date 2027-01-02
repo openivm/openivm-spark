@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{FeatureGate, MvCatalog}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, StatementSnapshots}
 
 /** A refresh with the lookup cache takes a change that another session makes while it runs as one without it does. */
 class LookupCacheConcurrencySpec extends LookupCacheTwins("lookup-cache-concurrency") {
@@ -16,6 +16,13 @@ class LookupCacheConcurrencySpec extends LookupCacheTwins("lookup-cache-concurre
   )
   private val changes =
     Map[String, String => Unit]("commit" -> change _, "again" -> again _, "moved" -> moved _, "foreign" -> foreign _)
+
+  private def atFirstLook(hook: => Unit)(body: => String): String = {
+    StatementSnapshots.afterReadForTesting = log =>
+      if (log.dataPath.getName.endsWith("_fact")) StatementSnapshots.outside(hook)
+    try body
+    finally StatementSnapshots.afterReadForTesting = _ => ()
+  }
 
   private def once(make: => Unit): () => Unit = {
     var made = false
@@ -44,10 +51,16 @@ class LookupCacheConcurrencySpec extends LookupCacheTwins("lookup-cache-concurre
       }
   }
 
-  it("writes to no other table that the view's name leads to by the time it planned") {
+  // Once when the refresh first looks at the view's input, before it checks who owns its table, and once after.
+  for (
+    (when, during) <- Seq[(String, (=> Unit) => (=> String) => String)](
+      "checks"  -> (hook => body => atFirstLook(hook)(body)),
+      "planned" -> (hook => body => withBeforeRefreshApply(hook)(body))
+    )
+  ) it(s"writes to no other table that the view's name leads to by the time it $when") {
     spark.conf.set(FeatureGate.LookupCacheEnabledKey, "true")
     try {
-      val p = "lcc_target"
+      val p = s"lcc_target_$when"
       create(p, s"SELECT id, amount FROM ${p}_fact")
       sql(s"CREATE TABLE ${p}_copy SHALLOW CLONE ${p}_view")
       val copy = sql(s"DESCRIBE DETAIL ${p}_copy").head().getAs[String]("location")
@@ -56,7 +69,8 @@ class LookupCacheConcurrencySpec extends LookupCacheTwins("lookup-cache-concurre
       change(p)
       def state  = MvCatalog.lookup(spark, TableIdentifier(s"${p}_view"))
       val before = state
-      withBeforeRefreshApply(sql(s"ALTER TABLE ${p}_view SET LOCATION '$copy'"))(refresh(p)) should include(":")
+      val move   = once(sql(s"ALTER TABLE ${p}_view SET LOCATION '$copy'"))
+      during(move())(refresh(p)) should include(":")
       sql(s"DESCRIBE HISTORY ${p}_copy").count() shouldBe 1L
       state shouldBe before
     } finally spark.conf.unset(FeatureGate.LookupCacheEnabledKey)

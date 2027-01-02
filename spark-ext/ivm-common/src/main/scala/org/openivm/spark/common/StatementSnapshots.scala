@@ -5,7 +5,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, CTESubstitution, TimeTravelSpec, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
+import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType, CatalogUtils}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{Command, InsertIntoStatement, LogicalPlan, View}
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
@@ -62,10 +62,12 @@ object StatementSnapshots extends Logging {
   }
 
   /** What a statement found since `since`, while it plans: catalog entries and, by log, the ID of its table, None when
-    * it has none, and the commits listed from a version on.
+    * it has none, and the commits listed from a version on. An entry or a table can be read again meanwhile, so the
+    * first of each name or log is kept as well, for [[planned]].
     */
   private final class Looks(val since: Long) {
     val entries  = mutable.Map.empty[(AnyRef, TableIdentifier), CatalogTable]
+    val first    = mutable.Map.empty[(AnyRef, TableIdentifier), CatalogTable]
     val tables   = mutable.Map.empty[String, (DeltaLog, Option[String])]
     val listings = mutable.Map.empty[String, Listing]
     val files    = new java.util.IdentityHashMap[FileStatus, LookupCache.Lookup[Vector[Action]]]()
@@ -163,11 +165,11 @@ object StatementSnapshots extends Logging {
     * millisecond, before the lock, missed.
     */
   def locked(): Unit = Option(scope.get).foreach { current =>
+    if (current.looks.isDefined) startOver(current, "it takes another lock while it plans")
     current.since = System.currentTimeMillis() + 1L
     current.plans.clear()
     current.relations.clear()
     current.cdfMetadataFrom.clear()
-    current.looks = None
   }
 
   /** From here to [[planned]] a statement that uses the [[LookupCache]] only plans: it looks at each catalog entry, and
@@ -190,14 +192,22 @@ object StatementSnapshots extends Logging {
       val tables = looks.tables.toSeq.map { case (path, (log, id)) =>
         path -> LookupCache.start(spark)(tableId(log.update(checkIfUpdatedSinceTs = Some(current.since))) == id)
       }
-      val entries = looks.entries.toSeq.map { case ((_, id), table) =>
-        id.unquotedString ->
+      val entries = looks.first.toSeq.map { case ((_, id), table) =>
+        (id, table) ->
           LookupCache.start(spark)(leadsTo(SessionCatalogLookup.getTableMetadata(spark, id)) == leadsTo(table))
       }
-      (tables ++ entries).filterNot(_._2.answer().contains(true)).map(_._1).sorted match {
-        case Seq()   => ()
-        case changed => startOver(current, s"it read another table than it planned with: ${changed.mkString(", ")}")
+      def changed[A](looked: Seq[(A, LookupCache.Lookup[Boolean])]): Seq[A] =
+        looked.collect { case (what, same) if !same.answer().contains(true) => what }
+      // The catalog can describe an entry differently alone and among others, and it was read either way.
+      val doubtful = changed(entries)
+      val listed   = DeltaTableVersion.registrations(spark, doubtful.map(_._1.copy(catalog = None)))
+      val others = changed(tables) ++ doubtful.collect {
+        case (id, table)
+            if !listed
+              .exists(now => now.identifier.table.equalsIgnoreCase(id.table) && leadsTo(now) == leadsTo(table)) =>
+          id.unquotedString
       }
+      if (others.nonEmpty) startOver(current, s"it planned with what is another table now: ${others.mkString(", ")}")
     }
 
   private def tableId(snapshot: Snapshot): Option[String] =
@@ -206,8 +216,16 @@ object StatementSnapshots extends Logging {
   // What a catalog entry makes of its name, without what a commit or a comment changes.
   private def leadsTo(table: CatalogTable): Seq[Any] =
     if (table.tableType == CatalogTableType.VIEW)
-      Seq(table.viewText, table.viewCatalogAndNamespace, table.viewQueryColumnNames, table.schema)
-    else Seq(table.tableType, table.provider, table.storage.locationUri)
+      Seq(
+        table.viewText,
+        table.schema.fieldNames.toSeq,
+        table.properties.filter(_._1.startsWith(CatalogTable.VIEW_PREFIX))
+      )
+    else
+      Seq(
+        table.provider.map(_.toLowerCase(java.util.Locale.ROOT)),
+        table.storage.locationUri.map(uri => CatalogUtils.URIToString(uri).stripSuffix("/"))
+      )
 
   /** The statement is about to write to a table, the catalog or OpenIVM's state. One that still plans has not checked
     * what it writes against a new look, so it starts over (see [[refreshing]]), also where a caller drops the failure.
@@ -251,7 +269,11 @@ object StatementSnapshots extends Logging {
     looks.isDefined && Try(SessionCatalogLookup.getTableMetadata(spark, id)).isSuccess
 
   private[common] def rememberEntry(spark: SparkSession, id: TableIdentifier, table: CatalogTable): Unit =
-    looks.foreach(_.entries.update(entryKey(spark, id), table))
+    looks.foreach { current =>
+      val key = entryKey(spark, id)
+      current.entries.update(key, table)
+      current.first.getOrElseUpdate(key, table)
+    }
 
   private def entryKey(spark: SparkSession, id: TableIdentifier): (AnyRef, TableIdentifier) = {
     def part(name: String) =
@@ -382,7 +404,7 @@ object StatementSnapshots extends Logging {
   def at(log: DeltaLog, version: Long): Snapshot =
     Option(scope.get).fold(log.getSnapshotAt(version)) { current =>
       val loaded = log.unsafeVolatileSnapshot
-      if (loaded.version == version) loaded
+      if (loaded.version == version) saw(log, loaded)
       else {
         val key = (log.dataPath.toString, version)
         if (current.remembers) {
