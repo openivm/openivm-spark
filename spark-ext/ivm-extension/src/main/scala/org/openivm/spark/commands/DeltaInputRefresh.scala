@@ -516,23 +516,23 @@ private[commands] object DeltaInputRefresh extends Logging {
         compatible
       }
       // The same rewrite as OPTIMIZE: every file action keeps its rows, and the live rows they hold stay equal.
-      def rewrite(op: String): Boolean =
+      def rewrite: Boolean =
         DeltaCommitClassifier.keepsRowCount(actions) && actions.count(_.isInstanceOf[Metadata]) <= 1 &&
           actions.forall {
-            case _: CommitInfo     => true
-            case file: AddFile     => !file.dataChange
-            case file: RemoveFile  => !file.dataChange
+            case _: CommitInfo      => true
+            case file: AddFile      => !file.dataChange
+            case file: RemoveFile   => !file.dataChange
             case _: DomainMetadata => highWaterMark.nonEmpty
-            case m: Metadata if op != "REORG" =>
+            case m: Metadata =>
               DeltaSourceChanges.neutralMetadata(previous.getOrElse(log.getSnapshotAt(cursor).metadata), m)
             case _ => false
           }
       val valid = operations match {
-        case Vector("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES")        => metadataOnly()
-        case Vector("REORG") if !DeltaCommitClassifier.isPurge(actions) => false
-        case Vector(op @ ("OPTIMIZE" | "REORG"))                        => rewrite(op)
+        case Vector("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") => metadataOnly()
+        case Vector("REORG")                                    => DeltaCommitClassifier.isPurge(actions) && rewrite
+        case Vector("OPTIMIZE")                                 => rewrite
         // Fabric commits its V-Order compaction as OPTIMIZE_VORDER_FAST_REWRITE.
-        case Vector(op) if DeltaCommitClassifier.isOptimize(op) && rewrite(op) => true
+        case Vector(op) if DeltaCommitClassifier.isOptimize(op) && rewrite => true
         case Vector("VACUUM START") | Vector("VACUUM END")                     => actions.size == 1
         case _ if seal                                                         => true
         case Vector(_) if documentsOnly(previous.getOrElse(log.getSnapshotAt(cursor).metadata), actions) => true
