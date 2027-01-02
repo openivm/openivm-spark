@@ -695,7 +695,7 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     check()
     RefreshProfileCatalog
       .scanAll(spark)
-      .count(r => r.viewName.endsWith("readings_mv") && r.stepName == "group_winner_keys_partition_keys") shouldBe 2
+      .count(r => r.viewName.endsWith("readings_mv") && r.stepName == "stored_partition_groups") shouldBe 2
   }
 
   it("does not evaluate ANSI grouping keys for nonqualifying signed images") {
