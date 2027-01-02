@@ -3,17 +3,19 @@ package org.openivm.spark.parity
 import org.openivm.spark.commands.CommandConcurrencyInjection
 import org.openivm.spark.common.{
   DeltaCommitClassifier,
+  DeltaTableVersion,
   FeatureGate,
   MvCatalog,
   RefreshProfileCatalog,
   StagingCatalog,
   StagingDelta
 }
-import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
+import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParitySpecBase}
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.RemoveFile
 
 import java.nio.file.{Files, Paths}
 import java.sql.Timestamp
@@ -192,4 +194,93 @@ class RuntimeEmptyDeltaSkipSpec extends IvmParitySpecBase("runtime-empty-delta-s
 
   private def mvRows(): Seq[Row] =
     spark.table("rteds_mv").select("id", "name").orderBy("id").collect().toSeq
+}
+
+class RuntimeCdfPresenceSpec extends IvmParitySpecBase("runtime-cdf-presence") with CdfMode {
+  private val CollectStats = "spark.databricks.delta.stats.collect"
+  private val Proof        = "source_delta_log_presence"
+  private val Scan         = "source_delta_presence_scan"
+
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.RuntimeEmptyDeltaSkipEnabledKey -> "true",
+    FeatureGate.ProfileRefreshKey               -> "true",
+    FeatureGate.StrictRepairEnabledKey          -> "false",
+    CollectStats                                -> "true"
+  )
+
+  private def presenceSteps(view: String): Seq[String] =
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .collect {
+        case row if row.viewName.split("\\.").last == view && Set(Proof, Scan)(row.stepName) => row.stepName
+      }
+      .toSeq
+
+  private def create(view: String, source: String, collectStats: Boolean = true): String = {
+    sql(s"CREATE TABLE $source (id INT, v INT) USING DELTA TBLPROPERTIES ($cdfTblProps)")
+    if (!collectStats) spark.conf.set(CollectStats, "false")
+    try {
+      sql(s"INSERT INTO $source VALUES (1, 10)")
+      sql(s"INSERT INTO $source VALUES (2, 20)")
+    } finally if (!collectStats) spark.conf.set(CollectStats, "true")
+    val query = s"SELECT id, SUM(v) AS total FROM $source GROUP BY id"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    query
+  }
+
+  for (differentCount <- Seq(true, false)) {
+    it(s"finds overwrite changes with different row count: $differentCount") {
+      val view   = s"rtcp_overwrite_$differentCount"
+      val source = s"${view}_src"
+      val query  = create(view, source)
+      val values = if (differentCount) "(1, 100), (2, 200), (3, 300)" else "(1, 100), (2, 200)"
+      sql(s"INSERT OVERWRITE $source VALUES $values")
+      refreshMv(view)
+      assertMvCorrect(view, query)
+      presenceSteps(view) shouldBe Seq(if (differentCount) Proof else Scan)
+    }
+  }
+
+  it("scans an overwrite when removed files have no row counts") {
+    val view   = "rtcp_no_stats"
+    val source = s"${view}_src"
+    val query  = create(view, source, collectStats = false)
+    sql(s"INSERT OVERWRITE $source VALUES (1, 100), (2, 200), (3, 300)")
+    val log     = DeltaTableVersion.deltaLogOption(spark, source).get
+    val version = log.update().version
+    val removed = log.getChanges(version, failOnDataLoss = true).next()._2.collect { case file: RemoveFile =>
+      DeltaCommitClassifier.numRecords(file.stats)
+    }
+    removed shouldBe Seq(None, None)
+    log
+      .getSnapshotAt(version - 1L)
+      .allFiles
+      .collect()
+      .map(file => DeltaCommitClassifier.numRecords(file.stats))
+      .toSeq shouldBe
+      Seq(None, None)
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    presenceSteps(view) shouldBe Seq(Scan)
+  }
+
+  for (update <- Seq(false, true)) {
+    it(s"preserves a source OPTIMIZE with a subsequent update: $update") {
+      val view          = s"rtcp_optimize_$update"
+      val source        = s"${view}_src"
+      val query         = create(view, source)
+      val sourceVersion = DeltaTableVersion.latestOption(spark, source).get
+      val targetVersion = mvDataVersion(view)
+      sql(s"OPTIMIZE $source")
+      DeltaTableVersion.latestOption(spark, source) shouldBe Some(sourceVersion + 1L)
+      if (update) sql(s"UPDATE $source SET v = 100 WHERE id = 1")
+      refreshMv(view)
+      assertMvCorrect(view, query)
+      if (update) presenceSteps(view) shouldBe Seq(Scan)
+      else {
+        mvDataVersion(view) shouldBe targetVersion
+        presenceSteps(view) shouldBe empty
+      }
+    }
+  }
 }

@@ -16,6 +16,7 @@ import org.apache.spark.sql.delta.actions.{
   SetTransaction
 }
 import org.apache.spark.sql.delta.util.JsonUtils
+import org.openivm.spark.common.DeltaCommits._
 
 import scala.util.control.NonFatal
 
@@ -105,7 +106,7 @@ object DeltaCommitClassifier {
     val metadata                             = actions.collect { case m: Metadata => m }
     if (metadata.size != 1 || version <= 0L) return actions
     def neutral(same: (Metadata, Metadata) => Boolean): Boolean = scala.util
-      .Try(log.getSnapshotAt(version - 1L).metadata)
+      .Try(StatementSnapshots.version(log, version - 1L).metadata)
       .toOption
       .exists(same(_, metadata.head))
     actions.collect { case info: CommitInfo => info } match {
@@ -218,7 +219,7 @@ object DeltaCommitClassifier {
     */
   private[spark] def maintenanceCovers(log: DeltaLog, published: Long, readVersion: Long): Boolean = {
     if (published < 0L || readVersion <= published) return false
-    val commits = log.getChanges(published + 1L, failOnDataLoss = true)
+    val commits = log.commits(published + 1L, failOnDataLoss = true)
     var checked = published
     while (checked < readVersion && commits.hasNext) {
       val (version, batch) = commits.next()
@@ -246,7 +247,7 @@ object DeltaCommitClassifier {
     */
   def rowsUnchangedSince(spark: SparkSession, tableNameOrPath: String, version: Long): Boolean = {
     val deltaLog = deltaLogFor(spark, tableNameOrPath)
-    unchangedSuffixStart(deltaLog, version, deltaLog.update().version).isDefined
+    unchangedSuffixStart(deltaLog, version, StatementSnapshots.head(deltaLog).version).isDefined
   }
 
   // The suffix starts at the recorded version or the last RESTORE back to its rows.
@@ -264,7 +265,7 @@ object DeltaCommitClassifier {
   private[spark] def reloadShaped(deltaLog: DeltaLog, start: Long, end: Long): Boolean =
     end > start && (try {
       val commits = deltaLog
-        .getChanges(start + 1L, failOnDataLoss = false)
+        .commits(start + 1L, failOnDataLoss = false)
         .takeWhile(_._1 <= end)
         .map { case (version, actions) => version -> actions.toVector }
         .toVector
@@ -290,7 +291,7 @@ object DeltaCommitClassifier {
     */
   private[spark] def cleanedHistoryUnchanged(deltaLog: DeltaLog, version: Long, latest: Long): Boolean = {
     val commits = deltaLog
-      .getChanges(version + 1L, failOnDataLoss = false)
+      .commits(version + 1L, failOnDataLoss = false)
       .takeWhile(_._1 <= latest)
       .map { case (commitVersion, actions) => commitVersion -> actions.toVector }
       .toVector
@@ -318,18 +319,18 @@ object DeltaCommitClassifier {
   private[spark] def stateAt(deltaLog: DeltaLog, version: Long, head: Snapshot): Option[Snapshot] =
     if (version == head.version) Some(head)
     else
-      try Some(deltaLog.getSnapshotAt(version))
+      try Some(StatementSnapshots.version(deltaLog, version))
       catch {
         case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
           try {
             val anchor = deltaLog
-              .getChanges(version + 1L, failOnDataLoss = true)
+              .commits(version + 1L, failOnDataLoss = true)
               .takeWhile(_._1 <= head.version)
               .collectFirst { case (changed, actions) if changesState(actions) => changed - 1L }
               .getOrElse(head.version)
             if (anchor <= version) None
             else if (anchor == head.version) Some(head)
-            else Some(deltaLog.getSnapshotAt(anchor))
+            else Some(StatementSnapshots.version(deltaLog, anchor))
           } catch {
             case NonFatal(gone) if CdfChangeAvailability.isChangeDataUnavailable(gone) => None
           }
@@ -359,7 +360,7 @@ object DeltaCommitClassifier {
   private[spark] def cleanedEquivalent(deltaLog: DeltaLog, version: Long, latest: Long): Option[Long] =
     try {
       val quiet = deltaLog
-        .getChanges(version + 1L, failOnDataLoss = true)
+        .commits(version + 1L, failOnDataLoss = true)
         .takeWhile { case (commitVersion, actions) =>
           commitVersion < latest && classifyCommit(actions) == Noop && !actions.exists {
             case _: Metadata | _: Protocol => true
@@ -369,7 +370,7 @@ object DeltaCommitClassifier {
         .map(_._1)
         .toVector
       quiet.lastOption.filter { equivalent =>
-        deltaLog.getSnapshotAt(equivalent)
+        StatementSnapshots.version(deltaLog, equivalent)
         true
       }
     } catch { case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) => None }
@@ -384,7 +385,7 @@ object DeltaCommitClassifier {
     if (latest < version) return None
     if (latest == version) return Some(version)
     val commits = deltaLog
-      .getChanges(version + 1L, failOnDataLoss = false)
+      .commits(version + 1L, failOnDataLoss = false)
       .takeWhile(_._1 <= latest)
       .map { case (commitVersion, actions) => commitVersion -> actions.toVector }
       .toVector
@@ -424,7 +425,7 @@ object DeltaCommitClassifier {
   ): Option[Seq[AttributedCommit]] = {
     if (latest <= version) return Some(Seq.empty)
     val commits = deltaLog
-      .getChanges(version + 1L, failOnDataLoss = false)
+      .commits(version + 1L, failOnDataLoss = false)
       .takeWhile(_._1 <= latest)
       .map { case (commitVersion, actions) => commitVersion -> actions.toVector }
       .toVector
@@ -636,7 +637,7 @@ object DeltaCommitClassifier {
         i.operationParameters.get("mode").exists(m => normalizeParameter(m).equalsIgnoreCase("Overwrite"))
       case _ => false
     }
-    val commits               = log.getChanges(start + 1L, failOnDataLoss = true)
+    val commits               = log.commits(start + 1L, failOnDataLoss = true)
     var verdict: BatchVerdict = Noop
     var version               = start
     while (version < snapshot.version && verdict != Replace) {
@@ -773,13 +774,13 @@ object DeltaCommitClassifier {
     (removed ++ added).exists(_.isEmpty) || removed.flatten.sum == added.flatten.sum
   }
 
-  private def numRecords(stats: String): Option[Long] =
+  private[spark] def numRecords(stats: String): Option[Long] =
     Option(stats).filter(_.nonEmpty).flatMap { json =>
       scala.util
         .Try(Option(JsonUtils.mapper.readTree(json).get("numRecords")))
         .toOption
         .flatten
-        .filter(_.isIntegralNumber)
+        .filter(n => n.isIntegralNumber && n.canConvertToLong)
         .map(_.asLong)
     }
 

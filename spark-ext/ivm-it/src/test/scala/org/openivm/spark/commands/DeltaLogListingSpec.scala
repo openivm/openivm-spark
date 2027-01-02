@@ -3,18 +3,27 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode, StatementSnapshots}
+import org.openivm.spark.common.{
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  RefreshTypeCode,
+  StatementSnapshots,
+  WorkloadFactsRegistry
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
 
 /** A statement looks for new commits of each Delta input once before it takes its locks and once after, not once per
-  * step that reads the input. Each look lists the input's `_delta_log`, which [[DeltaLogListings]] counts.
+  * step that reads the input. Each look lists the input's `_delta_log`, which [[DeltaLogListings]] counts. The counts
+  * are those without the lookup cache, except in the case that turns it on.
   */
 class DeltaLogListingSpec extends IvmParitySpecBase("delta-log-listing") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncAsyncEnabledKey                 -> "false",
+    FeatureGate.LookupCacheEnabledKey                    -> "false",
     FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey -> "dll_landing",
     "spark.sql.session.timeZone"                         -> "UTC"
   ) ++ DeltaLogListings.SparkConf
@@ -162,6 +171,22 @@ class DeltaLogListingSpec extends IvmParitySpecBase("delta-log-listing") with Cd
     } shouldBe Seq.fill(Tables.size)(1)
   }
 
+  it("lists each log once more with the lookup cache, to check before it writes that it read the same tables") {
+    seeded
+    create("dll_cached")
+    Inputs.foreach { input =>
+      sql(s"INSERT INTO dll_landing.$input VALUES ('d', '2026-03-05 11:00:00', TIMESTAMP '2026-03-05 11:06:00')")
+    }
+    val later = T0.plusSeconds(3600L)
+    spark.conf.set(FeatureGate.LookupCacheEnabledKey, "true")
+    try
+      listings {
+        EvaluationClock.withFixedClock(later)(sql("REFRESH MATERIALIZED VIEW dll_cached").collect())
+      } shouldBe Seq.fill(Inputs.size)(3) :+ 2
+    finally spark.conf.set(FeatureGate.LookupCacheEnabledKey, "false")
+    assertMvCorrect("dll_cached", frozen(later))
+  }
+
   it("lists each input's log once per refresh of a view the compiler maintains, and then reads its new commits") {
     seeded
     val feeds = (0 until 4).map(i => s"dll_feed$i")
@@ -182,6 +207,28 @@ class DeltaLogListingSpec extends IvmParitySpecBase("delta-log-listing") with Cd
     // One look, then the change feed, whose checks read the commits the statement already loaded.
     refreshed() shouldBe Seq.fill(feeds.size)(4)
     assertMvCorrect("dll_totals", totals)
+  }
+
+  it("takes a view's table and facts from what the view reads, not from a table in the view's own folder") {
+    sql("CREATE TABLE dll_read (id INT) USING DELTA")
+    sql("CREATE VIEW dll_view AS SELECT id FROM dll_read")
+    sql("CREATE VIEW dll_constant AS SELECT 1 AS id")
+    val folder = new java.io.File(warehouseDir, "dll_folder").toURI
+    spark.sql(
+      s"CREATE TABLE dll_other (id INT) USING DELTA LOCATION '$folder' " +
+        "TBLPROPERTIES ('spark.openivm.unique_key' = 'id')"
+    )
+    // A managed lakehouse keeps every entry of a schema in a folder of its own, a view too.
+    val catalog = spark.sharedState.externalCatalog
+    Seq("dll_view", "dll_constant").map(catalog.getTable("default", _)).foreach { view =>
+      catalog.alterTable(view.copy(storage = view.storage.copy(locationUri = Some(folder))))
+    }
+    val name = "default.dll_view"
+    val read = DeltaTableVersion.deltaLogOption(spark, "default.dll_read").map(_.dataPath)
+    DeltaTableVersion.deltaLogOption(spark, name).map(_.dataPath) shouldBe read
+    DeltaTableVersion.deltaLogOptions(spark, Seq(name)).get(name).map(_.dataPath) shouldBe read
+    WorkloadFactsRegistry.forRefresh().discover(spark, Seq(name)).uniqueKeys shouldBe empty
+    DeltaTableVersion.latestOption(spark, "default.dll_constant") shouldBe None
   }
 
   it("looks for commits again once a statement takes a lock") {

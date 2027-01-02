@@ -45,7 +45,13 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, max, min, sum}
 import org.apache.spark.sql.types.{StructType, TimestampNTZType, TimestampType}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.{CdfChangePropagation, MvProjectionSource, StagingDeltaView, TempViewSql}
+import org.openivm.spark.common.{
+  CdfChangePropagation,
+  MvProjectionSource,
+  StagingDeltaView,
+  StatementSnapshots,
+  TempViewSql
+}
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 import scala.collection.mutable
@@ -101,7 +107,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     // A fixed lookup can supply payload without coarsening that key.
     if (SparkTimeTravelSql.hasSnapshotPin(querySql)) return Left("snapshot_pin")
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return Left("ambiguous_source_names"))
-    val root     = InlineCTE(alwaysInline = true)(bind(spark.sql(querySql).queryExecution.analyzed))
+    val root     = InlineCTE(alwaysInline = true)(bind(StatementSnapshots.analysis(spark, querySql)))
     analyzePlan(root, sourceOf, changed.toSeq, projectionGroup = true).flatMap { plan =>
       if (plan.arms.map(_.source).toSet != changed) Left("ambiguous_source_key")
       else {
@@ -173,7 +179,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       compactCdfSource: Option[String] = None,
       bind: LogicalPlan => LogicalPlan = identity
   ): Option[DataFrame] = try {
-    val query   = InlineCTE(alwaysInline = true)(bind(spark.sql(querySql).queryExecution.analyzed))
+    val query   = InlineCTE(alwaysInline = true)(bind(StatementSnapshots.analysis(spark, querySql)))
     val resolve = spark.sessionState.analyzer.resolver
     val keys    = query.output.filter(a => resolve(a.name, keyName))
     if (
@@ -332,7 +338,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       bind: LogicalPlan => LogicalPlan = identity
   ): Option[DataFrame] = try {
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
-    val root     = InlineCTE(alwaysInline = true)(bind(spark.sql(querySql).queryExecution.analyzed))
+    val root     = InlineCTE(alwaysInline = true)(bind(StatementSnapshots.analysis(spark, querySql)))
     val resolver = spark.sessionState.conf.resolver
     if (
       keys.isEmpty || MvDeterminism.varyingExpressions(root).nonEmpty ||
@@ -439,7 +445,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     if (changedSources.isEmpty) return Left("no_changed_sources")
     if (SparkTimeTravelSql.hasSnapshotPin(querySql)) return Left("snapshot_pin")
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return Left("ambiguous_source_names"))
-    val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    val root     = InlineCTE(alwaysInline = true)(StatementSnapshots.analysis(spark, querySql))
     analyzePlan(root, sourceOf, changedSources, projectionGroup = false)
   }
 
@@ -847,7 +853,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       .map(CdfNetChangeGrouping.key)
     // A single partition for two already staged, small images avoids shuffling both the
     // signed rows and the surviving keys. Spark still compares the complete multiset.
-    val input = if (compact) signed.coalesce(1) else signed
+    val input = if (compact) signed.coalesce(1) else StableGrouping.distributed(signed, fields.map(_.name))
     input
       .groupBy(keyCols ++ valueCols: _*)
       .agg(sum(col(sign)).as(net))

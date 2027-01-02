@@ -451,6 +451,7 @@ abstract class StateSyncLostPublicationSpec(slug: String) extends IvmParitySpecB
     "spark.hadoop.javax.jdo.option.ConnectionURL" -> s"jdbc:derby:;databaseName=$warehouseDir/metastore;create=true",
     FeatureGate.StateSyncUriKey                   -> remote.toURI.toString,
     FeatureGate.StateSyncAsyncEnabledKey          -> "false",
+    FeatureGate.GcEnabledKey                      -> "false",
     FeatureGate.StrictRepairEnabledKey            -> "false"
   )
 

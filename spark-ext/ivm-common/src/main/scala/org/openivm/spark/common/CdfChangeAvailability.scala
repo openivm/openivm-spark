@@ -14,11 +14,13 @@ import org.apache.spark.sql.delta.actions.{
   Protocol,
   RemoveFile
 }
+import org.openivm.spark.common.DeltaCommits._
 
 import java.io.FileNotFoundException
 import java.net.URI
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.{Callable, ExecutionException, ExecutorService, Executors, Future, ThreadFactory}
+import scala.util.Try
 import scala.util.control.NonFatal
 
 /** Whether Delta can still serve a source's change rows for a version range.
@@ -88,7 +90,7 @@ object CdfChangeAvailability {
 
   private[spark] def readCandidate(log: DeltaLog, batch: CdfChangeBatch): Candidate = {
     val commits = log
-      .getChanges(batch.startVersionExclusive + 1L, failOnDataLoss = true)
+      .commits(batch.startVersionExclusive + 1L, failOnDataLoss = true)
       .takeWhile(_._1 <= batch.endVersionInclusive)
       .map { case (version, actions) => version -> actions.toVector }
       .toVector
@@ -166,7 +168,13 @@ object CdfChangeAvailability {
     )().left.toOption.map(_.detail)
 
   private[spark] final case class ProvenAppend(dataPath: String, tableId: String)
-  private[spark] final case class Checked(reasons: Map[String, String], appends: Map[String, ProvenAppend])
+  private[spark] final case class PresenceCheck(dataPath: String, tableId: String, hasRows: () => Option[Boolean])
+  private[spark] final case class Checked(
+      reasons: Map[String, String],
+      appends: Map[String, ProvenAppend],
+      presence: Map[CdfChangeBatch, PresenceCheck] = Map.empty
+  )
+  private final case class Proofs(append: Option[ProvenAppend], presence: Option[PresenceCheck])
 
   /** Why a range's change rows cannot be applied to rows read at its start. */
   private final case class Gap(code: String, detail: String) {
@@ -200,8 +208,9 @@ object CdfChangeAvailability {
       diffed: String => Boolean = _ => false,
       candidate: Option[Candidate] = None
   ): Checked = {
-    val reasons = Map.newBuilder[String, String]
-    val appends = Map.newBuilder[String, ProvenAppend]
+    val reasons  = Map.newBuilder[String, String]
+    val appends  = Map.newBuilder[String, ProvenAppend]
+    val presence = Map.newBuilder[CdfChangeBatch, PresenceCheck]
     batches.groupBy(_.baseTable).toSeq.grouped(ProbeParallelism).foreach { group =>
       val checks = group.map { case (source, sourceBatches) =>
         val result =
@@ -222,13 +231,19 @@ object CdfChangeAvailability {
             )
             () => check().left.map(_.reason)
           }
-        source -> result
+        (source, sourceBatches, result)
       }
-      checks.foreach { case (source, result) =>
-        result().fold(reason => reasons += source -> reason, _.foreach(proof => appends += source -> proof))
+      checks.foreach { case (source, sourceBatches, result) =>
+        result() match {
+          case Left(reason) => reasons += source -> reason
+          case Right(proofs) =>
+            proofs.append.foreach(proof => appends += source -> proof)
+            if (sourceBatches.size == 1)
+              proofs.presence.foreach(proof => presence += sourceBatches.head -> proof)
+        }
       }
     }
-    Checked(reasons.result(), appends.result())
+    Checked(reasons.result(), appends.result(), presence.result())
   }
 
   private def prepareCheck(
@@ -243,14 +258,14 @@ object CdfChangeAvailability {
       prior: Boolean = false,
       diffed: Boolean = false,
       candidate: Option[Candidate] = None
-  ): () => Either[Gap, Option[ProvenAppend]] = {
+  ): () => Either[Gap, Proofs] = {
     def unreadable[A](body: => A): Either[Gap, A] =
       try Right(body)
       catch {
         case NonFatal(failure) if isChangeDataUnavailable(failure) =>
           Left(Gap(UnavailableCode, s"change feed unreadable: ${describe(failure)}"))
       }
-    if (endVersionInclusive <= startVersionExclusive) () => Right(None)
+    if (endVersionInclusive <= startVersionExclusive) () => Right(Proofs(None, None))
     else {
       val check = unreadable(
         inspect(
@@ -311,7 +326,7 @@ object CdfChangeAvailability {
       prior: Boolean,
       diffed: Boolean,
       candidate: Option[Candidate]
-  ): () => Either[Gap, Option[ProvenAppend]] = {
+  ): () => Either[Gap, Proofs] = {
     val first    = startVersionExclusive + 1L
     val snapshot = StatementSnapshots.latest(deltaLog)
     val logRead  = LogInputs.isLogInput(deltaLog)
@@ -414,7 +429,13 @@ object CdfChangeAvailability {
               )
                 Some(ProvenAppend(deltaLog.dataPath.toString, tableId))
               else None
-            Right(proof)
+            val presence =
+              if (logRead || diffed || snapshot.version != endVersionInclusive || metadataChanges.nonEmpty) None
+              else
+                Some(
+                  PresenceCheck(deltaLog.dataPath.toString, tableId, () => signedRowPresence(deltaLog, tableId, range))
+                )
+            Right(Proofs(proof, presence))
           } else
             Left(
               Gap(
@@ -423,6 +444,88 @@ object CdfChangeAvailability {
               )
             )
         }
+    }
+  }
+
+  private def signedRowPresence(
+      log: DeltaLog,
+      tableId: String,
+      commits: Vector[(Long, Vector[Action])]
+  ): Option[Boolean] = {
+    var balance = 0L
+    var changed = false
+    val missing = Vector.newBuilder[String]
+    for ((_, actions) <- commits) {
+      val info  = actions.collect { case i: CommitInfo => i }
+      val write = info.map(_.operation) == Seq("WRITE")
+      val overwrite = commits.size == 1 && write && info.head.operationParameters.get("mode").exists { mode =>
+        mode.stripPrefix("\"").stripSuffix("\"").equalsIgnoreCase("Overwrite")
+      }
+      for (action <- actions) {
+        val rows = action match {
+          case _: CommitInfo => Some(0L)
+          case file: AddFile if file.deletionVector == null =>
+            if (!file.dataChange) Some(0L)
+            else if (write) {
+              changed = true
+              DeltaCommitClassifier.numRecords(file.stats).filter(_ >= 0L)
+            } else None
+          case file: RemoveFile if file.deletionVector == null =>
+            if (!file.dataChange) Some(0L)
+            else if (write) {
+              changed = true
+              val count = DeltaCommitClassifier.numRecords(file.stats).filter(_ >= 0L)
+              count.map(-_).orElse {
+                if (!overwrite) None
+                else {
+                  missing += file.path
+                  Some(0L)
+                }
+              }
+            } else None
+          case _ => None
+        }
+        rows.flatMap(n => Try(Math.addExact(balance, n)).toOption) match {
+          case Some(sum) => balance = sum
+          case None      => return None
+        }
+      }
+    }
+    // Equal counts can still change values; a nonzero signed total survives image cancellation.
+    if (!changed) Some(false)
+    else {
+      val paths = missing.result()
+      val net =
+        if (paths.isEmpty) Some(balance) else overwriteBalance(log, tableId, commits.head._1 - 1L, paths, balance)
+      net.filter(_ != 0L).map(_ => true)
+    }
+  }
+
+  private def overwriteBalance(
+      log: DeltaLog,
+      tableId: String,
+      version: Long,
+      paths: Vector[String],
+      balance: Long
+  ): Option[Long] = {
+    val wanted = paths.toSet
+    if (wanted.size != paths.size) return None
+    try {
+      val before = StatementSnapshots.at(log, version)
+      if (before.version != version || before.metadata.id != tableId) return None
+      // Delta's overwrite writer may drop stats from tombstones; the active AddFiles still carry them.
+      val files = before.allFiles.rdd.filter(file => wanted(file.path)).collect()
+      if (files.length != wanted.size || files.iterator.map(_.path).toSet != wanted) return None
+      files.foldLeft(Option(balance)) { (total, file) =>
+        for {
+          sum <- total
+          if file.deletionVector == null
+          n      <- DeltaCommitClassifier.numRecords(file.stats).filter(_ >= 0L)
+          result <- Try(Math.subtractExact(sum, n)).toOption
+        } yield result
+      }
+    } catch {
+      case NonFatal(error) if isChangeDataUnavailable(error) => None
     }
   }
 

@@ -205,14 +205,14 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
     written shouldBe 1L
     written should be < spark.table("cwcd_slide").count()
     regional(entered)
-    entered("clock_window_merged") shouldBe "removed_rows=0;appended_rows=1"
+    entered("clock_window_range_expiry") shouldBe "column=`event_time`;inputs=0"
     val both = refreshed("cwcd_slide", query, hours(4))
     regional(both)
-    both("clock_window_merged") shouldBe "removed_rows=1;appended_rows=1"
+    both("clock_window_range_expiry") shouldBe "column=`event_time`;inputs=0"
     // Both copies of a duplicated row leave together.
     val left = refreshed("cwcd_slide", query, hours(20))
     regional(left)
-    left("clock_window_merged") shouldBe "removed_rows=1;appended_rows=0"
+    left("clock_window_range_expiry") shouldBe "column=`event_time`;inputs=0"
     spark.conf.set(FeatureGate.ClockWindowClockDeltaEnabledKey, "false")
     try whole(refreshed("cwcd_slide", query, hours(30))) shouldBe "reason=disabled"
     finally spark.conf.unset(FeatureGate.ClockWindowClockDeltaEnabledKey)
@@ -237,7 +237,7 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
     mvDataVersion("cwcd_hr_ceiling") shouldBe kept
     val next = refreshed("cwcd_hr_ceiling", ceiling, hours(0.75))
     regional(next)
-    next("clock_window_merged") shouldBe "removed_rows=2;appended_rows=0"
+    next("clock_window_range_expiry") shouldBe "column=`event_time`;inputs=0"
   }
 
   it("applies the inserts, deletes and updates its input took while the clock moved") {

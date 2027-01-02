@@ -10,7 +10,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 /** A Fabric lakehouse reports a view's relation under the schema's internal database, while the view's catalog row keeps
   * the schema's name, `dbo`. A clock-window view finds a view its plan reads under either name (#534), so it reads a
   * view its own window bounds whole as a windowed view, not as a lookup its lookup limit refuses. The case runs in the
-  * lakehouse's `dbo` and in `default`.
+  * lakehouse's `dbo` and in `default`. It learns that from the view's row: a refresh of the reader opens none of the
+  * tables behind the view it reads, which on OneLake takes several remote calls each.
   */
 class FabricWindowedUpstreamCdfSpec extends IvmParitySpecBase("fabric-windowed-upstream") with CdfMode {
 
@@ -24,7 +25,7 @@ class FabricWindowedUpstreamCdfSpec extends IvmParitySpecBase("fabric-windowed-u
     FeatureGate.StateSyncUriKey          -> new File(warehouseDir, "remote").toURI.toString,
     // CREATE refuses any input a clock-window view would read whole, unless it's a windowed view.
     FeatureGate.ClockWindowMaxLookupBytesKey -> "1"
-  )
+  ) ++ DeltaLogListings.SparkConf
 
   // Schema `dbo` of a lakehouse, which refuses a direct lookup by its own name, as Fabric does.
   private lazy val lakehouse: Unit = {
@@ -79,7 +80,11 @@ class FabricWindowedUpstreamCdfSpec extends IvmParitySpecBase("fabric-windowed-u
       EvaluationClock.withFixedClock(T0)(assertMvCorrect(ages, frozen(reader, T0)))
       sql(s"INSERT INTO ${p}_events VALUES (4, TIMESTAMP '2026-03-30 12:00:00')")
       val later = T0.plusSeconds(2L * 86400L)
-      Seq(window, ages).foreach(view => refresh(view, later) should not be "full_refresh_executed")
+      refresh(window, later) should not be "full_refresh_executed"
+      val (outcome, opened) = DeltaLogListings.counted(refresh(ages, later))
+      outcome should not be "full_refresh_executed"
+      opened.keySet should contain(s"${prefix}_window")
+      opened.keySet should not contain s"${prefix}_events"
       EvaluationClock.withFixedClock(later)(assertMvCorrect(ages, frozen(reader, later)))
     }
   }

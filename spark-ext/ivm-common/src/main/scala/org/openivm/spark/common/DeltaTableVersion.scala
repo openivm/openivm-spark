@@ -54,7 +54,7 @@ object DeltaTableVersion {
   ): Snapshot =
     OpenIvmMetrics.time(LookupMetric) {
       val log = known.getOrElse(deltaLogFor(spark, name))
-      if (statement) StatementSnapshots.latest(log) else log.update()
+      if (statement) StatementSnapshots.latest(log) else StatementSnapshots.head(log)
     }
 
   /**
@@ -109,7 +109,17 @@ object DeltaTableVersion {
       case None =>
         sessionCatalogDeltaLog(spark, tableNameOrPath)
           .orElse(analyzerDeltaLog(spark, tableNameOrPath))
-          .getOrElse(DeltaLog.forTable(spark, CatalystSqlParser.parseTableIdentifier(tableNameOrPath)))
+          .getOrElse {
+            val id = CatalystSqlParser.parseTableIdentifier(tableNameOrPath)
+            if (DeltaTableIdentifier.isDeltaPath(spark, id)) DeltaLog.forTable(spark, id)
+            else {
+              // A view has the table it reads, if any. What its own folder holds is not that table.
+              val table = SessionCatalogLookup.getTableMetadata(spark, id)
+              if (table.tableType == CatalogTableType.VIEW)
+                throw new IllegalArgumentException(s"$tableNameOrPath is a view of no Delta table")
+              DeltaLog.forTable(spark, table)
+            }
+          }
     }
 
   /** The committed `DeltaLog` `tableNameOrPath` names, or `None` when it is not
@@ -182,9 +192,12 @@ object DeltaTableVersion {
         case _ => CatalystSqlParser.parseTableIdentifier(tableRef)
       }
       val log =
-        if (DeltaTableIdentifier.isDeltaPath(spark, id)) DeltaLog.forTable(spark, id)
-        else DeltaLog.forTable(spark, SessionCatalogLookup.getTableMetadata(spark, id))
-      if (log.tableExists) Some(log) else None
+        if (DeltaTableIdentifier.isDeltaPath(spark, id)) Some(DeltaLog.forTable(spark, id))
+        else
+          Some(SessionCatalogLookup.getTableMetadata(spark, id))
+            .filter(_.tableType != CatalogTableType.VIEW)
+            .map(DeltaLog.forTable(spark, _))
+      log.filter(_.tableExists)
     } catch { case NonFatal(_) => None }
 
   /** The session catalog's table `name` resolves to, when it is a table and not a view, read without loading its log
@@ -261,9 +274,9 @@ object DeltaTableVersion {
 
   /** [[deltaLogOption]] of each of `names` that has one, over one reading of their catalog entries.
     *
-    * An entry that is a view without a location goes straight to the analyzer, which is where its lookup by
-    * identifier ends. An entry that does not yield a committed Delta table, and a name without an entry, resolve as
-    * [[deltaLogOption]] does. The same rule as for [[catalogTables]] applies to keeping the result.
+    * A view goes straight to the analyzer. It reads the tables its text names, whatever its own folder holds: a
+    * managed lakehouse gives each view one. An entry that does not yield a committed Delta table, and a name without
+    * an entry, resolve as [[deltaLogOption]] does. The same rule as for [[catalogTables]] applies to keeping the result.
     */
   private[spark] def deltaLogOptions(spark: SparkSession, names: Seq[String]): Map[String, DeltaLog] = {
     // A relation this statement analyzed, and that the catalog still registers as it did then, names its log.
@@ -274,7 +287,7 @@ object DeltaTableVersion {
     val entries = catalogTables(spark, others)
     analyzed ++ others.flatMap { name =>
       val log = entries.get(name) match {
-        case Some(view) if view.tableType == CatalogTableType.VIEW && view.storage.locationUri.isEmpty =>
+        case Some(view) if view.tableType == CatalogTableType.VIEW =>
           analyzerDeltaLog(spark, name).filter { candidate =>
             try candidate.tableExists
             catch { case NonFatal(_) => false }
@@ -287,7 +300,7 @@ object DeltaTableVersion {
   }
 
   private[spark] def registeredLog(spark: SparkSession, table: CatalogTable): Option[DeltaLog] =
-    if (!table.provider.exists(_.equalsIgnoreCase("delta"))) None
+    if (table.tableType == CatalogTableType.VIEW || !table.provider.exists(_.equalsIgnoreCase("delta"))) None
     else
       try Some(DeltaLog.forTable(spark, table)).filter(_.tableExists)
       catch { case NonFatal(_) => None }
@@ -318,8 +331,15 @@ object DeltaTableVersion {
       atLeast: Int = 1
   ): Seq[CatalogTable] =
     ids.groupBy(_.database).values.toSeq.filter(_.size >= atLeast).flatMap { batch =>
-      try spark.sessionState.catalog.getTablesByName(batch)
-      catch { case NonFatal(_) => Nil }
+      val known = batch.flatMap(id => StatementSnapshots.knownEntry(spark, id).map(id -> _)).toMap
+      val asked = batch.filterNot(known.contains)
+      val read =
+        if (asked.isEmpty) Nil
+        else
+          try spark.sessionState.catalog.getTablesByName(asked)
+          catch { case NonFatal(_) => Nil }
+      read.foreach(table => StatementSnapshots.rememberEntry(spark, table.identifier, table))
+      known.values ++ read
     }
 
   private[common] def looksLikePath(tableNameOrPath: String): Boolean =

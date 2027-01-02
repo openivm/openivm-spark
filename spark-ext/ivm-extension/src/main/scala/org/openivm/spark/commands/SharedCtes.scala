@@ -251,7 +251,10 @@ private[spark] object SharedCtes extends PredicateHelper with Logging {
     val kept  = output.indices.filterNot(fill.contains)
     val query = Project(kept.map(output), body)
     val frame = StreamingDatasetAccess.ofRows(spark, if (defs.isEmpty) query else WithCTE(query, defs))
-    val rows  = frame.queryExecution.toRdd.map(_.copy()).persist(StorageLevel.MEMORY_AND_DISK)
+    val rows = DetachedRows.staged(
+      frame.queryExecution.toRdd.map(_.copy()).persist(StorageLevel.MEMORY_AND_DISK),
+      StableGrouping.varies(frame)
+    )
     staged += rows
     val conf      = spark.sessionState.conf
     val automatic = conf.autoBroadcastJoinThreshold

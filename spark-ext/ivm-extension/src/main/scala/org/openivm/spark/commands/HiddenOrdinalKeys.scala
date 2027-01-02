@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Window,
   WithWindowDefinition
 }
+import org.openivm.spark.common.StatementSnapshots
 
 import java.util.Locale
 import java.util.regex.Pattern
@@ -72,7 +73,7 @@ private[commands] object HiddenOrdinalKeys extends PredicateHelper {
     def names(plan: LogicalPlan) = plan.output.map(_.name.toLowerCase(Locale.ROOT))
     if (load == definition) definition
     else
-      Try(spark.sql(load).queryExecution.analyzed)
+      Try(StatementSnapshots.analysis(spark, load))
         .filter(names(_) == names(analyzed))
         .map(_ => definition)
         .getOrElse(load)
@@ -82,7 +83,7 @@ private[commands] object HiddenOrdinalKeys extends PredicateHelper {
   def carry(spark: SparkSession, body: => String, proven: OrdinalSuffix.Prefix): Option[Carried] =
     Try {
       val load     = body
-      val analyzed = spark.sql(load).queryExecution.analyzed
+      val analyzed = StatementSnapshots.analysis(spark, load)
       val hidden   = WindowPartitionKeys.hiddenOrdinalKeys(analyzed, proven)
       val taken    = analyzed.output.map(_.name.toLowerCase(Locale.ROOT)).toSet
       val columns  = hidden.indices.map(i => s"$Name$i")
@@ -95,7 +96,7 @@ private[commands] object HiddenOrdinalKeys extends PredicateHelper {
         Seq(true, false).iterator
           .map { qualified =>
             rewrite(load, hidden.map(spell(_, qualified)), columns).flatMap { sql =>
-              Try(spark.sql(sql).queryExecution.analyzed).toOption
+              Try(StatementSnapshots.analysis(spark, sql)).toOption
                 .filter(_.output.map(a => a.name.toLowerCase(Locale.ROOT) -> a.dataType) == expected)
                 .map(Carried(sql, _, columns))
             }

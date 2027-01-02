@@ -75,7 +75,7 @@ class ClockWindowMaintainedExtremaShapesSpec
     s"""WITH per_team AS (
        |  SELECT team, BOOL_OR(paged) AS any_paged, BOOL_AND(paged) AS all_paged FROM ${prefix}_inc GROUP BY team
        |)
-       |SELECT e.id, e.team, e.ts, t.any_paged, t.all_paged
+       |SELECT e.id, e.team, t.any_paged, t.all_paged
        |FROM ${prefix}_ev e JOIN per_team t ON t.team = e.team
        |WHERE e.ts >= current_timestamp() - INTERVAL 7 DAYS""".stripMargin
   }

@@ -194,17 +194,25 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
         EvaluationClock.withFixedClock(start) {
           sql(s"CREATE MATERIALIZED VIEW $mv $layout REFRESH POLICY INCREMENTAL STRICT AS $body")
         }
-        val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
-        meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe false
+        val meta  = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+        val exact = kind == "millis"
+        meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe exact
         ExactTextCdf.forgetProofsForTesting()
         val refresh = scala.util.Try(EvaluationClock.withFixedClock(start.plusSeconds(3600)) { refreshMv(mv) })
         RefreshProfileCatalog
           .scanAll(spark)
-          .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof") shouldBe 1
-        if (kind == "partition" || kind == "millis") {
+          .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof") shouldBe (if (exact) 0 else 1)
+        if (kind == "partition") {
           refresh.isFailure shouldBe true
           MvCatalog.lookup(spark, meta.name).get.changeWatermarks shouldBe meta.changeWatermarks
-        } else refresh.get
+        } else {
+          refresh.get
+          if (exact)
+            assertMvCorrect(
+              mv,
+              body.replace("current_timestamp()", s"timestamp_seconds(${start.plusSeconds(3600).getEpochSecond})")
+            )
+        }
       }
     }
   }

@@ -228,7 +228,7 @@ class StoredRowsProofRepeatCdfSpec extends IvmParitySpecBase("stored-rows-proof-
     finally spark.conf.unset(MaintenanceBuild.TestBuildKey)
   }
 
-  it("saves no proof of rows whose empty text partition key Delta stores as NULL") {
+  it("reuses and reconstructs grouped proofs of stored empty text partition keys") {
     val query = spans("srn_part")._2
     sql("DROP MATERIALIZED VIEW srn_part_mv")
     sql(s"CREATE MATERIALIZED VIEW srn_part_mv PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS $query")
@@ -242,6 +242,21 @@ class StoredRowsProofRepeatCdfSpec extends IvmParitySpecBase("stored-rows-proof-
     sql("INSERT INTO srn_part_spans VALUES ('',DATE'2026-03-01')")
     refreshMv("srn_part_mv")
     spark.table("srn_part_mv").where("k IS NULL").count() shouldBe 1L
-    saved shouldBe false
+    saved shouldBe true
+    ExactTextCdf.forgetProofsForTesting()
+    addSpan("srn_part", 2)
+    val before = proofs("srn_part_mv")
+    refreshMv("srn_part_mv")
+    proofs("srn_part_mv") shouldBe before
+    val current = meta("srn_part_mv")
+    MvCatalog.updateProperties(spark, current.name, current.properties - ExactTextCdf.ClockedGroupRowsProperty)
+    ExactTextCdf.forgetProofsForTesting()
+    addSpan("srn_part", 3)
+    refreshMv("srn_part_mv")
+    proofs("srn_part_mv") - before shouldBe 1
+    val expected = NetProjection.storedPartitions(spark.sql(query), Set("k"))
+    val actual   = spark.table("srn_part_mv").selectExpr(expected.columns.toSeq: _*)
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
   }
 }

@@ -98,7 +98,11 @@ private[spark] object RetainedDeltaRows {
 
   private def key(id: String, index: Long) = RocksDBCodec.utf8(s"accepted_input:v1:$id:$index")
 
-  private[common] def onlyStagedInput(db: OpenIvmRocksDB): Boolean = {
+  private[common] def onlyUnpublishedCreate(
+      db: OpenIvmRocksDB,
+      metaCf: String,
+      pendingCreateKey: Array[Byte]
+  ): Boolean = {
     val ids = scala.collection.mutable.Set.empty[String]
     def staged(id: String): Boolean =
       ids.contains(id) || (scala.util.Try(UUID.fromString(id).toString).toOption.contains(id) &&
@@ -107,6 +111,7 @@ private[spark] object RetainedDeltaRows {
     db.withSession {
       db.onlyUserKeys(OpenIvmStatePaths.PerMvColumnFamilies.toSet ++ Payloads) { (family, bytes) =>
         val text = RocksDBCodec.fromUtf8(bytes)
+        (family == metaCf && bytes.sameElements(pendingCreateKey)) ||
         (family == Family && text.startsWith("accepted_input:staged:") && staged(
           text.stripPrefix("accepted_input:staged:")
         )) ||

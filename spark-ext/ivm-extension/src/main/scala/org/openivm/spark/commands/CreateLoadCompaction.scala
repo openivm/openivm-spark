@@ -7,6 +7,7 @@ import org.apache.spark.sql.delta.skipping.clustering.ClusteredTableUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.AutoCompactPartitionStats
 import org.openivm.spark.common.{DeltaTableVersion, LakehouseRoots}
+import org.openivm.spark.common.DeltaCommits._
 
 import scala.collection.mutable
 import scala.util.control.NonFatal
@@ -106,7 +107,7 @@ private[commands] object CreateLoadCompaction {
             .getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_FILE_SIZE)
             .getOrElse(conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_MAX_FILE_SIZE) / 2)
           var small = 0L
-          log.getChanges(0L, failOnDataLoss = false).filter(_._1 <= snapshot.version).foreach { case (_, actions) =>
+          log.commits(0L, failOnDataLoss = false).filter(_._1 <= snapshot.version).foreach { case (_, actions) =>
             actions.foreach {
               case add: AddFile if add.size <= limit => small += 1L
               case _: RemoveFile                     => return None

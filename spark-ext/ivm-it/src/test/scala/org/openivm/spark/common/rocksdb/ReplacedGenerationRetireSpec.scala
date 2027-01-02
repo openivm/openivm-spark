@@ -251,7 +251,7 @@ class ReplacedGenerationRetireSpec extends AnyFunSpec with Matchers with BeforeA
       assertMvCorrect("rgr6.rgr_view", gen2(src))
     }
 
-    it("settles replaced data that a stopped delete left without a Delta log, and DROP still cascades") {
+    it("keeps unclaimed logless files until explicit cleanup after a cascading DROP") {
       val (src, view, old, _) = failedRetire("rgr7", refreshed = true)
       sql(s"CREATE MATERIALIZED VIEW rgr7.rgr_dep AS SELECT k, v FROM $view").collect()
       val fs    = new Path(old).getFileSystem(spark.sessionState.newHadoopConf())
@@ -272,7 +272,29 @@ class ReplacedGenerationRetireSpec extends AnyFunSpec with Matchers with BeforeA
       }
       warnings.filter(_.contains(old)).loneElement should include("holds no Delta table")
       files.tail.foreach(file => fs.exists(file) shouldBe true)
+      def contents(root: Path): Map[String, Vector[Byte]] =
+        fs.listStatus(root)
+          .flatMap { file =>
+            if (file.isDirectory)
+              Seq(s"${file.getPath}/" -> Vector.empty[Byte]) ++ contents(file.getPath)
+            else {
+              val bytes = new Array[Byte](file.getLen.toInt)
+              val in    = fs.open(file.getPath)
+              try in.readFully(bytes)
+              finally in.close()
+              Seq(file.getPath.toString -> bytes.toVector)
+            }
+          }
+          .toMap
+      val before  = contents(new Path(old))
+      val error   = intercept[Exception](mv(view, H2, gen2(src)))
+      val message = causes(error).map(e => String.valueOf(e.getMessage)).mkString("\n")
+      message should include("Refusing to overwrite an unproven CREATE location")
+      message should include(old)
+      contents(new Path(old)) shouldBe before
+      fs.delete(new Path(old), true) shouldBe true
       mv(view, H2, gen2(src))
+      assertMvCorrect(view, gen2(src))
       sql(s"INSERT INTO $src VALUES (4, 40)")
       sql(s"REFRESH MATERIALIZED VIEW $view").collect()
       assertMvCorrect(view, gen2(src))
