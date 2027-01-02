@@ -4,7 +4,8 @@ import java.io.IOException
 import java.nio.file.{Files, Paths}
 import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 
-import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.SaveMode
+import org.apache.spark.sql.delta.{DeltaOperations, OptimisticTransaction, Snapshot}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode}
@@ -225,6 +226,40 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     val accepted = "SELECT * FROM VALUES(1,10),(2,20),(3,30) AS t(k,v)"
     assertMvCorrect("pub564_skip_mv", accepted)
     assertMvCorrect("pub564_skip", accepted)
+  }
+
+  it("reconciles missing legacy UTF-8 copies and publishes their actual before images") {
+    val out   = "pub_text_out"
+    val view  = "pub_text_mv"
+    val query = "SELECT k,v FROM pub_text_src"
+    sql(s"CREATE TABLE pub_text_src (k INT,v STRING) USING DELTA TBLPROPERTIES ($cdfTblProps)")
+    sql("INSERT INTO pub_text_src VALUES (1,CAST(X'80' AS STRING)),(2,'old'),(3,'keep')")
+    sql(publish(view, out, query))
+    sql(
+      s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true','delta.enableDeletionVectors'='false')"
+    )
+    val start  = head(out)
+    val txn    = new OptimisticTransaction(start.deltaLog, None, start)
+    val legacy = sql("SELECT * FROM VALUES (1,CAST(X'EFBFBD' AS STRING)),(2,'old'),(3,'keep') AS t(k,v)")
+    txn.updateMetadata(
+      start.metadata.copy(configuration =
+        start.metadata.configuration.updated("openivm.publication.commit", (start.version + 1L).toString)
+      )
+    )
+    txn.commit(PublishedTable.replace(txn, legacy), DeltaOperations.Write(SaveMode.Overwrite))
+    sql(s"SELECT hex(CAST(v AS BINARY)) FROM $view WHERE k=1").head().getString(0) shouldBe "80"
+    sql(s"SELECT hex(CAST(v AS BINARY)) FROM $out WHERE k=1").head().getString(0) shouldBe "EFBFBD"
+    sql("UPDATE pub_text_src SET v='new' WHERE k IN (1,2)")
+    refreshMv(view)
+    assertMvCorrect(out, query)
+    val version = head(out).version
+    val actual  = sql(s"SELECT k,hex(CAST(v AS BINARY)),_change_type FROM table_changes('$out',$version,$version)")
+    val expected = sql(
+      "SELECT * FROM VALUES (1,'EFBFBD','delete'),(2,'6F6C64','delete')," +
+        "(1,'6E6577','insert'),(2,'6E6577','insert') AS t(k,v,kind)"
+    )
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
   }
 
   it("#564 removes only the requested duplicate copies from a DV-enabled published table") {
