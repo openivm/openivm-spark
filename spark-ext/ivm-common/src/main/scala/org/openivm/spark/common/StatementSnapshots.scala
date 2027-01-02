@@ -391,7 +391,11 @@ object StatementSnapshots extends Logging {
 
   /** `log.getSnapshotAt(version)`, which a statement that uses the [[LookupCache]] loads once (see [[at]]). */
   private[spark] def version(log: DeltaLog, version: Long): Snapshot =
-    if (remembers) at(log, version) else log.getSnapshotAt(version)
+    Option(scope.get).filter(_.remembers).fold(log.getSnapshotAt(version)) { current =>
+      // Another table can be at the path by now, with a version of the same number.
+      forgetOthers(current, (log.dataPath.toString, version), head(log).metadata.id)
+      at(log, version)
+    }
 
   /** `log`'s snapshot at `version`, loaded once per statement. A committed version never changes, so every step of a
     * statement that reads it, before or after a lock, shares one snapshot and one replay of its log. Without Delta
@@ -403,15 +407,21 @@ object StatementSnapshots extends Logging {
       if (loaded.version == version) saw(log, loaded)
       else {
         val key = (log.dataPath.toString, version)
-        if (current.remembers) {
-          // Another table can be at the path by now, with a version of the same number.
-          val table = head(log).metadata.id
-          if (!current.tables.get(key).contains(table)) current.versions.remove(key)
-          current.tables(key) = table
-        }
-        current.versions.getOrElseUpdate(key, log.getSnapshotAt(version))
+        // What a statement plans with holds for the tables it looked at, which [[planned]] checks.
+        val table = if (current.looks.isDefined) head(log).metadata.id else loaded.metadata.id
+        if (current.looks.isDefined) forgetOthers(current, key, table)
+        current.versions.getOrElseUpdate(
+          key, {
+            current.tables(key) = table
+            log.getSnapshotAt(version)
+          }
+        )
       }
     }
+
+  // Forgets the snapshot at `key` unless the log's table had the ID `table` when it was loaded.
+  private def forgetOthers(current: Scope, key: (String, Long), table: String): Unit =
+    if (!current.tables.get(key).contains(table)) current.versions.remove(key)
 
   /** Called with each log [[latest]] read, after the read. Tests stage a concurrent writer there, at the point where a
     * statement has looked at a table whether or not that look listed its log.
