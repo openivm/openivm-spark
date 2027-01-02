@@ -511,11 +511,18 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
           )
         retained += "lagging"
         spark.sparkContext.parallelize(1 to 8, 2).count() shouldBe 8L
+        val late = new java.util.concurrent.FutureTask[Option[Long]](() => {
+          spark.sparkContext.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty) shouldBe "lagging"
+          OpenIvmInsightsBroker.emit(spark)(event("late_operation"))
+        })
+        val producer = new Thread(late)
         val start = System.nanoTime()
         OpenIvmInsightsBroker.end(spark, "lagging", succeeded = true)
         (System.nanoTime() - start) / 1000000L should be < 2000L
         spark.sparkContext.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty) shouldBe null
         OpenIvmInsightsBroker.page(spark, "lagging", 0L, 100).status.terminal shouldBe false
+        producer.start()
+        late.get(2, TimeUnit.SECONDS) shouldBe None
         intercept[IllegalArgumentException] {
           OpenIvmInsightsBroker.annotateMvQueryHashDecision(
             spark,
@@ -561,6 +568,11 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
         OpenIvmInsightsBroker.begin(spark, "reused", "run-reused", "node-reused", None, None, detached = true)
       spark.sparkContext.addSparkListener(slow)
       try {
+        (1 to 3).foreach { i =>
+          val id = s"reserved-$i"
+          OpenIvmInsightsBroker.begin(spark, id, "other-run", "other-node", None, None, detached = true)
+          retained += id
+        }
         begin("reused")
         // The second job's events wait behind the first job's end.
         (1 to 2).foreach(_ => spark.sparkContext.parallelize(1 to 8, 2).count() shouldBe 8L)
@@ -568,7 +580,14 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
         OpenIvmInsightsBroker.release(spark, "reused")
         OpenIvmInsightsBroker.page(spark, "reused", 0L, 100).status.captureStatus shouldBe CaptureStatus.Missing
         intercept[IllegalArgumentException](reserve()).getMessage should include(FailureCode.CaptureExists)
+        val next = "replacement-capture"
+        OpenIvmInsightsBroker.begin(spark, next, "other-run", "other-node", None, None, detached = true)
+        retained += next
         caughtUp.countDown()
+        retained.filterNot(_ == "reused").foreach { id =>
+          OpenIvmInsightsBroker.end(spark, id, succeeded = true)
+          OpenIvmInsightsBroker.release(spark, id)
+        }
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
         while (OpenIvmInsightsBroker.activeMetricRequestCount(spark) > 0 && System.nanoTime() < deadline)
           Thread.sleep(20)
