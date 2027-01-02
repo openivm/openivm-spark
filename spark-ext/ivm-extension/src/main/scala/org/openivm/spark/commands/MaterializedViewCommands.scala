@@ -9389,10 +9389,8 @@ case class RefreshMaterializedViewCommand(
   private def retryingLostBlock(spark: SparkSession)(refresh: => Seq[Row]): Seq[Row] = {
     // The version each table had when the statement first began to write it.
     val began = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
-    def observed: Seq[Row] = DeltaWriteTransactions.preparing { txn =>
-      began.putIfAbsent(txn.deltaLog.dataPath.toString, txn.readVersion)
-      txn
-    }(refresh)
+    def observed: Seq[Row] =
+      DeltaWriteTransactions.watching(t => began.putIfAbsent(t.deltaLog.dataPath.toString, t.readVersion))(refresh)
     def repeatable(error: Throwable): Boolean =
       DetachedRows.lost(error) && sourceVersionAdvance.isEmpty && policyChange.isEmpty && Try {
         MvCatalog.lookupForRelation(spark, name).exists { meta =>
