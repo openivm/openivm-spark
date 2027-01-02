@@ -231,15 +231,16 @@ row semantics, and SHA-256 staging-path identities. They contain neither raw
 SQL nor raw storage paths.
 
 The broker installs one application-scoped Spark listener and correlates jobs
-only through `openivm.request_id` in job-start properties. The optional
+by `openivm.request_id` in job-start properties. Each BEGIN excludes jobs
+submitted before it, even if their events arrive after that ID is reused. The optional
 `metrics` object aggregates the wall-clock job span; unique job, stage, and
 logical-task counts; input/output records and bytes; shuffle read/write records
 and bytes; memory/disk spill bytes; and recognized file read/write
 accumulators. Successful stage/task attempts supersede retries, accumulator
 IDs are deduplicated, and stage accumulator scans are bounded. A metric key is
 omitted when Spark did not expose evidence for it; an absent key must not be
-interpreted as zero. Listener synchronization at END drains already-posted
-events and never launches a Spark job.
+interpreted as zero. END waits for already-posted events for a bounded time
+and never launches a Spark job. A timeout can leave that capture's metrics incomplete.
 
 `EXPLAIN CREATE MATERIALIZED VIEW` keeps every existing JSON field and also
 adds `graph_version`, `operation`, `materialized_view`,

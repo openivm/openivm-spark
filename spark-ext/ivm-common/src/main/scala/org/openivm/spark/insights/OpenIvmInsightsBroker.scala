@@ -2,7 +2,7 @@ package org.openivm.spark.insights
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.SparkConf
-import org.apache.spark.scheduler.{SparkListener, SparkListenerApplicationEnd}
+import org.apache.spark.scheduler.{OpenIvmJobIds, SparkListener, SparkListenerApplicationEnd}
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.insights.OpenIvmInsightsContract.{
   BranchCode,
@@ -153,10 +153,10 @@ object OpenIvmInsightsBroker {
         "release terminal insight captures before reserving another request"
       )
       val created = new Capture(requestId, runId, dbtNodeId, modelContext, previous)
+      app.requestMetrics.begin(requestId, OpenIvmJobIds.next(context))
       app.captures.put(requestId, created)
       created
     }
-    app.requestMetrics.begin(requestId)
 
     try {
       if (!detached) bind(context, capture)

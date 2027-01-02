@@ -35,9 +35,9 @@ private[insights] final class OpenIvmRequestMetricsCollector extends SparkListen
   private val stageOwners   = mutable.HashMap.empty[Int, mutable.Set[String]]
   private val activeCounter = new AtomicInteger(0)
 
-  private[insights] def begin(requestId: String): Unit =
+  private[insights] def begin(requestId: String, firstJobId: Int): Unit =
     lock.synchronized {
-      requests.put(requestId, new RequestState)
+      requests.put(requestId, new RequestState(firstJobId))
       activeCounter.set(requests.size)
     }
 
@@ -125,7 +125,8 @@ private[insights] final class OpenIvmRequestMetricsCollector extends SparkListen
       Option(properties).flatMap(value => Option(value.getProperty(OpenIvmInsightsContract.RequestIdProperty)))
     requestId.foreach { id =>
       lock.synchronized {
-        requests.get(id).foreach { state =>
+        // Spark allocates IDs at submission, even if this listener sees JobStart after END, RELEASE and another BEGIN.
+        requests.get(id).filter(state => jobId >= state.firstJobId).foreach { state =>
           state.jobs.get(jobId) match {
             case Some(existing) => existing.startTimeMs = math.min(existing.startTimeMs, startTimeMs)
             case None           => state.jobs.put(jobId, JobWindow(startTimeMs, None))
@@ -366,7 +367,7 @@ private[insights] object OpenIvmRequestMetricsCollector {
     }
   }
 
-  private final class RequestState {
+  private final class RequestState(val firstJobId: Int) {
     val jobs: mutable.Map[Int, JobWindow]    = mutable.HashMap.empty
     val stages: mutable.Map[Int, StageState] = mutable.HashMap.empty
 
