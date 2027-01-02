@@ -193,6 +193,37 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
     assertMvCorrect("swi_evolve_mv", "SELECT * FROM VALUES (1,1,2) v(k,t,v)")
   }
 
+  it("preserves an earlier four-field binding whose tie-breaker reads an otherwise unused column") {
+    val name = "swi_prior_fields_mv"
+    val body = "SELECT k,t,v FROM (SELECT k,t,v,ROW_NUMBER() OVER(PARTITION BY k ORDER BY t) rn " +
+      "FROM swi_prior_fields) q WHERE rn=1"
+    sql("CREATE TABLE swi_prior_fields (k INT,t INT,unused INT,v INT) USING DELTA")
+    sql("INSERT INTO swi_prior_fields VALUES (1,1,1,9),(1,1,2,0)")
+    val cmd       = command(name, body)
+    val at        = body.indexOf("ROW_NUMBER()")
+    val fields    = Seq("`k`", "`t`", "`unused`", "`v`")
+    val completed = body.replace("ORDER BY t)", s"ORDER BY t, STRUCT(${fields.mkString(", ")}))")
+    val hash      = org.openivm.spark.common.RewriteLineage.sha256Utf8 _
+    val binding = StrictWindowBinding(
+      hash(DeltaInputPlan.mvKey(spark, cmd.name)), body, Set(at), hash(completed), columns = Map(at -> fields)
+    )
+    cmd.copy(
+      originalQueryText = completed,
+      query = spark.sessionState.sqlParser.parsePlan(completed),
+      authoredQueryText = Some(body),
+      windowOrder = Some(binding)
+    ).run(spark)
+    def meta = MvCatalog.lookupReadOnly(spark, cmd.name).get
+    val before = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    sql(StrictWindowOrder.complete(spark, body, policy)).head().getInt(2) shouldBe 0
+    cmd.run(spark)
+    meta.querySql shouldBe completed
+    meta.properties(StrictWindowBinding.Property) shouldBe binding.value
+    val after = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    (after.metadata.id, after.version) shouldBe ((before.metadata.id, before.version))
+    assertMvCorrect(name, "SELECT 1 AS k, 1 AS t, 9 AS v")
+  }
+
   it("does not choose another winner after a saved ordering field is dropped or renamed") {
     val mapped = "'delta.columnMapping.mode'='name', 'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5'"
     for ((edit, i) <- Seq("DROP COLUMN v", "RENAME COLUMN v TO other").zipWithIndex) {
