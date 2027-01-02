@@ -61,4 +61,15 @@ private[commands] object DetachedRows {
       }
     }
   }
+
+  // Spark 3.5 does not name the error class of a task's failure, only its text.
+  private val LostBlock = "Checkpoint block rdd_\\d+_\\d+ not found".r
+
+  /** Whether `error` reports that a block of kept rows is gone with the executor that held it. */
+  def lost(error: Throwable): Boolean =
+    Iterator
+      .iterate(error)(_.getCause)
+      .takeWhile(_ != null)
+      .take(64)
+      .exists(cause => LostBlock.findFirstIn(String.valueOf(cause.getMessage)).isDefined)
 }

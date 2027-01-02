@@ -9352,32 +9352,75 @@ case class RefreshMaterializedViewCommand(
     DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
       org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext) {
         MvCommandHelper.withPreciseTimestampWrites(spark) { writer =>
-          recoveredPublication = false
-          val rows =
-            try runRefresh(writer, approval, discovery)
-            catch {
-              case _: ComputeInstead =>
-                try runRefresh(writer, approval)
-                catch {
-                  case refused: ComputeInstead =>
-                    throw new IllegalStateException(
-                      s"INCREMENTAL STRICT refuses to refresh ${MvCommandHelper.sqlIdent(name)}: ${refused.reason}"
-                    )
-                }
-            }
-          // A refresh that published a refresh whose state publication was lost stopped at that refresh's cut. The same
-          // statement then applies the source commits after it, from the state it published (#516).
-          if (!recoveredPublication) rows
-          else {
-            recoveredPublication = false
-            // That refresh is a new one from the published state, not the adapter's retry of the one it published.
-            DeltaInputPlan.forget(approval)
-            runRefresh(writer, approval)
-          }
+          retryingLostBlock(writer)(refreshed(writer, approval, discovery))
         }
       }
     }
   }
+
+  private def refreshed(writer: SparkSession, approval: Option[String], discovery: MvCatalog.LegacyDiscovery) = {
+    recoveredPublication = false
+    val rows =
+      try runRefresh(writer, approval, discovery)
+      catch {
+        case _: ComputeInstead =>
+          try runRefresh(writer, approval)
+          catch {
+            case refused: ComputeInstead =>
+              throw new IllegalStateException(
+                s"INCREMENTAL STRICT refuses to refresh ${MvCommandHelper.sqlIdent(name)}: ${refused.reason}"
+              )
+          }
+      }
+    // A refresh that published a refresh whose state publication was lost stopped at that refresh's cut. The same
+    // statement then applies the source commits after it, from the state it published (#516).
+    if (!recoveredPublication) rows
+    else {
+      recoveredPublication = false
+      // That refresh is a new one from the published state, not the adapter's retry of the one it published.
+      DeltaInputPlan.forget(approval)
+      runRefresh(writer, approval)
+    }
+  }
+
+  /** Runs `refresh`, and once more if it lost kept rows with an executor (DetachedRows) before anything was committed to
+    * the view or its published table. The second run starts from the stored state, as the next REFRESH would (#842).
+    */
+  private def retryingLostBlock(spark: SparkSession)(refresh: => Seq[Row]): Seq[Row] = {
+    // The version each table had when the statement first began to write it.
+    val began = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
+    def observed: Seq[Row] = DeltaWriteTransactions.preparing { txn =>
+      began.putIfAbsent(txn.deltaLog.dataPath.toString, txn.readVersion)
+      txn
+    }(refresh)
+    def repeatable(error: Throwable): Boolean =
+      DetachedRows.lost(error) && sourceVersionAdvance.isEmpty && policyChange.isEmpty && Try {
+        MvCatalog.lookupForRelation(spark, name).exists { meta =>
+          (meta.location +: meta.properties.get(PublishedTable.Location).toSeq).forall { path =>
+            val log = DeltaLog.forTable(spark, path)
+            Option(began.get(log.dataPath.toString)).forall(_.longValue == log.update().version)
+          }
+        }
+      }.getOrElse(false)
+    try observed
+    catch {
+      case NonFatal(first) if repeatable(first) =>
+        logWarning(s"[openivm] ${MvCommandHelper.sqlIdent(name)} lost computed rows with an executor, retrying")
+        staleRanges = Vector.empty
+        retriesLostBlock = true
+        try observed
+        catch {
+          case NonFatal(second) if repeatable(second) =>
+            throw new IllegalStateException(
+              s"Refresh of ${MvCommandHelper.sqlIdent(name)} lost computed rows with an executor twice. " +
+                "Nothing was written to the view; refresh it again once the cluster is stable.",
+              second
+            )
+        } finally retriesLostBlock = false
+    }
+  }
+
+  @transient private var retriesLostBlock = false
 
   // A stopped refresh's cut can be older than the inputs visible to this REFRESH.
   @transient private var recoveredPublication = false
@@ -9422,6 +9465,7 @@ case class RefreshMaterializedViewCommand(
               name.catalog.foreach(isolated.catalog.setCurrentCatalog)
               name.database.foreach(isolated.catalog.setCurrentDatabase)
           }
+          stored.retriesLostBlock = retriesLostBlock
           stored.runRefresh(isolated, approval)
         }
         recoveredPublication = stored.recoveredPublication
@@ -10462,6 +10506,7 @@ case class RefreshMaterializedViewCommand(
     // post-cleanup, and drop-cleanup get clean sequential row ids.
     val qlogOrder = new java.util.concurrent.atomic.AtomicInteger(0)
     profile.appendStep("acquire_locks", s"thread=$threadName", lockAcqMs)
+    if (retriesLostBlock) profile.appendStep("lost_block_retry", "attempt=2", 0L)
     lockPhases.foreach { phase =>
       profile.recordObservedInterval(phase.name, phase.startEpochMs, phase.startNs, phase.endNs, phase.succeeded)
     }
