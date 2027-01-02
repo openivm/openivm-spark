@@ -105,6 +105,8 @@ private[commands] object ClockedCdf {
       originalTables: Set[String] = Set.empty,
       reconcileOwners: Boolean = false,
       agedPrior: Option[AgedCdf] = None,
+      // The inputs whose pending commits keep every row, by name: reading their changes costs nothing.
+      keptRows: Set[String] = Set.empty,
       // How the refresh replays each input whose whole read a clock-window view keeps as state, by name.
       policies: Map[String, MaintainedReads.Policy] = Map.empty,
       // Whether the cut holds each input's accepted rows as the view's last refresh read them plus the changes in
@@ -774,6 +776,7 @@ private[commands] object ClockedCdf {
           profile = profile,
           checkOutput = checkOutput,
           agedPrior = staging.filter(_ => aged.nonEmpty && plan.beforeImagePlans.nonEmpty),
+          keptRows = keptRows,
           policies = plan match {
             case window: ClockWindow.Recompute =>
               lazy val targets = DeltaSourcePolicy.managedTargets(spark)
