@@ -726,7 +726,7 @@ object DeltaSourceChanges {
         val operation = operationName(commit)
         val publication = operation == "WRITE" && entries.exists {
           case m: Metadata =>
-            publicationReceipt(m, version) &&
+            publicationReceipt(log, m, version) &&
             readContractChanges(current, m, readColumns, ignoreOrder = true).isEmpty
           case _ => false
         }
@@ -1035,6 +1035,7 @@ object DeltaSourceChanges {
     * read-neutral or non-Delta properties and column comments, as a `RESTORE` to a version with the same contract does.
     */
   private[spark] def contractChanges(
+      log: DeltaLog,
       protocol: Protocol,
       previous: Metadata,
       actions: Seq[Action],
@@ -1044,20 +1045,68 @@ object DeltaSourceChanges {
     val write = actions.exists { case i: CommitInfo => operationName(i) == "WRITE"; case _ => false }
     actions.flatMap {
       case m: Metadata =>
-        readContractChanges(previous, m, readColumns, ignoreOrder = write && publicationReceipt(m, version))
+        readContractChanges(previous, m, readColumns, ignoreOrder = write && publicationReceipt(log, m, version))
       case p: Protocol => protocolChanges(protocol, p)
       case _           => Vector.empty[String]
     }
   }
 
-  private def publicationReceipt(m: Metadata, version: Long): Boolean =
-    m.configuration.get("openivm.publication.commit").contains(version.toString) &&
-      Seq("generation", "version", "refreshId").forall { key =>
-        m.configuration.get("openivm.publication." + key).exists(_.nonEmpty)
-      }
+  private val PublicationCommit   = "openivm.publication.commit"
+  private val PublicationIdentity = Seq("generation", "version", "refreshId").map("openivm.publication." + _)
 
-  private[common] def publicationTakeover(m: Metadata, version: Long): Boolean =
-    publicationReceipt(m, version) && m.configuration.get("openivm.publication.reason").contains("replace_takeover")
+  private def hasPublicationIdentity(m: Metadata): Boolean =
+    PublicationIdentity.forall(key => m.configuration.get(key).exists(_.nonEmpty))
+
+  // A racing log-only maintenance commit does not conflict with a publisher that read the whole table.
+  // The publication must be the first non-maintenance commit; never search past an intervening write.
+  private[spark] def publicationAfterMaintenance(
+      log: DeltaLog,
+      expected: Long,
+      end: Long
+  ): Option[(Long, Metadata)] =
+    if (expected <= 0L || expected >= end) None
+    else
+      try {
+        val commits = log.getChanges(expected, failOnDataLoss = true)
+        var next    = expected
+        while (next <= end && commits.hasNext) {
+          val (version, actions) = commits.next()
+          if (version != next) return None
+          actions.toVector match {
+            case Vector(info: CommitInfo)
+                if Set("VACUUM START", "VACUUM END").contains(operationName(info)) ||
+                  DeltaCommitClassifier.isOptimize(operationName(info)) =>
+            case entries =>
+              if (version == expected) return None
+              val writing = entries.collect { case i: CommitInfo => i } match {
+                case Vector(info) => operationName(info) == "WRITE" && isOverwrite(info)
+                case _            => false
+              }
+              return entries.collect { case m: Metadata => m } match {
+                case Vector(m)
+                    if writing && hasPublicationIdentity(m) &&
+                      m.configuration.get(PublicationCommit).contains(expected.toString) =>
+                  Some(version -> m)
+                case _ => None
+              }
+          }
+          next += 1L
+        }
+        None
+      } catch { case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) => None }
+
+  private def publicationReceipt(log: DeltaLog, m: Metadata, version: Long): Boolean =
+    hasPublicationIdentity(m) && m.configuration.get(PublicationCommit).exists { expected =>
+      expected == version.toString ||
+      scala.util.Try(expected.toLong).toOption.exists { start =>
+        publicationAfterMaintenance(log, start, version).contains(version -> m)
+      }
+    }
+
+  private[common] def publicationTakeover(log: DeltaLog, m: Metadata, version: Long): Boolean =
+    publicationReceipt(log, m, version) && m.configuration
+      .get("openivm.publication.reason")
+      .contains("replace_takeover")
 
   private val ChangeDataFeedProperty = "delta.enableChangeDataFeed"
 
@@ -1085,6 +1134,7 @@ object DeltaSourceChanges {
 
   // A reader of the change data feed needs it in every commit, so only a log reader reads across a feed toggle.
   private def contractChangesFor(
+      log: DeltaLog,
       cdf: Boolean,
       protocol: Protocol,
       previous: Metadata,
@@ -1093,7 +1143,7 @@ object DeltaSourceChanges {
       version: Long
   ): Seq[String] =
     if (!cdf && feedToggleOnly(protocol, previous, actions, readColumns)) Nil
-    else contractChanges(protocol, previous, actions, readColumns, version)
+    else contractChanges(log, protocol, previous, actions, readColumns, version)
 
   /** Throws [[ReadContractChange]] at the first commit in (start, end] that can change the rows read by a reader of
     * the `readColumns` columns, or of every column when it is `None`. A whole-table replacement resets those rows
@@ -1113,7 +1163,7 @@ object DeltaSourceChanges {
     log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end).foreach { case (version, actions) =>
       if (replaces(previous.id, version, actions)) requireFits(log, previous, version, actions, readColumns)
       else {
-        val changes = contractChangesFor(cdf, protocol, previous, actions, readColumns, version)
+        val changes = contractChangesFor(log, cdf, protocol, previous, actions, readColumns, version)
         if (changes.nonEmpty) throw new ReadContractChange(log.dataPath.toString, version, changes)
       }
       actions.collectFirst { case m: Metadata => m }.foreach(m => previous = m)
@@ -1247,7 +1297,7 @@ object DeltaSourceChanges {
     }
     if (replacement) requireFits(log, previous, version, actions, readColumns)
     else {
-      val changes = contractChangesFor(cdf, protocol, previous, actions, readColumns, version)
+      val changes = contractChangesFor(log, cdf, protocol, previous, actions, readColumns, version)
       if (changes.nonEmpty) throw new ReadContractChange(log.dataPath.toString, version, changes)
     }
     actions.foreach {

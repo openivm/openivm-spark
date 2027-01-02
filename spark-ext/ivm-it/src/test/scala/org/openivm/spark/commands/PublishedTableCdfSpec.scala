@@ -31,6 +31,95 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
   private def adopt(name: String, table: String, query: String): String =
     publish(name, table, query, s",'openivm.publish.takeover'='${guard(table)}'")
 
+  Seq("append", "copy", "dv").foreach { layout =>
+    it(s"#829 proves $layout publication and downstream readers across VACUUM") {
+      val input  = s"pub829_${layout}_src"
+      val view   = s"pub829_${layout}_mv"
+      val out    = s"pub829_${layout}_out"
+      val query  = s"SELECT k FROM $input"
+      val legacy = layout == "copy"
+      sql(s"CREATE TABLE $input(k INT) USING DELTA")
+      sql(s"INSERT INTO $input VALUES (1),(1),(2),(3)")
+      sql(
+        publish(
+          view,
+          out,
+          query,
+          s",'delta.enableChangeDataFeed'='true','delta.enableDeletionVectors'='${layout == "dv"}'"
+        )
+      )
+      val readers = Seq("log", "cdf").map { mode =>
+        val reader = s"${view}_$mode"
+        sql(
+          s"CREATE MATERIALIZED VIEW $reader REFRESH POLICY INCREMENTAL STRICT AS " +
+            s"SELECT k FROM $out WITH ('changeFeedMode'='$mode','skipChangeCommits'='false')"
+        )
+        reader
+      }
+      val before = head(out)
+      val other  = spark.newSession()
+      other.conf.set("spark.databricks.delta.vacuum.logging.enabled", "true")
+      val target = s"delta.`${before.deltaLog.dataPath}`"
+      if (layout == "append") sql(s"INSERT INTO $input VALUES (4),(4)")
+      else sql(s"UPDATE $input SET k=4 WHERE k=2")
+      def race(): Unit = CommandConcurrencyInjection.withPublicationPoint { committed =>
+        if (!committed) {
+          other.sql(s"VACUUM $target RETAIN 168 HOURS").collect()
+          head(out).version shouldBe before.version + 2L
+        } else if (legacy) throw new IllegalStateException("old publisher stopped after committing")
+      }(refreshMv(view))
+      if (legacy) {
+        intercept[IllegalStateException](race()).getMessage should include("old publisher stopped after committing")
+      } else race()
+      val actual = head(out)
+      actual.version shouldBe before.version + 3L
+      actual.metadata.configuration("openivm.publication.commit") shouldBe (before.version + 1L).toString
+      assertMvCorrect(out, query)
+      val actions  = sql(s"SELECT k,_change_type FROM table_changes('$out',${actual.version},${actual.version})")
+      val expected = if (layout == "append") "(4,'insert'),(4,'insert')" else "(2,'delete'),(4,'insert')"
+      val feed     = sql(s"SELECT * FROM VALUES $expected AS t(k,_change_type)")
+      actions.exceptAll(feed).count() shouldBe 0L
+      feed.exceptAll(actions).count() shouldBe 0L
+      readers.foreach { reader =>
+        refreshMv(reader)
+        assertMvCorrect(reader, query)
+      }
+      sql(s"INSERT INTO $input VALUES (5)")
+      refreshMv(view)
+      head(out).version shouldBe actual.version + 1L
+      assertMvCorrect(out, query)
+      readers.foreach { reader =>
+        refreshMv(reader)
+        assertMvCorrect(reader, query)
+      }
+    }
+  }
+
+  it("#829 refuses to adopt a displaced publication with a foreign write in its suffix") {
+    val input = "pub829_foreign_src"
+    val view  = "pub829_foreign_mv"
+    val out   = "pub829_foreign_out"
+    sql(s"CREATE TABLE $input(k INT) USING DELTA")
+    sql(s"INSERT INTO $input VALUES (1)")
+    sql(publish(view, out, s"SELECT k FROM $input"))
+    val before = head(out)
+    val target = s"delta.`${before.deltaLog.dataPath}`"
+    val other  = spark.newSession()
+    other.conf.set("spark.databricks.delta.vacuum.logging.enabled", "true")
+    sql(s"INSERT INTO $input VALUES (2)")
+    intercept[IllegalArgumentException] {
+      CommandConcurrencyInjection.withPublicationPoint { committed =>
+        if (!committed) other.sql(s"VACUUM $target RETAIN 168 HOURS").collect()
+        else other.sql(s"INSERT INTO $target VALUES (99)").collect()
+      }(refreshMv(view))
+    }.getMessage should include("Publication version changed during commit")
+    val foreign = head(out)
+    foreign.version shouldBe before.version + 4L
+    intercept[IllegalArgumentException](refreshMv(view)).getMessage should include("changed outside OpenIVM")
+    head(out).version shouldBe foreign.version
+    assertMvCorrect(out, "SELECT * FROM VALUES (1),(2),(99) AS t(k)")
+  }
+
   Seq("backing", "public").foreach { side =>
     it(s"recovers when skipped $side maintenance history expires independently") {
       val view   = s"pubret_${side}_mv"
