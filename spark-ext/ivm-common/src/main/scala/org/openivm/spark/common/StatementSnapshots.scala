@@ -452,7 +452,11 @@ object StatementSnapshots extends Logging {
   def analysis(spark: SparkSession, sql: String): LogicalPlan =
     Option(scope.get).filter(_.admitted).fold(spark.sql(sql).queryExecution.analyzed) { current =>
       if (current.looks.isEmpty) {
-        dropChanged(spark, relationsOf(current, spark), if (current.checked) current.since else System.currentTimeMillis())
+        dropChanged(
+          spark,
+          relationsOf(current, spark),
+          if (current.checked) current.since else System.currentTimeMillis()
+        )
         current.checked = false
       }
       plan(spark, sql)
