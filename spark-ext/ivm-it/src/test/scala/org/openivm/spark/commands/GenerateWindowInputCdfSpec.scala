@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.Row
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A window can read the rows a LATERAL VIEW generates, such as an unpivot with STACK or a list split with EXPLODE.
@@ -9,7 +9,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   * directly, after a join and in one branch of a UNION ALL (#403).
   */
 class GenerateWindowInputCdfSpec extends IvmParitySpecBase("generate-window-input") with CdfMode {
-  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+  override protected def extraSparkConf: Map[String, String] =
+    Map(FeatureGate.StateSyncAsyncEnabledKey -> "false", FeatureGate.ProfileRefreshKey -> "true")
 
   private val hash = "0123456789abcdef0123456789abcdef"
 
@@ -74,6 +75,43 @@ class GenerateWindowInputCdfSpec extends IvmParitySpecBase("generate-window-inpu
         "DELETE FROM gwi_a_h"
       )
     )
+  }
+
+  it("appends disjoint exploded digest winners but repairs a colliding day and a changed lookup") {
+    val view = "gwi_digest"
+    sql("CREATE TABLE gwi_sku (sku STRING, zones STRING, day STRING, seen INT) USING DELTA")
+    sql("CREATE TABLE gwi_quota (sku STRING, day STRING, available INT) USING DELTA")
+    sql("INSERT INTO gwi_sku VALUES ('a', 'x,y', 'day1', 1), ('b||z', 'q', 'day1', 1)")
+    sql("INSERT INTO gwi_quota VALUES ('a', 'day1', 3)")
+    val body = """WITH exploded AS (SELECT sku, zone, day, seen FROM gwi_sku
+                 | LATERAL VIEW EXPLODE(SPLIT(zones, ',')) z AS zone),
+                 | keyed AS (SELECT SHA2(CONCAT_WS('||', s.sku, s.zone, s.day), 256) AS k,
+                 | s.sku, s.zone, s.day, s.seen, q.available FROM exploded s
+                 | LEFT JOIN gwi_quota q ON s.sku = q.sku AND s.day = q.day),
+                 | ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY seen DESC, STRUCT(*)) AS rn
+                 | FROM keyed)
+                 | SELECT k, sku, zone, day, seen, available FROM ranked WHERE rn = 1 SORT BY day, sku""".stripMargin
+    sql(
+      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $body"
+    )
+    def steps(step: String): Int =
+      RefreshProfileCatalog.scanAll(spark).count(r => r.viewName.endsWith(view) && r.stepName == step)
+    sql("INSERT INTO gwi_sku VALUES ('a', 'x,x,y', 'day2', 2), ('a', 'x', 'day2', 3)")
+    sql("INSERT INTO gwi_quota VALUES ('a', 'day2', 4)")
+    refresh(view)
+    assertMvCorrect(view, body)
+    steps("slice_append") shouldBe 1
+    steps("window_changed_keys_stage") shouldBe 0
+
+    sql("INSERT INTO gwi_sku VALUES ('b', 'z||q', 'day1', 4), ('c', 'x', 'day3', 1)")
+    refresh(view)
+    assertMvCorrect(view, body)
+    steps("slice_append") shouldBe 1
+    sql("UPDATE gwi_quota SET available = 0 WHERE day = 'day2'")
+    refresh(view)
+    assertMvCorrect(view, body)
+    steps("slice_append") shouldBe 1
   }
 
   it("keeps the latest row per exploded value, with and without a key the input row carries") {
