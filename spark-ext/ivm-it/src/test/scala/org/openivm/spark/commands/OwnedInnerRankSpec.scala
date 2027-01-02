@@ -1,10 +1,14 @@
 package org.openivm.spark.commands
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{ChangeWatermark, DeltaSourcePolicy, MvCatalog, RefreshPolicy}
+import org.openivm.spark.common.{ChangeWatermark, DeltaSourcePolicy, FeatureGate, MvCatalog, RefreshPolicy}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class OwnedInnerRankSpec extends IvmParitySpecBase("owned-inner-rank") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] =
+    super.extraSparkConf + (FeatureGate.ProfileRefreshKey -> "true")
+
   it("keeps computed partition keys, exact order and hidden NULL winners behind the rank filter") {
     sql(
       "CREATE TABLE oirs_raw (id STRING, stamp BIGINT NOT NULL, deleted BOOLEAN, payload INT) " +
@@ -32,6 +36,7 @@ class OwnedInnerRankSpec extends IvmParitySpecBase("owned-inner-rank") with CdfM
     val expected               = cut.initialRows(spark, analyzed)
     val split     = OwnedInnerRank.analyze(spark, query, analyzed, cut).getOrElse(fail("Rank winner preflight refused"))
     val childName = TableIdentifier("oirs_child__ivm_data")
+    val hash      = "46c20ac0c3c4e9f5f24834f71e11529d"
     split.admitsOuter(spark, childName) shouldBe true
     spark.sessionState.catalog.tableExists(childName) shouldBe false
     sql("INSERT INTO oirs_raw VALUES ('a',3,false,9)")
@@ -39,7 +44,7 @@ class OwnedInnerRankSpec extends IvmParitySpecBase("owned-inner-rank") with CdfM
     CreateMaterializedViewCommand(
       childName,
       spark.sessionState.sqlParser.parsePlan(split.innerSql),
-      split.childProperties,
+      split.childProperties + (MaterializedViewLifecycle.QueryHashKey -> hash),
       ifNotExists = false,
       provider = None,
       originalQueryText = split.innerSql,
@@ -76,5 +81,13 @@ class OwnedInnerRankSpec extends IvmParitySpecBase("owned-inner-rank") with CdfM
       .toSeq shouldBe Seq(5)
     val disjunction = query.replace("rn = 1 AND", "rn = 1 OR")
     OwnedInnerRank.analyze(spark, disjunction, sql(disjunction).queryExecution.analyzed, cut) shouldBe empty
+
+    val receipt  = sql(s"REFRESH MATERIALIZED VIEW ${childName.table} EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    val evidence = new ObjectMapper().readTree(RefreshEvidence.evidence(spark, childName.table, receipt.getString(4)))
+    evidence.path("append_state").path("shape").asText() shouldBe "ranked"
+    val later   = sql(split.outerSql(childName))
+    val current = sql(query)
+    later.exceptAll(current).count() shouldBe 0L
+    current.exceptAll(later).count() shouldBe 0L
   }
 }
