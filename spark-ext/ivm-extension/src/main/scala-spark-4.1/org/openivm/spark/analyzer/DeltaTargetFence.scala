@@ -44,7 +44,7 @@ private[spark] object DeltaTargetFence {
             super.runPostCommitHooks(committedTransaction)
           }
       }
-      val fenced = if (BackingWrite.keys(txn).isEmpty) new Fenced else new Fenced with BackingWrite
+      val fenced = if (BackingWrite.applies(txn)) new Fenced with BackingWrite else new Fenced
       fenced.readWholeTable()
       fenced
     }

@@ -1,0 +1,72 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.{AnalysisException, DataFrame}
+import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, LeafNode, LogicalPlan, Project}
+import org.apache.spark.sql.functions.{col, lit, octet_length, raise_error, when}
+import org.apache.spark.sql.types.{StringType, StructType}
+import org.openivm.spark.common.RefreshTypeCode
+
+/** Delta stores an empty text partition key as NULL. A refresh that later looks for the stored rows of the empty key
+  * finds none and leaves them beside the new ones (#819). Only the shapes [[repaired]] names replace such rows, so no
+  * other view may write an empty key: its write fails on the first such row, before it commits anything.
+  */
+private[commands] object EmptyTextPartitions {
+  private val Code = "MATERIALIZED_VIEW_EMPTY_PARTITION_KEY"
+
+  def columns(partitions: StructType): Seq[String] =
+    partitions.fields.toSeq.filter(_.dataType.isInstanceOf[StringType]).map(_.name)
+
+  /** Whether a refresh of the view `query` defines replaces the stored rows of an empty key and of NULL together, or
+    * refuses itself.
+    */
+  def repaired(query: LogicalPlan, refreshType: Int, clocked: Boolean, subscribed: Boolean): Boolean = {
+    def grouped(plan: LogicalPlan): Boolean = plan match {
+      case Project(_, child)          => grouped(child)
+      case _: Aggregate | _: Distinct => true
+      case _                          => false
+    }
+    val plan        = EliminateSubqueryAliases(InlineCTE(alwaysInline = true)(query))
+    def single      = plan.collectWithSubqueries { case leaf: LeafNode => leaf }.size == 1
+    refreshType match {
+      case RefreshTypeCode.FullRefresh | RefreshTypeCode.Static            => true
+      case RefreshTypeCode.SimpleProjection                                => single && (!clocked || subscribed)
+      case RefreshTypeCode.AggregateGroup | RefreshTypeCode.GroupRecompute => single && !clocked && grouped(plan)
+      case _                                                               => false
+    }
+  }
+
+  /** `rows`, whose evaluation fails on an empty value in one of `keys`. */
+  def refusing(rows: DataFrame, keys: Seq[String], view: String): DataFrame = {
+    val guarded = keys.map(_.toLowerCase(java.util.Locale.ROOT)).toSet
+    rows.select(rows.schema.fields.toSeq.map { field =>
+      val value = rows.col(DistinctPresence.quote(field.name))
+      if (!guarded(field.name.toLowerCase(java.util.Locale.ROOT))) value
+      else
+        when(octet_length(value) === 0, raise_error(lit(message(view, field.name))))
+          .otherwise(value)
+          .as(field.name, field.metadata)
+    }: _*)
+  }
+
+  /** Runs `write`, whose refusal of an empty key it raises without the Spark job around it. */
+  def explained[A](write: => A): A =
+    try write
+    catch {
+      case error: Throwable =>
+        val texts = Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).take(32).map(_.getMessage)
+        throw texts
+          .collectFirst { case text if text != null && text.contains(Code) => text }
+          .flatMap(text => s"$Code: [^\n]*?$End".r.findFirstIn(text))
+          .fold[Throwable](error)(text => new AnalysisException("_LEGACY_ERROR_TEMP_2273", Map("message" -> text)))
+    }
+
+  private val End = "REFRESH it again\\."
+
+  private def message(view: String, column: String): String =
+    s"$Code: The definition of materialized view $view gives rows in which its partition column `$column` is an empty " +
+      "string. Delta stores an empty partition key as NULL, so later refreshes couldn't tell these rows from others. " +
+      s"Nothing was written. Create the view with NULLIF(..., '') around the value of `$column`, or remove the empty " +
+      "values from its inputs and REFRESH it again."
+}

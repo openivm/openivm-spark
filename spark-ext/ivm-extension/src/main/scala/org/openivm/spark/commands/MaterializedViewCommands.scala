@@ -6733,6 +6733,18 @@ case class CreateMaterializedViewCommand(
 
     // Persist internal metadata alongside any user-provided properties.
     val backingKeys = PublishedTable.backingClusterKeys(properties, publicOutputs)
+    // The text partition columns in which the view may store no empty key (#819).
+    lazy val refusedKeys =
+      if (
+        partitionColumns.isEmpty ||
+        EmptyTextPartitions.repaired(analyzed, effectiveRefreshType, clocked.isDefined, sourceRules.nonEmpty)
+      ) Nil
+      else
+        EmptyTextPartitions
+          .columns(physicalInitialPlan.schema)
+          .filter(column => partitionColumns.exists(_.equalsIgnoreCase(column)))
+    def refusingEmptyKeys(rows: DataFrame): DataFrame =
+      if (refusedKeys.isEmpty) rows else EmptyTextPartitions.refusing(rows, refusedKeys, sqlIdent(name))
     val baseProps   = if (forceFull) Map.empty[String, String] else Map("_ivm_group_keys" -> groupKeys.mkString(","))
     val countProp   = if (forceFull) Map.empty[String, String] else countStarAlias.map(a => "_ivm_count_col" -> a).toMap
     val havingProp  = havingPred.map(p => "_ivm_having_pred" -> p).toMap
@@ -7069,7 +7081,7 @@ case class CreateMaterializedViewCommand(
                 "Cannot replay the original declared CREATE load"
               )
               require(cut.versions == originalCut.versions, "Declared CREATE input cursor changed")
-              val rows = cut.initialRows(spark, plan)
+              val rows = refusingEmptyKeys(cut.initialRows(spark, plan))
               require(
                 rows.schema.fields
                   .map(f => f.name -> f.dataType)
@@ -7969,9 +7981,10 @@ case class CreateMaterializedViewCommand(
                   cdfInitialView = Some(temp)
                   initialQuery = s"SELECT * FROM `$temp`"
                 }
-                if (backingKeys.nonEmpty) {
+                if (backingKeys.nonEmpty || refusedKeys.nonEmpty) {
                   val temp = "openivm_ordered_initial_" + UUID.randomUUID().toString.replace("-", "")
-                  BackingWrite.load(spark.sql(initialQuery), backingKeys).createTempView(temp)
+                  val rows = refusingEmptyKeys(spark.sql(initialQuery))
+                  (if (backingKeys.isEmpty) rows else BackingWrite.load(rows, backingKeys)).createTempView(temp)
                   orderedInitialView = Some(temp)
                   initialQuery = s"SELECT * FROM `$temp`"
                 }
@@ -8085,11 +8098,11 @@ case class CreateMaterializedViewCommand(
                     val dataWriteOutcome =
                       try {
                         if (deferCompaction) {
-                          val load = CreateLoadCompaction.deferred(spark)(writeData())
+                          val load = EmptyTextPartitions.explained(CreateLoadCompaction.deferred(spark)(writeData()))
                           deferredCompactionFiles =
                             CreateLoadCompaction.seed(spark, stagedLoad.fold(dataLocation)(_.toString))
                           Right(load)
-                        } else Right(writeData())
+                        } else Right(EmptyTextPartitions.explained(writeData()))
                       } catch { case t: Throwable => Left(t) }
                       finally {
                         dataWriteMs = (System.nanoTime() - dataWriteT0) / 1000000L

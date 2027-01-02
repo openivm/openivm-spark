@@ -1,0 +1,98 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.Row
+import org.openivm.spark.common.{FeatureGate, MvCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+/** Delta stores an empty text partition key as NULL, so a refresh can miss the stored rows it must replace (#819). */
+class EmptyTextPartitionsCdfSpec extends IvmParitySpecBase("empty-text-partitions") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.sql.session.timeZone"                                      -> "UTC",
+    "spark.databricks.delta.properties.defaults.enableChangeDataFeed" -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey                              -> "false"
+  )
+
+  private val subscribed = " WITH ('changeFeedMode'='cdf','skipChangeCommits'='true')"
+
+  private val shapes = Seq[(String, String => String)](
+    "joined group" -> (p =>
+      s"SELECT COUNT(*) AS n, SUM(s.v) AS total, s.k FROM ${p}_s s LEFT JOIN ${p}_d d ON s.j = d.j GROUP BY s.k"
+    ),
+    "group over a UNION ALL" -> (p =>
+      s"SELECT COUNT(*) AS n, k FROM (SELECT k FROM ${p}_s UNION ALL SELECT k FROM ${p}_s WHERE v > 15) u GROUP BY k"
+    ),
+    "filtered group"    -> (p => s"SELECT COUNT(*) AS n, SUM(v) AS total, k FROM ${p}_s GROUP BY k HAVING COUNT(*) > 0"),
+    "joined projection" -> (p => s"SELECT s.id, s.v, d.label, s.k FROM ${p}_s s LEFT JOIN ${p}_d d ON s.j = d.j"),
+    "latest row" -> (p =>
+      s"SELECT id, v, k FROM (SELECT id, v, k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC, id DESC) AS rn " +
+        s"FROM ${p}_s) WHERE rn = 1"
+    ),
+    "subscribed latest row" -> (p =>
+      s"SELECT id, v, k FROM (SELECT id, v, k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC, id DESC) AS rn " +
+        s"FROM ${p}_s$subscribed) WHERE rn = 1"
+    )
+  )
+
+  private def create(p: String, query: String, keys: String*): String = {
+    sql(s"CREATE TABLE ${p}_s (id INT, v INT, j STRING, k STRING) USING DELTA")
+    sql(s"CREATE TABLE ${p}_d (j STRING, label STRING) USING DELTA")
+    keys.zipWithIndex.foreach { case (key, i) => insert(p, i + 1, key) }
+    sql(s"INSERT INTO ${p}_d VALUES ('x', 'X')")
+    sql(s"CREATE MATERIALIZED VIEW ${p}_mv PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS $query")
+    s"${p}_mv"
+  }
+
+  private def insert(p: String, id: Int, key: String): Unit = {
+    sql(s"INSERT INTO ${p}_s VALUES ($id, ${id * 10}, 'x', $key)")
+    ()
+  }
+
+  private def state(view: String): (Map[String, _], Long, Seq[Row]) = {
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    (meta.changeWatermarks, mvDataVersion(view), spark.table(view).collect().toSeq.sortBy(_.toString))
+  }
+
+  private def refused(view: String): Unit = {
+    ExactTextCdf.forgetProofsForTesting()
+    val before = state(view)
+    val error  = intercept[Exception](refreshMv(view)).getMessage
+    error should startWith("MATERIALIZED_VIEW_EMPTY_PARTITION_KEY")
+    error should include("NULLIF(..., '')")
+    error should include("`k`")
+    state(view) shouldBe before
+  }
+
+  shapes.zipWithIndex.foreach { case ((shape, query), i) =>
+    it(s"refuses an empty text partition key in a $shape and keeps its rows") {
+      val p    = s"etp$i"
+      val body = query(p)
+      val view = create(p, body, "'k'", "NULL")
+      def exact(): Unit = {
+        ExactTextCdf.forgetProofsForTesting()
+        refreshMv(view)
+        assertMvCorrect(view, body.replace(subscribed, ""))
+      }
+      // NULL keys alone are no empty ones.
+      insert(p, 3, "NULL")
+      exact()
+      insert(p, 4, "''")
+      refused(view)
+      insert(p, 5, "'k'")
+      refused(view)
+      // A view that skips changes never reads the delete, so its input can't take the key back.
+      if (!body.contains(subscribed)) {
+        sql(s"DELETE FROM ${p}_s WHERE k = ''")
+        exact()
+      }
+    }
+  }
+
+  it("refuses a CREATE whose first load has an empty text partition key") {
+    val error = intercept[Exception](create("etpc", shapes.head._2("etpc"), "'k'", "''")).getMessage
+    error should startWith("MATERIALIZED_VIEW_EMPTY_PARTITION_KEY")
+    spark.catalog.tableExists("etpc_mv") shouldBe false
+    sql("DELETE FROM etpc_s WHERE k = ''")
+    sql(s"CREATE MATERIALIZED VIEW etpc_mv PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS ${shapes.head._2("etpc")}")
+    assertMvCorrect("etpc_mv", shapes.head._2("etpc"))
+  }
+}
