@@ -591,7 +591,7 @@ private[commands] object AppendOnlyProjection {
       if (SparkTimeTravelSql.hasSnapshotPin(sql)) None
       else
         Try {
-          val read = StatementRelations.tables(spark, sources)
+          val read = StatementRelations.tables(spark, sources, live = false)
           sources.distinct.map(source => source -> read(source)).toMap
         }.toOption
     known.flatMap(analyzeWithResolvedSources(spark, sql, _)).getOrElse(spark.sql(sql).queryExecution.analyzed)

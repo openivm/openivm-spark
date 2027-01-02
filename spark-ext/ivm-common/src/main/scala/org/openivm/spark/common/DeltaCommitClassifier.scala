@@ -145,10 +145,9 @@ object DeltaCommitClassifier {
     * @param own      ids of the Delta transactions a refresh started
     */
   private[spark] def ownWrites(deltaLog: DeltaLog, version: Long, own: Set[String]): Option[OwnWrites] = {
-    val latest = deltaLog.update().version
-    val commits = deltaLog
-      .getChanges(version + 1L, failOnDataLoss = true)
-      .takeWhile(_._1 <= latest)
+    val latest = StatementSnapshots.latest(deltaLog).version
+    val commits = InlineDeletionVectors
+      .commits(deltaLog, version, latest, failOnDataLoss = true)
       .map { case (v, actions) => evidenceActions(deltaLog, v, actions.toVector) }
       .filter(_.exists {
         case info: CommitInfo => info.txnId.exists(own.contains)
@@ -341,7 +340,8 @@ object DeltaCommitClassifier {
     * @param version  committed version
     */
   private[spark] def commitRemoved(deltaLog: DeltaLog, version: Long): Boolean =
-    version >= 0L && !deltaLog.store
+    version >= 0L && !deltaLog.unsafeVolatileSnapshot.logSegment.deltas
+      .exists(_.getPath.getName.startsWith(f"$version%020d.")) && !deltaLog.store
       .listFrom(new Path(deltaLog.logPath, f"$version%020d.json"), deltaLog.newDeltaHadoopConf())
       .map(_.getPath.getName)
       .collectFirst { case name if CommitFile.matcher(name).matches() => name.take(20).toLong }

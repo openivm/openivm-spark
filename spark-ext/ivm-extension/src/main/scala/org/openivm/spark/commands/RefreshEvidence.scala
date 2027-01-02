@@ -31,7 +31,8 @@ import org.openivm.spark.common.{
   PublicOutputNames,
   RefreshProfileCatalog,
   RetainedDeltaRows,
-  SqlSettingsDigestInput
+  SqlSettingsDigestInput,
+  StatementSnapshots
 }
 
 /** One durable row per successful CREATE or REFRESH naming what a parity check must evaluate to
@@ -147,7 +148,8 @@ object RefreshEvidence extends Logging {
       profile: RefreshProfile,
       meta: MvMetadata
   ): Option[LogicalPlan] =
-    if (profile.recordsEvidence) Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption else None
+    if (profile.recordsEvidence) Try(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed).toOption
+    else None
 
   /** Whether every view definition `written` reads is one `recorded` also read. */
   private[commands] def readsRecordedViews(recorded: LogicalPlan, written: LogicalPlan): Boolean =
@@ -442,7 +444,7 @@ object RefreshEvidence extends Logging {
 
   private def identity(spark: SparkSession, name: String): (Option[String], Option[String]) =
     DeltaTableVersion.deltaLogOption(spark, name) match {
-      case Some(log) => Some(log.dataPath.toString) -> Some(log.update().metadata.id)
+      case Some(log) => Some(log.dataPath.toString) -> Some(StatementSnapshots.latest(log).metadata.id)
       case None      => None                        -> None
     }
 

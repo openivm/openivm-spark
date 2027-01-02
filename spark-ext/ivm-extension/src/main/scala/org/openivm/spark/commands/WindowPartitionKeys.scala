@@ -5242,7 +5242,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val log = DeltaTableVersion
       .deltaLogFromPlan(table.queryExecution.analyzed)
       .getOrElse(throw new Unproven("Missing Delta window target"))
-    val head     = log.update()
+    val head     = DeltaTableVersion.loadedSnapshot(log)
     val identity = MvCommandHelper.normalizeDeltaPath(log.dataPath) -> head.metadata.id
     // A RESTORE back to the recorded version returns the target to that version's rows and contract, as the
     // refresh's target check accepts, so only the commits after it need proof (#330).
