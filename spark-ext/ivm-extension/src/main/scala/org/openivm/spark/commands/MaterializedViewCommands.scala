@@ -7645,7 +7645,7 @@ case class CreateMaterializedViewCommand(
         val cut    = CdfCreateSnapshots.recorded(spark, vector, qualNames, qualSchemas, physicalInitialPlan)
         ClockedCdf.requireComplete(
           LocatedReplace.read(spark, dataLocation, target),
-          cut.initialRows(spark, initialCountPlan),
+          NetProjection.asStored(cut.initialRows(spark, initialCountPlan), target),
           "Existing window rows differ from the recorded CREATE cut"
         )
         cut.verify(spark)
