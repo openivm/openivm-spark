@@ -281,7 +281,7 @@ case class ExplainCreateMaterializedViewCommand(
         spark,
         name,
         result.outputSchema,
-        Try(TieOrder.outputKeys(spark, result.analyzed, memo = tieMemo)).getOrElse(Seq.empty) ++
+        tieMemo.checked(Try(TieOrder.outputKeys(spark, result.analyzed, memo = tieMemo)).getOrElse(Seq.empty)) ++
           Seq(declaredKey.map(result.publicOutputs.publicName)).filter(_.nonEmpty)
       )
 
