@@ -931,9 +931,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   }
 
   /** A ROW_NUMBER over one input of which only the first rows are read, in terms of its columns. `by` holds the
-    * partition, `shown` the columns read above the first rows and `guards` the filters below the window.
+    * partition, `shown` the columns read above the first rows and `guards` the filters below the window. `hidden`: the
+    * window also orders by terms that `orders` leaves out, so a row can become the first one without a change in it.
     */
-  private final case class FirstRows(name: String, by: Terms, orders: Seq[SortOrder], shown: Terms, guards: Terms) {
+  private final case class FirstRows(
+      name: String,
+      by: Terms,
+      orders: Seq[SortOrder],
+      shown: Terms,
+      guards: Terms,
+      hidden: Boolean
+  ) {
     def covers(other: FirstRows): Boolean = Seq(by -> other.by, guards -> other.guards).forall { case (a, b) =>
       a.forall(x => b.exists(_.semanticEquals(x)))
     }
@@ -2886,24 +2894,39 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         !singleSourceInput(w.child)
       ) None
       else {
-        val by               = owners ++ w.partitionSpec.filterNot(p => owners.exists(_.semanticEquals(p)))
-        val shown            = w.child.output.filter(required.get(w).contains)
-        val fields           = by ++ w.orderSpec.map(_.child) ++ shown
+        val by    = owners ++ w.partitionSpec.filterNot(p => owners.exists(_.semanticEquals(p)))
+        val shown = w.child.output.filter(required.get(w).contains)
+        // Without the terms that don't compare exactly, such as a last STRUCT(*), more rows tie for the first one.
+        val order            = w.orderSpec.takeWhile(o => CdfNetChangeGrouping.lossless(o.child.dataType))
+        val fields           = by ++ order.map(_.child) ++ shown
         val (name, terms)    = atSource(w.child, fields)
         val (keys, rest)     = terms.splitAt(by.size)
-        val (sorted, reads)  = rest.splitAt(w.orderSpec.size)
+        val (sorted, reads)  = rest.splitAt(order.size)
         val (values, guards) = reads.splitAt(shown.size)
-        val orders = w.orderSpec.zip(sorted).map { case (o, e) => o.copy(child = e, sameOrderExpressions = Nil) }
+        val orders           = order.zip(sorted).map { case (o, e) => o.copy(child = e, sameOrderExpressions = Nil) }
         def exact(e: Expression) = CdfNetChangeGrouping.lossless(e.dataType)
         val proven = keys.exists(_.references.nonEmpty) && terms.take(fields.size).forall(exact) &&
           terms.forall(e => safeProbe(e) && e.references.forall(exact))
-        if (proven) Some(FirstRows(name, keys, orders, values, guards)) else None
+        if (proven) Some(FirstRows(name, keys, orders, values, guards, hidden = order.size < w.orderSpec.size))
+        else None
       }
     }
 
+    // The bytes of the largest input that looks up the first rows of `name`.
+    private def searchedBytes(name: String): BigInt = root
+      .collect {
+        case j: Join if j.right.exists {
+              case w: Window => firstRows(w).exists(_.name == name)
+              case _         => false
+            } =>
+          ShuffleSizing.inputBytes(j.left)
+      }
+      .foldLeft(BigInt(0))(_ max _)
+
     // The rows of an input in each partition a batch touches, for all rankings over that input: how often it holds
     // each row now, and the net change of the batch. The rankings share this one read of the input. For a single
-    // ranking it would be one read more whenever a first row does change.
+    // ranking it would be one read more whenever a first row does change, which only a lookup repays: each key it
+    // names is searched for in all rows of the input that reads it, the outdated ones too.
     private val held        = AttributeReference("openivm_held", LongType, nullable = false)()
     private val change      = AttributeReference("openivm_change", LongType, nullable = false)()
     private val touchedRows = mutable.Map.empty[String, Option[LogicalPlan]]
@@ -2915,7 +2938,21 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         val read = AttributeSet(
           ranks.flatMap(r => r.by ++ r.orders ++ r.shown ++ r.guards).flatMap(_.references)
         )
-        val columns = input.output.filter(read.contains)
+        val columns     = input.output.filter(read.contains)
+        lazy val bytes  = ShuffleSizing.inputBytes(input)
+        lazy val search = if (bytes > 0) searchedBytes(name) else BigInt(0)
+        lazy val lookup = bytes > 0 && search >= (bytes * 4).max(broadcastBudget)
+        // Reading both versions costs about as much as reading such changes, however large the searched input is.
+        lazy val rewritten = search >= broadcastBudget && bytes > 0 &&
+          ShuffleSizing.inputBytes(rawChanges(name)().queryExecution.analyzed) * 2 >= bytes
+        // Both versions of the input in place of its changes.
+        def versions(reason: String): LogicalPlan = {
+          profile.appendStep("window_lookup_versions", s"input=$name;reason=$reason", 0L)
+          val now = Seq(held, change).map(c => Alias(Literal(1L), c.name)(exprId = c.exprId))
+          val was = columns.map(c => Alias(c, c.name)()) ++
+            Seq(held -> 0L, change -> -1L).map { case (c, n) => Alias(Literal(n), c.name)() }
+          Union(Seq(Project(columns ++ now, input), Project(was, snapshot(input, old = true))))
+        }
         def counted(rows: DataFrame, step: String, forKeys: Boolean = false) = {
           val staged = stage(rows, step, forKeys = forKeys).rows.queryExecution.analyzed
           Project(
@@ -2924,15 +2961,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           )
         }
         if (
-          broadcastBudget <= 0L || ranks.size < 2 || !rawChanges.contains(name) || feed(name).isEmpty ||
-          input.output.exists(_.name.equalsIgnoreCase("_change_type"))
+          broadcastBudget <= 0L || ranks.isEmpty || !rawChanges.contains(name) || feed(name).isEmpty ||
+          input.output.exists(_.name.equalsIgnoreCase("_change_type")) ||
+          (ranks.size < 2 && !lookup && !rewritten)
         ) None
+        else if (rewritten) Some(versions("mostly_changed"))
         else {
           val fields = columns.map(c => col(DistinctPresence.quote(c.name)))
           val net = rawChanges(name)()
             .groupBy(fields: _*)
             .agg(sum(NetProjection.changeWeight).as(change.name))
-            .where(col(change.name) =!= 0)
+            .where(col(change.name) =!= 0 || lit(ranks.exists(_.hidden)))
             .select(fields ++ Seq(lit(0L), col(change.name)): _*)
           val changes = counted(net, "window_input_changes", forKeys = true)
           // The rows of every changed account hold those of every changed (account, household).
@@ -2951,7 +2990,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             .filterNot(_.keys.maxRows.contains(0L))
           // Without a broadcast the read would shuffle the whole input once for each partitioning.
           val sizes = domains.map(d => BroadcastBoundedSides.bound(d.keys))
-          if (!sizes.forall(_.exists(_ <= broadcastBudget))) {
+          if (!sizes.forall(_.exists(_ <= broadcastBudget)) && lookup) Some(versions("many_keys"))
+          else if (!sizes.forall(_.exists(_ <= broadcastBudget))) {
             profile.appendStep(
               "window_touched_rows_skipped",
               s"key_bytes=${sizes.map(_.fold("unknown")(_.toString)).mkString(",")};broadcast_budget=$broadcastBudget",
@@ -2974,14 +3014,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     // Nothing above ROW_NUMBER() = 1 can tell two versions of a partition apart whose first rows show the same values.
     // The previous rows are the current ones less the net change. A partition is unchanged only if every tied first
-    // row of both versions shows one and the same tuple, so that the choice between them does not matter either.
+    // row of both versions shows one and the same tuple, so that the choice between them does not matter either. A
+    // change of a hidden order term leaves no net change, so only that tuple can tell there.
     private def movedFirstRows(w: Window, owners: Terms): Option[LogicalPlan] =
       for {
         first  <- firstRows(w, owners)
         counts <- touched(first.name)
       } yield {
         import org.apache.spark.sql.expressions.{Window => Over}
-        import org.apache.spark.sql.functions.{col, dense_rank, lit, struct, sum, when}
+        import org.apache.spark.sql.functions.{coalesce, col, dense_rank, lit, struct, sum, when}
         val fields                       = first.by ++ first.orders.map(_.child) ++ first.shown
         val data                         = rows(project(first.of(counts), fields ++ Seq(held, change)))
         val columns                      = data.columns.toSeq.map(col)
@@ -3020,7 +3061,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             // An added row that the input does not hold: the two reads disagree on its bytes.
             max(now < net).as("unmatched")
           )
-          .where("touched AND (unmatched OR NOT coalesce(same, false))")
+          .where((col("touched") || lit(first.hidden)) && (col("unmatched") || !coalesce(col("same"), lit(false))))
           .select(by.take(owners.size): _*)
         share(changed.queryExecution.analyzed)
       }
