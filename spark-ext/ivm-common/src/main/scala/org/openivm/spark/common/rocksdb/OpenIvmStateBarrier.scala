@@ -105,9 +105,13 @@ private[openivm] object OpenIvmStateBarrier {
           case (store, generation) if generation > since => store
         }.toSet
         val changedActive = active.intersect(completed)
+        // A full recompute journals how to undo it before it starts. A command that reads that view refuses while the
+        // journal is there, so a finished command depends only on the rest of the metadata, which a listing returned.
+        def unchanged(committed: Option[MvMetadata], observed: Option[MvMetadata]): Boolean =
+          committed == observed || committed == observed.map(_.withoutWriteJournal)
         val changedReads = completedMetadata.iterator.collect {
           case ((store, observed), generation)
-              if generation > since && active(store) && !metadata.get(store).contains(observed) =>
+              if generation > since && active(store) && !metadata.get(store).exists(unchanged(_, observed)) =>
             store
         }.toSet
         if (since < footprintFloor) Left(s"footprint_floor_advanced:$footprintFloor")

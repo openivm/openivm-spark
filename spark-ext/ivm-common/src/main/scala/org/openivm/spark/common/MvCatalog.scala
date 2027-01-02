@@ -62,6 +62,12 @@ final case class MvMetadata(
   def refreshPolicy: RefreshPolicy =
     properties.get(MvMetadata.RefreshPolicyKey).map(RefreshPolicy.fromSql).getOrElse(RefreshPolicy.Auto)
 
+  /** This metadata as it was before an in-flight full recompute or source-version advance journaled how to undo it. */
+  private[common] def withoutWriteJournal: MvMetadata =
+    copy(properties =
+      properties -- Seq(MvMetadata.SourceVersionAdvancePreMvVersionKey, MvMetadata.SourceVersionAdvanceCascadePathKey)
+    )
+
   // Both catalog backends key rows and state shards by db.table. The approved target also includes its catalog.
   private[common] def restoreInputCatalog: MvMetadata =
     properties.get(MvMetadata.InputCatalogKey) match {
