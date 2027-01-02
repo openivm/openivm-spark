@@ -6,6 +6,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions.PredicateHelper
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
@@ -26,6 +27,7 @@ import org.apache.spark.sql.delta.util.DeltaFileOperations
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.functions.{array, col, count, explode, lit}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.SnapshotFacts
 
@@ -301,10 +303,17 @@ private[commands] object LocatedReplace extends PredicateHelper {
                 changes.unionByName(kept.withColumn(kind, lit(null).cast("string")))
               )
             }
-          // One writer for each partition of the table, or every writer would add a file to each.
-          val parts = head.metadata.partitionColumns.map(c => output.col(DistinctPresence.quote(c)))
+          // One writer for each partition of the table, or every writer would add a file to each. Adaptive execution
+          // divides a partition too large for one.
+          val parts = head.metadata.partitionColumns
           val written =
-            txn.writeFiles(if (parts.isEmpty) output.coalesce(writers) else output.repartition(writers, parts: _*))
+            if (parts.isEmpty) txn.writeFiles(output.coalesce(writers))
+            else if (!conf.adaptiveExecutionEnabled)
+              txn.writeFiles(output.repartition(writers, parts.map(c => output.col(DistinctPresence.quote(c))): _*))
+            else
+              MvCommandHelper.withSessionConf(spark, Map(SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false")) {
+                txn.writeFiles(output.hint("rebalance", writers +: parts.map(c => UnresolvedAttribute(Seq(c))): _*))
+              }
           val data = written.collect { case f: AddFile => f }
           if (!vectors) {
             require(data.forall(_.numLogicalRecords.nonEmpty), "Missing row counts for rewritten window files")

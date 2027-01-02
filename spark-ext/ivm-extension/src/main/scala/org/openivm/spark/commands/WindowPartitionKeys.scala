@@ -4169,12 +4169,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     // Use every lossless field from both images. Floating payloads stay in the
     // matching slice so DISTINCT can see every current owner of each tuple.
-    private def distinctUnion(target: StructType, partitions: Set[String]): (DataFrame, DataFrame) = {
+    private def distinctUnion(target: StructType, head: Option[Snapshot]): (DataFrame, DataFrame) = {
       validate(root, root.outputSet)
       // Delta stores an empty partition value as NULL.
+      val texts = head.fold(Set.empty[String])(NetProjection.textPartitions)
       def stored(plan: LogicalPlan) =
         NetProjection
-          .storedPartitions(rows(AppendOnlyProjection.groupsAsDistinct(plan)), partitions)
+          .storedPartitions(rows(AppendOnlyProjection.groupsAsDistinct(plan)), texts)
           .queryExecution
           .analyzed
       // Equal input rows are shown once and different ones each, also where they show the same. So the keys select
@@ -4187,7 +4188,22 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         case a: SubqueryAlias => a.copy(child = owned(a.child, terms, filters, keys))
         case Distinct(child) =>
           val input = AppendOnlyProjection.belowDistinct(child)
-          Distinct(Domain(terms, keys).restrict(filters.reduceOption(And(_, _)).fold(input)(Filter(_, input))))
+          // A view of one split is read sooner than its keys are bounded.
+          val layout = head
+            .filter(SnapshotFacts.bytes(_) > spark.sessionState.conf.filesMaxPartitionBytes)
+            .toSeq
+            .flatMap(_.metadata.partitionColumns ++ clustered)
+          // A partition is often computed from a time the view shows too, such as its day. Unlike the partition, that
+          // time also bounds the files of the inputs.
+          val read   = terms.map(_.transformUp { case c: Cast if c.child.dataType == c.dataType => c.child })
+          val placed = keys.output.zip(read).filter { case (k, _) => layout.contains(k.name) }
+          val from   = AttributeSet(placed.flatMap(_._2.references))
+          val near =
+            placed.map(_._1) ++ keys.output.zip(read).collect { case (k, a: Attribute) if from.contains(a) => k }
+          Distinct(
+            Domain(read, keys, bounds = bound(keys, near.map(_.name)))
+              .restrict(filters.reduceOption(And(_, _)).fold(input)(Filter(_, input)))
+          )
         case _ => throw new Unproven("Missing DISTINCT projection")
       }
       val images = AppendOnlyProjection
@@ -4391,9 +4407,24 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // otherwise (see untraced).
     var pickedOwners = false
 
-    // The bounds of the owners' keys in the columns the view is clustered by.
+    // The bounds of the owners' keys in the columns the view is laid out by.
     private var bounded: Seq[KeyBound] = Nil
     def keyBounds: Seq[KeyBound]       = bounded
+
+    /** Bounds `keys` in those of `columns` they hold, by the position of each. */
+    private def bound(keys: LogicalPlan, columns: Seq[String]): Map[Int, KeyBound] = {
+      bounded = if (columns.isEmpty || dry) Nil else KeyBound.of(rows(keys), columns)
+      if (bounded.nonEmpty)
+        profile.appendStep(
+          s"${kind}_key_bounds",
+          s"columns=${bounded.size};ranges=${bounded.map(_.ranges.size).sum}",
+          0L
+        )
+      val resolve = spark.sessionState.conf.resolver
+      keys.output.indices.flatMap { i =>
+        bounded.find(b => resolve(b.column, keys.output(i).name)).map(i -> _)
+      }.toMap
+    }
 
     // The columns a repair compares and writes rows by, known before any of its keys is.
     var writeKeys: Seq[String]             = Nil
@@ -4513,18 +4544,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         case other => other
       }
       val keys = share(rows(unique).toDF(readFields.map(_.name): _*).distinct().queryExecution.analyzed)
-      bounded = if (clustered.isEmpty || dry) Nil else KeyBound.of(rows(keys), clustered)
-      if (bounded.nonEmpty)
-        profile.appendStep(
-          s"${kind}_key_bounds",
-          s"columns=${bounded.size};ranges=${bounded.map(_.ranges.size).sum}",
-          0L
-        )
-      val resolve = spark.sessionState.conf.resolver
-      val at = keys.output.indices.flatMap { i =>
-        bounded.find(b => resolve(b.column, keys.output(i).name)).map(i -> _)
-      }.toMap
-      probe(readFields, keys).copy(bounds = at) -> writeKeys
+      probe(readFields, keys).copy(bounds = bound(keys, clustered)) -> writeKeys
     }
 
     def lookupRows(target: StructType): Slice = {
@@ -4722,11 +4742,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         target: StructType,
         leading: Option[String],
         emptyOrdinal: => Boolean = false,
-        partitions: Set[String] = Set.empty
+        head: Option[Snapshot] = None
     ): Slice = {
       def sameKey(pair: (DataFrame, DataFrame)): Slice = Slice(pair._1, pair._2, pair._1.columns.toSeq)
       if (refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union]))
-        return sameKey(distinctUnion(target, partitions))
+        return sameKey(distinctUnion(target, head))
       val scope =
         if (refreshType == RefreshTypeCode.WindowPartition && leading.isEmpty)
           PrivateOrdinal.analyze(root, n => Option(sources.get(n)), stableInput)
@@ -5446,7 +5466,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           table.schema,
           leadingOwner(ordinal, groupedOwner),
           emptyOrdinal,
-          NetProjection.textPartitions(head)
+          Some(head)
         )
       }
       profile.appendStep(
@@ -5465,7 +5485,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       // The stored rows of the owners hold their keys' values, so a view ordered by a key column reads only the files
       // that can hold them.
-      val candidates = (if (traced.isEmpty || !PublishedTable.orderedBacking(meta)) Nil else planner.keyBounds)
+      val ordered = PublishedTable.orderedBacking(meta) || planner.keyedByRow
+      val candidates = (if (traced.isEmpty || !ordered) Nil else planner.keyBounds)
         .map(b => b.sql(DistinctPresence.quote(b.column)))
         .reduceOption((a, b) => s"$a AND $b")
         .fold(stored)(p => LocatedReplace.read(spark, meta.location, head, Some(p)))

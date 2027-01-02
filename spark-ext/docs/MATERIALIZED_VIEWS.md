@@ -896,6 +896,13 @@ by position where the view has deletion vectors, partitioned or not. A view
 that is the `UNION` itself, or that shows a `FLOAT` or `DOUBLE` column, still
 replaces every row that shares a changed row's first column.
 
+Such a view is often partitioned by a value computed from a time it shows, as in
+`DATE_FORMAT(observed_at, 'yyyyMMdd') AS day`. Once it is larger than one split
+(`spark.sql.files.maxPartitionBytes`), its refresh reads only the files of the
+view and of its inputs that can hold the changed rows' times, by the minimum
+and maximum that Delta keeps for each file. A view clustered by such a time is
+read the same way.
+
 For a `SIMPLE_PROJECTION` over a `LEFT JOIN`, the first right-hand match
 withdraws a NULL-extended row even if the compiler's key probe contains only
 inserts. Spark resolves the optional inputs from the analyzed query, including
