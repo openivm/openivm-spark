@@ -10,6 +10,7 @@ import org.scalatest.matchers.should.Matchers
 import java.io.File
 import java.nio.file.{Files, Path}
 import java.util.UUID
+import java.util.concurrent.{Callable, ConcurrentLinkedQueue, CyclicBarrier, Executors, TimeUnit}
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
 
@@ -232,6 +233,41 @@ class OpenIvmStateIsolationSpec extends AnyFunSpec with BeforeAndAfterEach with 
       owner.start()
       try read(30000L) shouldBe Some(Some("kept"))
       finally owner.join()
+    }
+
+    it("opens each closed store once however many threads read it cold, and again only after a failed read") {
+      val spark  = registrySpark("registry-cold-readers")
+      val stores = (1 to 4).map(i => OpenIvmStatePaths.perMvDbPath(spark, s"db.cold$i"))
+      stores.foreach { store =>
+        put(OpenIvmRocksDBRegistry.getOrOpen(spark, store, Seq("meta")), "meta", Key, store)
+        OpenIvmRocksDBRegistry.close(store)
+      }
+      val opens   = new ConcurrentLinkedQueue[String]()
+      val start   = new CyclicBarrier(8)
+      val threads = Executors.newFixedThreadPool(8)
+      OpenIvmRocksDB.beforeSnapshotOpenHookForTesting = store => {
+        opens.add(store)
+        Thread.sleep(50L)
+        if (opens.size == 1) throw new RocksDBException("first read failed")
+      }
+      try {
+        val reads = (1 to 8).map { _ =>
+          val read: Callable[Seq[String]] = () => {
+            start.await(30, TimeUnit.SECONDS)
+            stores.map { store =>
+              OpenIvmRocksDBRegistry
+                .read(spark, store, Set("meta"), Some("cold"))(r => RocksDBCodec.fromUtf8(r.get("meta", Key).get))
+                .get
+            }
+          }
+          threads.submit(read)
+        }
+        reads.foreach(_.get(60, TimeUnit.SECONDS) shouldBe stores)
+        opens.size shouldBe stores.size + 1
+      } finally {
+        OpenIvmRocksDB.beforeSnapshotOpenHookForTesting = (_ => ())
+        threads.shutdownNow()
+      }
     }
 
     it("reads again when an SST its MANIFEST names disappears before the snapshot opens") {
