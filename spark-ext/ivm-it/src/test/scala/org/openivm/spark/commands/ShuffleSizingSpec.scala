@@ -64,7 +64,7 @@ class ShuffleSizingSpec extends IvmParitySpecBase("shuffle-sizing") with CdfMode
       "CREATE TABLE shs_events USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS " +
         "SELECT id % 10000 AS k, id AS seq, sha2(CAST(id AS STRING), 256) AS v FROM range(100000)"
     )
-    val query = "SELECT k, seq, v FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY seq DESC) AS rn " +
+    val query = "SELECT k, seq, v FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY seq DESC, v DESC) AS rn " +
       "FROM shs_events) r WHERE rn = 1"
     def create(view: String): Int = {
       val before = spark.sessionState.conf.numShufflePartitions
