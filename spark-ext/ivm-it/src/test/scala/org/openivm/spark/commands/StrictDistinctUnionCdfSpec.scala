@@ -294,7 +294,7 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
     // A rowid alias keeps the public initial load rather than hidden floating-point sign counts.
     val body = """WITH u AS (SELECT * FROM sdu_first_mv UNION ALL SELECT * FROM sdu_second_mv),
                  |d AS (SELECT DISTINCT code AS rowid,CAST(n AS FLOAT) AS f,CAST(n AS DOUBLE) AS amount FROM u)
-                 |SELECT * FROM d""".stripMargin
+                 |SELECT rowid AS code, f, amount FROM d""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
     def change(dml: String): Unit = {
       sql(dml)
@@ -309,6 +309,33 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
     mvDataVersion(view) shouldBe version
     change("DELETE FROM sdu_second_mv_raw WHERE n=2")
     guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+  }
+
+  it("maintains FLOAT and DOUBLE DISTINCT UNION counts behind a public rowid alias") {
+    restartSpark(extraSparkConf + ("spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"))
+    Seq("sdu_rowid_left", "sdu_rowid_right").foreach { t =>
+      sql(s"CREATE TABLE ${t}_raw (code STRING, n DOUBLE) USING DELTA")
+      sql(s"INSERT INTO ${t}_raw VALUES (NULL,CAST('-0.0' AS DOUBLE)),(NULL,CAST('NaN' AS DOUBLE)),('$t',9)")
+      sql(s"CREATE MATERIALIZED VIEW $t $strict AS SELECT * FROM ${t}_raw")
+    }
+    val view = "sdu_rowid_amounts"
+    val body =
+      """WITH u AS (SELECT * FROM sdu_rowid_left UNION ALL SELECT * FROM sdu_rowid_right)
+        |, d AS (SELECT DISTINCT code AS rowid, CAST(n AS FLOAT) AS f, CAST(n AS DOUBLE) AS amount FROM u)
+        |SELECT * FROM d""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    assertMvCorrect(view, body)
+    def change(dml: String): String = {
+      sql(dml)
+      refreshMv("sdu_rowid_right")
+      val reason = guarded(view).getAs[String]("reason")
+      assertMvCorrect(view, body)
+      reason
+    }
+    change("UPDATE sdu_rowid_right_raw SET n=2 WHERE n=0") shouldBe "union_group_keys"
+    change("INSERT INTO sdu_rowid_right_raw VALUES (NULL,CAST('-0.0' AS DOUBLE))")
+    change("DELETE FROM sdu_rowid_right_raw WHERE isnan(n)")
+    change("DELETE FROM sdu_rowid_right_raw WHERE n=2")
   }
 
   for (position <- Seq("projection", "filter")) {
