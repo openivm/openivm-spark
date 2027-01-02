@@ -856,6 +856,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       key.nonEmpty && !meta.properties.contains(MvColumnContract.VerifiedUniqueKey)
     }
     observed.orElse(Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten).flatMap { meta =>
+      MaterializedViewLifecycle.requireFeatureLevel(meta)
       // Check the definition first so this analysis can reuse the current statement's body plan.
       lazy val recordedQuery =
         meta.properties.get(RestatementSettingsKey).map(_ => StatementSnapshots.analyzed(spark, cmd.originalQueryText))

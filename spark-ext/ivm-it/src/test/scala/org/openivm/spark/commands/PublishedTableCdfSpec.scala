@@ -31,6 +31,49 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
   private def adopt(name: String, table: String, query: String): String =
     publish(name, table, query, s",'openivm.publish.takeover'='${guard(table)}'")
 
+  it("checks the stored feature level before CREATE, REFRESH or publication, but permits DROP") {
+    val src = "pub_feature_src"
+    val mv  = "pub_feature_mv"
+    val out = "pub_feature_out"
+    val key = MaterializedViewLifecycle.FeatureLevelKey
+    val supported = MaterializedViewLifecycle.FeatureLevel
+    sql(s"CREATE TABLE $src(k INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1)")
+    sql(s"CREATE TABLE $out USING DELTA AS SELECT k FROM $src")
+    val body = s"SELECT k FROM $src"
+    val ddl  = adopt(mv, out, body)
+    val cine = ddl.replace("CREATE MATERIALIZED VIEW", "CREATE MATERIALIZED VIEW IF NOT EXISTS")
+    sql(ddl)
+    meta(mv).properties(key) shouldBe supported.toString
+    sql(s"INSERT INTO $src VALUES (2)")
+    refreshMv(mv)
+    meta(mv).properties(key) shouldBe supported.toString
+    assertMvCorrect(out, body)
+
+    val recorded = meta(mv)
+    MvCatalog.updateProperties(spark, recorded.name, recorded.properties - key)
+    sql(cine).head().getAs[String]("outcome") shouldBe "create_already_exists"
+    sql(s"INSERT INTO $src VALUES (3)")
+    refreshMv(mv)
+    assertMvCorrect(out, body)
+
+    val newer = meta(mv)
+    MvCatalog.updateProperties(spark, newer.name, newer.properties + (key -> (supported + 1).toString))
+    val before = (meta(mv), mvDataVersion(mv), head(out).version)
+    sql(s"INSERT INTO $src VALUES (4)")
+    def refuse(action: => Any): Unit = {
+      val error = intercept[IllegalStateException](action)
+      error.getMessage should include(s"requires OpenIVM feature level ${supported + 1}")
+      error.getMessage should include("Use the newer OpenIVM JAR, or DROP and CREATE")
+      (meta(mv), mvDataVersion(mv), head(out).version) shouldBe before
+    }
+    refuse(sql(cine).collect())
+    refuse(refreshMv(mv))
+    refuse(PublishedTable.publish(spark, newer.name, None, "future-feature-level", rebuild = false))
+    sql(s"DROP MATERIALIZED VIEW $mv")
+    MvCatalog.lookupReadOnly(spark, newer.name) shouldBe None
+  }
+
   Seq("append", "copy", "dv").foreach { layout =>
     it(s"#829 proves $layout publication and downstream readers across VACUUM") {
       val input  = s"pub829_${layout}_src"

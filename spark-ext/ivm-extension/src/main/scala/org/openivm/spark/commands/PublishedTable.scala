@@ -481,6 +481,7 @@ private[commands] object PublishedTable {
       .orElse(MvCatalog.lookupForRelation(spark, name))
       .filter(_.properties.contains(Table))
       .getOrElse(throw new IllegalStateException(s"Missing publisher registration for $name"))
+    MaterializedViewLifecycle.requireFeatureLevel(found)
     if (FeatureGate.stateSyncAsyncEnabled(spark)) OpenIvmStateSync.backupNow(spark)
     RefreshMutex.withLocks(mvLockKeys(spark, name, Some(found))) {
       var meta = MvCatalog
