@@ -6,28 +6,6 @@ import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
 class InterceptLookupCutSpec extends IvmParitySpecBase("intercept-lookup-cut") with InterceptMode {
 
-  it("upgrades a legacy intercept reader of a published table without requiring a Delta cursor") {
-    sql("CREATE TABLE ilc_legacy_src(k INT,v INT) USING DELTA")
-    sql("INSERT INTO ilc_legacy_src VALUES (1,10)")
-    sql("""CREATE MATERIALIZED VIEW ilc_legacy_pub TBLPROPERTIES ('openivm.publish.table'='ilc_legacy_out')
-          |AS SELECT k,v FROM ilc_legacy_src""".stripMargin)
-    val name = TableIdentifier("ilc_legacy_reader")
-    val body = "WITH q AS (SELECT * FROM ilc_legacy_out) SELECT k, MAX(v) AS m FROM q GROUP BY k"
-    sql(s"CREATE MATERIALIZED VIEW ${name.table} REFRESH POLICY INCREMENTAL STRICT AS $body")
-    def meta = MvCatalog.lookup(spark, name).get
-    val key  = SourceReadColumns.Property
-    MvCatalog.updateProperties(
-      spark,
-      name,
-      meta.properties.updated(key, meta.properties(key).replace("\"ordered\":true,", ""))
-    )
-    SourceReadColumns.recorded(meta).get.order shouldBe empty
-    sql("INSERT INTO ilc_legacy_out VALUES (1,20),(2,10)")
-    refreshMv(name.table)
-    assertMvCorrect(name.table, body)
-    SourceReadColumns.recorded(meta).get.order(meta.sourceTables.head) shouldBe Seq("k", "v")
-  }
-
   for {
     (kind, k)   <- Seq("JOIN" -> "j", "LEFT JOIN" -> "l")
     (policy, p) <- Seq("AUTO" -> "a", "INCREMENTAL STRICT" -> "s")

@@ -635,7 +635,7 @@ object DeltaCommitClassifier {
             if (
               !(schemaOnly && next.schema != before.schema && ordinaryWrite(actions) &&
                 DeltaSourceChanges.publicationTakeover(m, v) &&
-                before.schema.forall(f => next.schema.find(_.name == f.name).contains(f)) &&
+                next.schema.fields.filter(f => old(f.name)).sameElements(before.schema.fields) &&
                 next.schema.forall(f => old(f.name) || f.nullable) &&
                 (!hasDataChangeRemove(actions) || actions.exists(_.isInstanceOf[AddCDCFile])))
             ) return Replace

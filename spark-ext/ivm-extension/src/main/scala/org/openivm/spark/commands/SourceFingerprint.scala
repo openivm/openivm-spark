@@ -1,43 +1,15 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.AliasIdentifier
-import org.apache.spark.sql.catalyst.analysis.{
-  CTESubstitution,
-  EliminateSubqueryAliases,
-  RelationTimeTravel,
-  Star,
-  UnresolvedRelation,
-  UnresolvedSubqueryColumnAliases
-}
-import org.apache.spark.sql.catalyst.expressions.AttributeReference
-import org.apache.spark.sql.catalyst.optimizer.{CollapseProject, InlineCTE, PushDownPredicates}
-import org.apache.spark.sql.catalyst.plans.NaturalJoin
-import org.apache.spark.sql.catalyst.plans.logical.{
-  Aggregate,
-  Except,
-  Filter,
-  Intersect,
-  Join,
-  LocalRelation,
-  LogicalPlan,
-  Project,
-  SubqueryAlias,
-  Union,
-  UnresolvedWith
-}
-import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common.{
-  BatchVerdict,
   ChangeWatermark,
-  DeltaCommitClassifier,
   DeltaHistoryCompat,
   DeltaTableVersion,
   MvCatalog,
   MvMetadata,
   MvProjectionSource,
-  SourceColumns,
   StatementSnapshots
 }
 
@@ -173,13 +145,11 @@ private[commands] object SourceFingerprint {
           val gained = schemas.exists { case (source, schema) =>
             !schema.fieldNames.toSet.subsetOf(columns.columns.getOrElse(source, Set.empty))
           }
-          val widened = if (gained) widening(columns, now) else None
-          widened.getOrElse {
-            val properties =
-              if (gained || columns.order.keySet != read.keySet) SourceReadColumns.properties(read, schemas)
-              else Map.empty[String, String]
-            Current(fingerprint, properties, read)
-          }
+          if (!gained) Current(fingerprint, Map.empty, read)
+          else
+            widening(columns, now).getOrElse(
+              Current(fingerprint, SourceReadColumns.properties(columns.read, schemas), read)
+            )
       }
   }
 
@@ -206,203 +176,6 @@ private[commands] object SourceFingerprint {
           read
         )
       )
-
-  private def bindsByName(spark: SparkSession, meta: MvMetadata): Boolean = Try {
-    def projecting(plan: LogicalPlan): Boolean = plan match {
-      case _: Project | _: Aggregate       => true
-      case node if node.children.size == 1 => projecting(node.children.head)
-      case _                               => false
-    }
-    val query = spark.sessionState.sqlParser.parseQuery(meta.querySql)
-    projecting(query) && !query
-      .collectWithSubqueries {
-        case _: Union | _: Except | _: Intersect | _: UnresolvedSubqueryColumnAliases | _: UnresolvedWith => true
-        case j: Join if j.joinType.isInstanceOf[NaturalJoin]                                              => true
-        case node => node.expressions.exists(_.exists(_.isInstanceOf[Star]))
-      }
-      .contains(true)
-  }.getOrElse(false)
-
-  // Both layouts project by name from identical slots. Collapse forwarding projections after analysis,
-  // never run the full optimizer: it would reduce both empty stand-ins to an empty result.
-  private def sameBinding(
-      spark: SparkSession,
-      meta: MvMetadata,
-      schemas: Map[String, StructType],
-      cursors: Map[String, Long],
-      ends: Map[String, Snapshot],
-      previous: Map[String, StructType]
-  ): Boolean = Try {
-    val parser = spark.sessionState.sqlParser
-    // Fabric can report an internal database instead of the multipart name in the SQL.
-    val parsed = CTESubstitution(parser.parsePlan(meta.querySql))
-    val sources = parsed
-      .collectWithSubqueries { case r: UnresolvedRelation => r.multipartIdentifier }
-      .distinct
-      .map { parts =>
-        val ref     = parts.map(n => "`" + n.replace("`", "``") + "`").mkString(".")
-        val log     = DeltaTableVersion.registeredDeltaLogOption(spark, ref)
-        val matches = ends.collect { case (source, end) if log.exists(_.dataPath == end.deltaLog.dataPath) => source }
-        // Multiple registrations of one table must describe the same cut and both layouts.
-        if (matches.size > 1) {
-          val evidence = matches.map { source =>
-            val end     = ends(source)
-            val current = schemas(source)
-            (end.metadata.id, cursors(source), end.version, previous.getOrElse(source, current), current)
-          }
-          require(evidence.toSet.size == 1)
-        }
-        parts -> matches
-      }
-      .toMap
-    require(previous.keySet.subsetOf(sources.values.flatten.toSet))
-
-    // Project and Aggregate consume attributes by ID. Strip forwarding columns only below these
-    // consumers, never across a set operation, DISTINCT or the query's positional output.
-    def inputs(plan: LogicalPlan): LogicalPlan = plan match {
-      case Project(columns, child) if columns.forall(_.isInstanceOf[AttributeReference]) => inputs(child)
-      case filter: Filter                                                                => filter.mapChildren(inputs)
-      case join: Join                                                                    => join.mapChildren(inputs)
-      case _                                                                             => plan
-    }
-    def bind(layout: Map[String, StructType]): LogicalPlan = {
-      val plan = parsed.transformUpWithSubqueries {
-        case _: RelationTimeTravel => throw new IllegalArgumentException("Time travel input")
-        case r: UnresolvedRelation if sources(r.multipartIdentifier).nonEmpty =>
-          require(r.options.isEmpty && !r.isStreaming)
-          val name   = r.multipartIdentifier
-          val source = sources(name).head
-          val schema = layout.getOrElse(source, schemas(source))
-          val fields = (schemas(source).toSeq ++ previous.get(source).toSeq.flatMap(_.toSeq)).groupBy(_.name)
-          val slots = fields.toSeq.sortBy(_._1).map { case (column, variants) =>
-            require(variants.forall(_.dataType == variants.head.dataType))
-            AttributeReference(column, variants.head.dataType)()
-          }
-          val byName   = slots.map(a => a.name -> a).toMap
-          val relation = Project(schema.toSeq.map(f => byName(f.name)), LocalRelation(slots))
-          SubqueryAlias(AliasIdentifier(name.last, name.dropRight(1)), relation)
-      }
-      val analyzed = spark.sessionState.executePlan(plan).analyzed
-      val inlined  = EliminateSubqueryAliases(InlineCTE(alwaysInline = true)(analyzed))
-      CollapseProject(PushDownPredicates(inlined)).transformUpWithSubqueries {
-        case p: Project   => p.mapChildren(inputs)
-        case a: Aggregate => a.mapChildren(inputs)
-      }
-    }
-    val before = bind(previous)
-    val after  = bind(Map.empty)
-    before.schema == after.schema && before.sameResult(after)
-  }.getOrElse(false)
-
-  // A later UNSET can hide a takeover. Inspect only the pending interval, not its possibly expired baseline.
-  def publicationInCut(end: Snapshot, start: Long, order: Option[Seq[String]]): Boolean = {
-    if (end.metadata.configuration.contains(PublishedTable.Receipt)) return true
-    if (start >= end.version || order.exists(_.sameElements(end.schema.fieldNames))) return false
-    val commits = end.deltaLog.getChanges(start + 1L, failOnDataLoss = true)
-    var version = start
-    while (version < end.version) {
-      if (!commits.hasNext) return true
-      val (next, actions) = commits.next()
-      if (
-        next != version + 1L || actions.exists {
-          case m: org.apache.spark.sql.delta.actions.Metadata => m.configuration.contains(PublishedTable.Receipt)
-          case _                                              => false
-        }
-      ) return true
-      version = next
-    }
-    false
-  }
-
-  // A positional alias can move to an unread column even when the projected fingerprint is identical.
-  def requirePublicationOrder(
-      spark: SparkSession,
-      meta: MvMetadata,
-      schemas: Map[String, StructType],
-      cursors: Map[String, Long],
-      ends: Map[String, Snapshot],
-      orders: Map[String, Seq[String]]
-  ): Unit = {
-    if (bindsByName(spark, meta)) return
-    val changed = ends.flatMap { case (source, end) =>
-      val cursor = cursors.get(source)
-      val order  = orders.get(source)
-      if (
-        !order.exists(_.sameElements(end.schema.fieldNames)) &&
-        cursor.fold(order.nonEmpty && end.metadata.configuration.contains(PublishedTable.Receipt))(start =>
-          start < end.version && publicationInCut(end, start, order)
-        )
-      ) {
-        val was = cursor.flatMap(start => DeltaCommitClassifier.stateAt(end.deltaLog, start, end)).map(_.schema)
-        if (!was.exists(_.fieldNames.sameElements(end.schema.fieldNames))) Some(source -> was) else None
-      } else None
-    }
-    if (
-      changed.nonEmpty && (changed.values.exists(_.isEmpty) ||
-        !sameBinding(spark, meta, schemas, cursors, ends, changed.collect { case (name, Some(was)) => name -> was }))
-    ) {
-      val (source, schema) = changed.head
-      val previous         = schema.map(_.fieldNames)
-      val end              = ends(source)
-      throw new org.apache.spark.sql.AnalysisException(
-        "INCOMPATIBLE_VIEW_SCHEMA_CHANGE",
-        Map(
-          "viewName"    -> MvCommandHelper.sqlIdent(meta.name),
-          "colName"     -> source,
-          "expectedNum" -> previous.fold("unknown")(_.mkString("[", ", ", "]")),
-          "actualCols"  -> end.schema.fieldNames.mkString("[", ", ", "]"),
-          "suggestion"  -> "Recreate the materialized view to bind the new source column order"
-        )
-      )
-    }
-  }
-
-  def publicationOrderMatches(
-      spark: SparkSession,
-      meta: MvMetadata,
-      schemas: Map[String, StructType],
-      identities: Map[String, String],
-      read: Map[String, Set[String]],
-      cursors: Map[String, Long],
-      ends: Map[String, Snapshot]
-  ): Boolean = Try {
-    if (!bindsByName(spark, meta)) {
-      val layouts = ends.flatMap { case (source, end) =>
-        cursors
-          .get(source)
-          .filter(_ < end.version)
-          .map(start => source -> StatementSnapshots.at(end.deltaLog, start).schema)
-      }
-      require(
-        layouts.nonEmpty && sameBinding(spark, meta, schemas, cursors, ends, layouts),
-        "Query may depend on source column order"
-      )
-    }
-    val previous = schemas.map { case (source, schema) =>
-      val compatible = for {
-        columns <- read.get(source)
-        end     <- ends.get(source)
-        start   <- cursors.get(source) if start < end.version
-        if CdfCreateSnapshots.trackedAtCreate(
-          meta.properties,
-          source,
-          end.deltaLog.dataPath.toString,
-          end.metadata.id,
-          start
-        )
-        was = SourceColumns.readOnly(StatementSnapshots.at(end.deltaLog, start).schema, Some(columns))
-        now = SourceColumns.readOnly(end.schema, Some(columns))
-        if !was.fieldNames.sameElements(now.fieldNames)
-        if was.fields.map(f => f.name -> f).toMap == now.fields.map(f => f.name -> f).toMap
-        if SourceColumns.withoutFieldMetadata(now) == SourceColumns.withoutFieldMetadata(
-          SourceColumns.readOnly(schema, Some(columns))
-        )
-        if DeltaCommitClassifier.checkedOverwrite(end, start) != BatchVerdict.Replace
-      } yield was
-      source -> compatible.getOrElse(schema)
-    }
-    MvCatalog.schemaFingerprint(previous, identities, read) == meta.sourceSchemaFingerprint
-  }.getOrElse(false)
 
   /** The first source the query now reads more columns of than `meta` recorded, e.g. `SELECT *` over a source that
     * gained a column. `analyzed` is the view's query analyzed now.

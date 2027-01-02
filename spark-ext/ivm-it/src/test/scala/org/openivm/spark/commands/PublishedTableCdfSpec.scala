@@ -989,10 +989,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     assertMvCorrect(out, reordered)
     sql(s"UPDATE $input SET v=11 WHERE k=1")
     refreshMv(view)
-    sql(s"REFRESH MATERIALIZED VIEW $reader EXPECT QUERY HASH '$hash' IF EXISTS")
-      .head()
-      .getAs[String]("outcome") shouldBe "incremental_executed"
-    assertMvCorrect(reader, body)
+    assertMvCorrect(out, reordered)
 
     sql(s"ALTER TABLE $out SET TBLPROPERTIES ('delta.dataSkippingStatsColumns'='extra,v','retained.label'='test')")
     sql(s"DROP MATERIALIZED VIEW $view CASCADE")

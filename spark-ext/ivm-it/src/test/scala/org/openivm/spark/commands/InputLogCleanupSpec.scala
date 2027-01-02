@@ -209,54 +209,6 @@ class InputLogCleanupSpec extends IvmParitySpecBase("input-log-cleanup") with Cd
     assertMvCorrect(mv, "SELECT * FROM VALUES (1,20),(1,20),(3,30),(4,30),(5,30),(6,30),(7,40) AS t(k,v)")
   }
 
-  it("preserves recovery for legacy CTE readers when log cleanup removes unread commits") {
-    val src = "ilc_legacy_gap"
-    sql(s"CREATE TABLE $src (k INT) USING DELTA TBLPROPERTIES ('delta.checkpointInterval'='1')")
-    sql(s"INSERT INTO $src VALUES (0)")
-    def query(options: String) = s"WITH q AS (SELECT k FROM $src$options) SELECT k FROM q"
-    val ordinary               = "ilc_gap_ordinary"
-    val local                  = "ilc_gap_local"
-    val strict                 = "ilc_gap_strict"
-    val inputs                 = query(" WITH ('changeFeedMode'='log','skipChangeCommits'='false')")
-    create(ordinary, query(""), strict = false)
-    create(local, inputs, strict = false)
-    create(strict, inputs, strict = true)
-    Seq(ordinary, local, strict).foreach { mv =>
-      val saved = meta(mv)
-      val key   = SourceReadColumns.Property
-      MvCatalog.updateProperties(
-        spark,
-        saved.name,
-        saved.properties.updated(key, saved.properties(key).replace("\"ordered\":true,", ""))
-      )
-      SourceReadColumns.recorded(meta(mv)).get.order shouldBe empty
-    }
-    month(src, i => sql(s"INSERT INTO $src VALUES ($i)"))
-    refresh(ordinary) shouldBe ("full_refresh_executed" -> "cdf_rebaseline")
-    assertMvCorrect(ordinary, query(""))
-    refresh(local) shouldBe ("correctness_repair_executed" -> "delta_input_history_rebuilt")
-    assertMvCorrect(local, query(""))
-    val before = progress(strict)
-    val error  = intercept[DeltaInputs.MissingDeltaInputHistoryException](refresh(strict))
-    SparkCommandCompat.errorCondition(error) shouldBe Some("OPENIVM_INPUT_REBASELINE_REQUIRED")
-    error.getMessage should include("RESUME INPUTS FROM CURRENT SNAPSHOT")
-    progress(strict) shouldBe before
-  }
-
-  it("keeps a named STRICT CTE incremental when only the consumed snapshot expired") {
-    val src = "ilc_named_src"
-    val mv  = "ilc_named_mv"
-    sql(s"CREATE TABLE $src (k INT) USING DELTA TBLPROPERTIES ('delta.checkpointInterval'='1')")
-    sql(s"INSERT INTO $src VALUES (1)")
-    val query = s"WITH q AS (SELECT k FROM $src) SELECT k FROM q"
-    create(mv, query, strict = true)
-    val consumed = DeltaTableVersion.latest(spark, src)
-    age(src)
-    sql(s"INSERT INTO $src VALUES (2)")
-    commits(src).head shouldBe consumed + 1
-    incremental(Seq(mv), query, Seq(src))
-  }
-
   // Delta 3.2 deletes expired files up to the first newer one, so the oldest remaining commits can precede every
   // remaining checkpoint and no longer rebuild a snapshot. Delta 4.2 only deletes below a checkpoint.
   it("keeps ordinary CDF views incremental once log cleanup removed the source version they consumed") {

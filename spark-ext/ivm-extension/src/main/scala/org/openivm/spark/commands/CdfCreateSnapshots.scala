@@ -409,7 +409,7 @@ private[spark] object CdfCreateSnapshots {
       observe: (org.apache.spark.sql.delta.actions.Metadata, Seq[org.apache.spark.sql.delta.actions.Action]) => Unit =
         (_, _) => ()
   ): Long = {
-    import org.apache.spark.sql.delta.actions.{Action, CommitInfo, Metadata, Protocol}
+    import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol}
     def verify(condition: Boolean, reason: => String): Unit =
       if (!condition) throw new UnverifiedHistory(reason + remedy)
     def commitRange = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
@@ -471,12 +471,11 @@ private[spark] object CdfCreateSnapshots {
         lazy val contract = DeltaSourceChanges.contractChanges(
           protocol,
           previous,
-          actions.collect { case info: CommitInfo => info } ++ changed.map {
+          changed.map {
             case m: Metadata if replaced && m.id != previous.id => m.copy(id = previous.id)
             case other                                          => other
           },
-          read,
-          v
+          read
         )
         verify(
           maintenance || changed.isEmpty || (keepContract && contract.isEmpty),

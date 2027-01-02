@@ -1691,15 +1691,7 @@ private[commands] object DeltaInputRefresh extends Logging {
       }
     })
     // A complete snapshot rebuild replaces the old baseline; other cuts still prove it.
-    val rebuiltInputs = cut.recoveryReason.exists(Set("delta_input_history_rebuilt", StateLag, Resumed))
-    if (!resume && !rebuiltInputs) {
-      val advanced = pinned.sources.filter(s => positions.get(s.name).exists(_ < s.version)).map { source =>
-        source.name -> StatementSnapshots.at(DeltaLog.forTable(spark, new Path(source.dataPath)), source.version)
-      }
-      val orders = SourceReadColumns.recorded(meta).map(_.order).getOrElse(Map.empty[String, Seq[String]])
-      SourceFingerprint.requirePublicationOrder(spark, meta, schemas, positions, advanced.toMap, orders)
-    }
-    if (!replaced && !rebuiltInputs) {
+    if (!replaced && !cut.recoveryReason.exists(Set("delta_input_history_rebuilt", StateLag, Resumed))) {
       program.proofQuery.foreach { original =>
         ClockedCdf.verifyBaseline(spark, original, previous, committed, snapshot, stored)
       }
