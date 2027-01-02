@@ -207,8 +207,9 @@ private[commands] object PublishedChanges {
           // filterFiles drops the row counts required to distinguish partial from complete file retirement.
           val files = observed("publish_read") {
             if (canVectorize) {
-              val tracked = Try(LockedDeltaScan.committedFiles(head, spark.sessionState.conf, whole = true)).toOption.flatten
-                .getOrElse(head.allFiles.collect().toSeq)
+              val tracked =
+                Try(LockedDeltaScan.committedFiles(head, spark.sessionState.conf, whole = true)).toOption.flatten
+                  .getOrElse(head.allFiles.collect().toSeq)
               txn.trackFilesRead(tracked)
               tracked
             } else txn.filterFiles()
