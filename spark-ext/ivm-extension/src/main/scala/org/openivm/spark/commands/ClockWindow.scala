@@ -3,8 +3,13 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.spark.sql.{functions, AnalysisException, DataFrame, SparkSession}
-import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.ResolvedInlineTable
+import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
+import org.apache.spark.sql.catalyst.analysis.{
+  CTESubstitution,
+  FunctionRegistry,
+  ResolvedInlineTable,
+  UnresolvedFunction
+}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, ReplaceDistinctWithAggregate}
@@ -20,7 +25,7 @@ import org.apache.spark.sql.catalyst.plans.{
 }
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
-import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{
   BooleanType,
   ByteType,
@@ -43,12 +48,13 @@ import org.openivm.spark.common.{
   MvMetadata,
   RefreshPolicy,
   RefreshTypeCode,
-  SqlSettingsDigestInput,
+  RewriteLineage,
   StatementSnapshots
 }
 
 import java.time.Instant
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
 import scala.util.Try
 import scala.util.control.NonFatal
 
@@ -83,6 +89,12 @@ private[commands] object ClockWindow extends PredicateHelper {
   val UnboundedInput = "CLOCK_WINDOW_LOOKUP_TOO_LARGE"
   val ProbeTooLarge  = "CLOCK_WINDOW_PROBE_TOO_LARGE"
   val Unsupported    = "CLOCK_WINDOW_UNSUPPORTED"
+
+  /** Row property: whether a clock window bounds every row of the view, in terms of the inputs its row names, as CREATE
+    * proved it from the definition it analyzed. A view that reads this one takes the proof from here instead of
+    * analyzing this definition, and those of the views this one reads, again in every statement.
+    */
+  val OutputWindowProperty = "_ivm_output_window_v1"
 
   /** The reason a refresh that rewrote stored rows its region did not reach reports with `correctness_repair_executed`:
     * rows a defect or a write OpenIVM did not make left wrong (#597).
@@ -657,8 +669,8 @@ private[commands] object ClockWindow extends PredicateHelper {
 
     def windowProof(plan: LogicalPlan): WindowProof =
       window[WindowProof](plan, AlwaysBounded, NeverBounded, ReadWindow)(
-        (left, right) => EitherWindow(left, right()),
-        all => AllWindows(all.map(_()).toVector)
+        (left, right) => either(Vector(left, right())),
+        all => every(all.map(_()).toVector)
       )
 
     private def window[A](plan: LogicalPlan, yes: A, no: A, read: String => A)(
@@ -983,16 +995,14 @@ private[commands] object ClockWindow extends PredicateHelper {
     // which a maintained read keeps as state like any other.
     val inlined  = MaintainedReads.normalized(ReplaceDistinctWithAggregate(InlineCTE(alwaysInline = true)(analyzed)))
     val windowed = mutable.Map.empty[(String, Set[String]), Boolean]
-    val prepared = mutable.Map.empty[String, Option[(String => Boolean) => Boolean]]
+    val prepared = mutable.Map.empty[String, Option[WindowProof]]
     // Resolve alternate lakehouse names against one catalog for this admission.
     lazy val published = MvCatalog.listReadOnly(spark)
-    lazy val settings  = SqlSettingsDigestInput.complete(spark)
-    lazy val live      = new WindowAdmissionBindings.Live(spark)
     // An upstream may occur in several branches. Its ancestry determines the cycle and depth checks.
     def bounded(input: String, seen: Set[String]): Boolean =
       windowed.getOrElseUpdate(
         (input, seen),
-        windowedView(spark, input, seen, published, settings, live, prepared, bounded)
+        windowedView(spark, input, seen, published, prepared, bounded)
       )
     val proof   = new Proof(sourceOf, clockConstants(inlined), bounded(_, Set.empty))
     val visited = proof.visit(inlined, Nil)
@@ -1083,73 +1093,123 @@ private[commands] object ClockWindow extends PredicateHelper {
   private final case class ReadWindow(input: String) extends WindowProof {
     def holds(read: String => Boolean): Boolean = read(input)
   }
-  private final case class EitherWindow(left: WindowProof, right: WindowProof) extends WindowProof {
-    def holds(read: String => Boolean): Boolean = left.holds(read) || right.holds(read)
+  private final case class EitherWindow(parts: Vector[WindowProof]) extends WindowProof {
+    def holds(read: String => Boolean): Boolean = parts.exists(_.holds(read))
   }
   private final case class AllWindows(parts: Vector[WindowProof]) extends WindowProof {
     def holds(read: String => Boolean): Boolean = parts.forall(_.holds(read))
   }
 
-  private final case class SavedWindow(
-      sql: String,
-      sources: Seq[String],
-      createdAt: Long,
-      targetId: Option[String],
-      settings: Map[String, String],
-      bindings: WindowAdmissionBindings.Witness,
-      proof: WindowProof
-  )
-
-  private val windowProofs =
-    new java.util.WeakHashMap[AnyRef, java.util.LinkedHashMap[String, SavedWindow]]()
-
-  private def prepareWindow(
-      spark: SparkSession,
-      input: String,
-      meta: MvMetadata,
-      settings: => Map[String, String],
-      live: => WindowAdmissionBindings.Live
-  ): Option[(String => Boolean) => Boolean] = {
-    val lineage = SparkSessionAccess.lineage(spark)
-    val prior = windowProofs.synchronized {
-      Option(windowProofs.get(lineage)).flatMap(kept => Option(kept.get(input)))
+  // A definition with many joins or branches names the same few inputs again and again.
+  private def either(parts: Vector[WindowProof]): WindowProof =
+    parts
+      .flatMap { case EitherWindow(nested) => nested; case part => Vector(part) }
+      .distinct
+      .filterNot(_ == NeverBounded) match {
+      case Vector()                             => NeverBounded
+      case Vector(only)                         => only
+      case some if some.contains(AlwaysBounded) => AlwaysBounded
+      case some                                 => EitherWindow(some)
     }
-    prior.filter(saved =>
-      saved.sql == meta.querySql && saved.sources == meta.sourceTables &&
-        saved.createdAt == meta.createdAt.getTime &&
-        saved.targetId == meta.properties.get(MvMetadata.TargetDeltaTableIdKey) &&
-        saved.settings == settings && saved.bindings.matches(spark, live)
-    ) match {
-      case Some(saved) => Some(saved.proof.holds)
-      case None =>
-        val inlined = InlineCTE(alwaysInline = true)(spark.sql(meta.querySql).queryExecution.analyzed)
-        WindowRefreshSources.resolve(spark, meta.sourceTables).map { sourceOf =>
-          val constants = clockConstants(inlined)
-          val proof = WindowAdmissionBindings.capture(spark, meta.querySql, inlined, live).flatMap { bindings =>
-            Try(new Proof(sourceOf, constants, _ => false).windowProof(inlined)).toOption.map { compiled =>
-              val saved = SavedWindow(
-                meta.querySql,
-                meta.sourceTables,
-                meta.createdAt.getTime,
-                meta.properties.get(MvMetadata.TargetDeltaTableIdKey),
-                settings,
-                bindings,
-                compiled
-              )
-              windowProofs.synchronized {
-                val kept = windowProofs
-                  .computeIfAbsent(lineage, _ => new java.util.LinkedHashMap[String, SavedWindow](16, 0.75f, true))
-                kept.put(input, saved)
-                if (kept.size() > 256) kept.remove(kept.keySet().iterator().next())
-              }
-              compiled
-            }
-          }
-          proof.fold[(String => Boolean) => Boolean](read => new Proof(sourceOf, constants, read).windowed(inlined))(
-            _.holds
-          )
-        }
+  private def every(parts: Vector[WindowProof]): WindowProof =
+    parts
+      .flatMap { case AllWindows(nested) => nested; case part => Vector(part) }
+      .distinct
+      .filterNot(_ == AlwaysBounded) match {
+      case Vector()                            => AlwaysBounded
+      case Vector(only)                        => only
+      case some if some.contains(NeverBounded) => NeverBounded
+      case some                                => AllWindows(some)
     }
+
+  /** The property that records whether a clock window bounds every row of the view `meta` is about to register, which
+    * `analyzed` defines. It holds while the row keeps its definition, its inputs and the columns it reads of them.
+    */
+  def recordedProperties(spark: SparkSession, meta: MvMetadata, analyzed: LogicalPlan): Map[String, String] =
+    Try {
+      window(spark, analyzed, meta.sourceTables).map { proof =>
+        val root = json.createObjectNode().put("of", definition(meta))
+        root.set[JsonNode]("window", encode(proof, meta.sourceTables))
+        OutputWindowProperty -> json.writeValueAsString(root)
+      }.toMap
+    }.getOrElse(Map.empty)
+
+  private def window(spark: SparkSession, analyzed: LogicalPlan, sources: Seq[String]): Option[WindowProof] = {
+    val inlined = InlineCTE(alwaysInline = true)(analyzed)
+    WindowRefreshSources
+      .resolve(spark, sources)
+      .map(new Proof(_, clockConstants(inlined), _ => false).windowProof(inlined))
+  }
+
+  /** The proof `meta` records, or None when it records none of this definition, as a row of an older build. */
+  private def recordedWindow(meta: MvMetadata): Option[WindowProof] =
+    meta.properties.get(OutputWindowProperty).flatMap { encoded =>
+      Try {
+        val root = json.readTree(encoded)
+        require(root.get("of").asText == definition(meta))
+        decode(root.get("window"), meta.sourceTables)
+      }.toOption
+    }
+
+  private def definition(meta: MvMetadata): String =
+    RewriteLineage.sha256Utf8((meta.querySql +: meta.sourceSchemaFingerprint +: meta.sourceTables).mkString("\n"))
+
+  // An input is its place in the row's list of them, a choice or a conjunction an object of its parts.
+  private def encode(proof: WindowProof, sources: Seq[String]): JsonNode = {
+    val nodes = json.getNodeFactory
+    def of(kind: String, parts: Vector[WindowProof]): JsonNode = {
+      val node   = nodes.objectNode()
+      val listed = node.putArray(kind)
+      parts.foreach(part => listed.add(encode(part, sources)))
+      node
+    }
+    proof match {
+      case AlwaysBounded       => nodes.booleanNode(true)
+      case NeverBounded        => nodes.booleanNode(false)
+      case ReadWindow(input)   => nodes.numberNode(sources.indexOf(input))
+      case EitherWindow(parts) => of("any", parts)
+      case AllWindows(parts)   => of("all", parts)
+    }
+  }
+
+  private def decode(node: JsonNode, sources: Seq[String]): WindowProof = {
+    def parts(kind: String) = node.get(kind).elements().asScala.map(decode(_, sources)).toVector
+    if (node.isBoolean) { if (node.asBoolean) AlwaysBounded else NeverBounded }
+    else if (node.isInt) ReadWindow(sources(node.asInt))
+    else if (node.has("any")) EitherWindow(parts("any"))
+    else AllWindows(parts("all"))
+  }
+
+  // The windows of views whose rows record none, by [[definition]]: a reader analyzes a definition once per driver.
+  private val windows = new java.util.LinkedHashMap[String, WindowProof](16, 0.75f, true) {
+    override def removeEldestEntry(eldest: java.util.Map.Entry[String, WindowProof]): Boolean = size > 1024
+  }
+
+  /** The window of a view whose row records none, as a row of an older build, proved from its definition. */
+  private def analyzedWindow(spark: SparkSession, meta: MvMetadata): Option[WindowProof] = {
+    val key = definition(meta)
+    windows.synchronized(Option(windows.get(key))).orElse {
+      val analyzed = StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
+      val proof    = window(spark, analyzed, meta.sourceTables)
+      if (everySession(spark, meta.querySql, analyzed)) proof.foreach(p => windows.synchronized(windows.put(key, p)))
+      proof
+    }
+  }
+
+  // Whether every session analyzes `sql` as `analyzed`: no temporary view or function stands in for a name of it.
+  private def everySession(spark: SparkSession, sql: String, analyzed: LogicalPlan): Boolean = {
+    def builtin(function: UnresolvedFunction): Boolean = {
+      val id = FunctionIdentifier(function.nameParts.last.toLowerCase(java.util.Locale.ROOT))
+      function.nameParts.size == 1 && FunctionRegistry.builtin.lookupFunctionBuilder(id).exists { builder =>
+        spark.sessionState.functionRegistry.lookupFunctionBuilder(id).exists(_ eq builder)
+      }
+    }
+    analyzed.collectWithSubqueries { case view: View if view.isTempView => view }.isEmpty &&
+    CTESubstitution(spark.sessionState.sqlParser.parsePlan(sql))
+      .collectWithSubqueries { case node =>
+        node.expressions.forall(_.collect { case function: UnresolvedFunction => function }.forall(builtin))
+      }
+      .forall(identity)
   }
 
   /** Whether `input` is a materialized view whose own clock window bounds every row, directly or through the views it
@@ -1160,9 +1220,7 @@ private[commands] object ClockWindow extends PredicateHelper {
       input: String,
       seen: Set[String],
       published: => Seq[MvMetadata],
-      settings: => Map[String, String],
-      live: => WindowAdmissionBindings.Live,
-      prepared: mutable.Map[String, Option[(String => Boolean) => Boolean]],
+      prepared: mutable.Map[String, Option[WindowProof]],
       bounded: (String, Set[String]) => Boolean
   ): Boolean =
     !seen.contains(input) && seen.size < 4 && Try {
@@ -1176,10 +1234,10 @@ private[commands] object ClockWindow extends PredicateHelper {
             val id = TableIdentifier(parts.last, parts.dropRight(1).lastOption)
             MvCatalog
               .lookupRelation(spark, id, MvCatalog.lookup(spark, _), published)
-              .flatMap(prepareWindow(spark, input, _, settings, live))
+              .flatMap(meta => recordedWindow(meta).orElse(analyzedWindow(spark, meta)))
           }.toOption.flatten
         )
-        .exists(_(bounded(_, seen + input)))
+        .exists(_.holds(bounded(_, seen + input)))
     }.getOrElse(false)
 
   /** `plan` with every clock expression folded to its value at `micros`, as one statement at that instant reads it. */
