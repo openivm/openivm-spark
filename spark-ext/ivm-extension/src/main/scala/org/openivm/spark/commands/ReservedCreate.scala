@@ -359,7 +359,8 @@ private[commands] object ReservedCreate {
       val intent = receipt(spark, path, token)
       val files  = filesPath(intent)
       val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
-      if (fs.exists(marker) || fs.exists(files) || fs.exists(intent)) {
+      val records = Seq(marker, files, intent).filter(fs.exists)
+      if (records.nonEmpty) {
         val first = head.deltaLog.getChanges(0L, failOnDataLoss = false).take(1).toList
         val metadata = first.collect { case (0L, actions) =>
           actions.collect { case m: Metadata => m }
@@ -368,8 +369,10 @@ private[commands] object ReservedCreate {
           metadata.size == 1 && metadata.head.id == head.metadata.id &&
             metadata.head.configuration.get(CreateCommitReceipt.TokenKey).contains(token),
           s"Cannot verify the original Delta version zero at $path; the CREATE reservation is unchanged. " +
-            "Restore the original log from backup before retrying DROP. The current table ID alone " +
-            "does not identify the external reservation files."
+            s"Reservation records: ${records.mkString(", ")}. Restore the original log and retry DROP. " +
+            "If it is unavailable, stop all writers and verify no other relation uses the location. " +
+            "An operator may then move aside or remove only the listed records after verifying they are " +
+            "stale, and retry DROP. Do not delete Delta data or logs."
         )
         val binding = metadata.head.configuration.getOrElse(
           Key,
