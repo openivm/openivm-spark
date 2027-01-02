@@ -1176,6 +1176,71 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     }
   }
 
+  Seq("current", "changed", "stopped", "unproven", "absent").foreach { kind =>
+    it(s"#834 publishes a view that an older build registered without its publication ($kind)") {
+      val (src, out, view) = (s"pub834_${kind}_src", s"pub834_${kind}_out", s"pub834_${kind}_mv")
+      val query            = s"SELECT k, SUM(v) AS total FROM $src GROUP BY k"
+      val hash             = "0123456789abcdef0123456789abcdef"
+      val ddl = publish(
+        view,
+        out,
+        query,
+        s",'openivm.publish.replace'='true','${MaterializedViewLifecycle.QueryHashKey}'='$hash'"
+      ).replace("VIEW ", "VIEW IF NOT EXISTS ")
+      sql(s"CREATE TABLE $src(k INT,v INT) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1,10),(2,20)")
+      if (kind != "absent") {
+        sql(s"CREATE TABLE $out USING DELTA AS SELECT * FROM VALUES (1,10L),(9,90L) AS t(k,total)")
+        sql(s"CREATE MATERIALIZED VIEW ${view}_reader REFRESH POLICY INCREMENTAL STRICT AS SELECT k,total FROM $out")
+      }
+      val existing = DeltaTableVersion.registeredDeltaLogOption(spark, out).map(_.update().metadata.id)
+      // An older build stores both properties and publishes nothing.
+      val declared = "'openivm.publish.[a-z]+'='[^']+',".r
+      sql(declared.replaceAllIn(ddl, ""))
+      val old = meta(view)
+      def declare(): Unit = MvCatalog.updateProperties(
+        spark,
+        old.name,
+        meta(view).properties ++ Map("openivm.publish.table" -> out, "openivm.publish.replace" -> "true")
+      )
+      if (Set("changed", "stopped", "unproven")(kind)) sql(s"INSERT INTO $src VALUES (2,5),(3,30)")
+      if (kind != "unproven") declare()
+      if (kind == "stopped" || kind == "unproven")
+        intercept[RuntimeException](
+          CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("stop"))(
+            RefreshMaterializedViewCommand(old.name, onCompleted = Some(_ => ())).run(spark)
+          )
+        ).getMessage should include("stop")
+      if (kind == "unproven") declare()
+
+      val probe = s"SHOW OPENIVM REFRESH ELIGIBILITY $view EXPECT QUERY HASH '$hash'"
+      sql(probe).head().getAs[String]("reason") shouldBe "public_relation_missing"
+      val stored = DeltaTableVersion.requireSnapshot(spark, old.location).version
+      intercept[IllegalArgumentException](refreshMv(view)).getMessage should include(
+        "repeat its original CREATE MATERIALIZED VIEW IF NOT EXISTS"
+      )
+      DeltaTableVersion.requireSnapshot(spark, old.location).version shouldBe stored
+      if (kind == "unproven") {
+        intercept[IllegalStateException](sql(ddl)).getMessage should include("SET REFRESH POLICY FULL")
+        Seq("FULL", "INCREMENTAL STRICT").foreach(p => sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY $p"))
+      }
+      sql(ddl)
+      existing.foreach(head(out).metadata.id shouldBe _)
+      assertMvCorrect(out, s"SELECT k,total FROM $view")
+
+      sql(probe).head().getAs[String]("status") shouldBe "eligible"
+      sql(s"INSERT INTO $src VALUES (1,1),(4,40)")
+      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS")
+        .head()
+        .getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect(out, query)
+      if (kind != "absent") {
+        refreshMv(s"${view}_reader")
+        assertMvCorrect(s"${view}_reader", query)
+      }
+    }
+  }
+
   it("#746 replaces foreign publication rows only with permanent opt-in and fences a racing writer") {
     Seq("refresh", "create", "overwrite", "receipt", "race", "restore-owned", "restore-before", "strict", "enable")
       .foreach { mode =>

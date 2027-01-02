@@ -155,6 +155,9 @@ takeover still has its original unowned destination at the authorized UUID and
 version, `SHOW OPENIVM REFRESH ELIGIBILITY` returns `lifecycle_required` with
 `public_relation_missing`. The probe does not publish or renew a stale guard.
 Repeat the identical CREATE IF NOT EXISTS to finish publication before REFRESH.
+The same answer and repair apply to a view that an older build created without
+publishing it, because it didn't know `openivm.publish.table`. Until then REFRESH
+refuses and names that statement.
 For a new destination reserved while empty, this retry can commit version zero
 without reading or deleting staged Parquet files or Delta's version-zero
 rename temporaries. A temporary file is never treated as a committed version.
