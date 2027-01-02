@@ -227,7 +227,8 @@ private[commands] object PublishedChanges {
           val negative = changed.filter(col(SignColumn) < 0)
           val removed  = negative.select(key.as("removedKey"), (-col(SignColumn)).as("copies"))
           val filter = observed("publish_read") {
-            if (explicitCdf) None else RemovalScanBounds.predicate(negative, head)
+            if (explicitCdf) None
+            else RemovalScanBounds.predicate(negative, head).filter(RemovalScanBounds.includesAll(negative, _))
           }
           val located = stored(filter).select(
             key.as("storedKey"),
