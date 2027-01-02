@@ -5121,6 +5121,12 @@ case class CreateMaterializedViewCommand(
       if (warmCandidate) discovery.verifyingOnce(MvCatalog.publishedName(spark, name))
       else MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
+    if (ifNotExists || orReplace)
+      MvCatalog.lookupReadOnly(spark, name).foreach(MaterializedViewLifecycle.requireFeatureLevel)
+    require(
+      !properties.keys.exists(_.equalsIgnoreCase(MaterializedViewLifecycle.FeatureLevelKey)),
+      s"Reserved CREATE property ${MaterializedViewLifecycle.FeatureLevelKey}"
+    )
     PublishedTable.validate(spark, name, properties)
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
     if (
@@ -5654,6 +5660,7 @@ case class CreateMaterializedViewCommand(
     var foreignRecovered = false
     val replaced = profile.timeStep("create_catalog_lookup") {
       val found = MvCatalog.lookupForRelation(spark, name)
+      found.foreach(MaterializedViewLifecycle.requireFeatureLevel)
       foreignRecovered = found.exists(meta =>
         meta.properties.contains(StaleMaterializedRegistration.Previous) &&
           meta.properties.contains(MaterializedViewReplacement.JournalKey)
@@ -7379,7 +7386,8 @@ case class CreateMaterializedViewCommand(
       sourceSchemaFingerprint = fingerprint,
       location = dataLocation,
       createdAt = now,
-      properties = allProps ++ StreamingDependencyWitness.sourceProperties(managedParents)
+      properties = allProps ++ StreamingDependencyWitness.sourceProperties(managedParents) +
+        (MaterializedViewLifecycle.FeatureLevelKey -> MaterializedViewLifecycle.FeatureLevel.toString)
     )
     // The keys this definition proves, for the views that will read this one: they read the record instead of
     // proving the keys again from this definition and from those of the views it reads.
@@ -9291,6 +9299,7 @@ case class RefreshMaterializedViewCommand(
     val foundMeta =
       try discovery.verifyingOnce(MvCatalog.lookupForRelation(spark, name))
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
+    foundMeta.foreach(MaterializedViewLifecycle.requireFeatureLevel)
     val creationNamespace = foundMeta.map(MvCreationNamespace.resolve(spark, _)).flatten
     creationNamespace match {
       case Some(context) if !context.isCurrent(spark) =>
@@ -9386,6 +9395,7 @@ case class RefreshMaterializedViewCommand(
       val rows = underLocks {
         groupCommitArrival.ready()
         val currentMeta = MvCatalog.lookupForRelation(spark, name)
+        currentMeta.foreach(MaterializedViewLifecycle.requireFeatureLevel)
         if (currentMeta.exists(meta => !viewLockKeys.contains(metaName(meta.name))))
           throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} changed while acquiring locks")
         declaration.foreach { cmd =>
@@ -24336,6 +24346,18 @@ case class RefreshMaterializedViewCommand(
 // ---------------------------------------------------------------------------
 
 private[spark] object MaterializedViewLifecycle extends org.apache.spark.internal.Logging {
+  val FeatureLevelKey = "_ivm_feature_level"
+  // Raise the level only when an older engine would misread a feature.
+  val FeatureLevel = 1
+
+  def requireFeatureLevel(meta: MvMetadata): Unit =
+    meta.properties.get(FeatureLevelKey).foreach { recorded =>
+      if (!scala.util.Try(recorded.toInt).toOption.exists(level => level >= 0 && level <= FeatureLevel))
+        throw new IllegalStateException(
+          s"Materialized view ${MvCommandHelper.sqlIdent(meta.name)} requires OpenIVM feature level $recorded " +
+            s"(this JAR supports $FeatureLevel). Use the newer OpenIVM JAR, or DROP and CREATE the view."
+        )
+    }
 
   def viewDeltaDirectory(spark: SparkSession, storedName: TableIdentifier): Path = {
     val warehouse = LakehouseRoots.workRoot(spark).stripSuffix("/")

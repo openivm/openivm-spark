@@ -311,6 +311,14 @@ table ID, and drop only the private MV once its dependents are safe. Use
 if the original rows are needed. Recheck consumers and parity before restarting
 the original writer. Never delete a folder or write through a shortcut.
 
+## Engine compatibility
+
+New materialized views record the OpenIVM feature level they need. A JAR
+that supports feature levels refuses to refresh, publish, or restate a view
+created at a higher level. Use a newer JAR, or drop and recreate the view.
+Views without a recorded level still work as before. JARs released before
+the check was introduced cannot enforce it.
+
 ## Per-view refresh policy
 
 A refresh policy applies to one materialized view, not to its sources or its
