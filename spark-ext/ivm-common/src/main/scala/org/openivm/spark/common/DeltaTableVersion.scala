@@ -326,8 +326,8 @@ object DeltaTableVersion {
   }
 
   /** The session catalog's entries for `ids`, one call for each database that has `atLeast` of them. A database that
-    * refuses the call has none. With the [[LookupCache]] it is several calls at the same time: a managed catalog reads
-    * the entries of one call one after the other, each from remote storage.
+    * refuses the call has none. With the [[LookupCache]] it is several calls at the same time where the catalog is not
+    * Spark's own: a managed one reads the entries of one call one after the other, each from remote storage.
     */
   private[spark] def registrations(
       spark: SparkSession,
@@ -337,7 +337,8 @@ object DeltaTableVersion {
     ids.groupBy(_.database).values.toSeq.filter(_.size >= atLeast).flatMap { batch =>
       val known = batch.flatMap(id => StatementSnapshots.knownEntry(spark, id).map(id -> _)).toMap
       val asked = batch.filterNot(known.contains)
-      val calls = if (StatementSnapshots.remembers) FeatureGate.LookupCacheThreads else 1
+      val calls =
+        if (StatementSnapshots.remembers && !readsBatches(spark)) FeatureGate.LookupCacheThreads else 1
       val read = LookupCache
         .each(spark, asked.grouped(math.max(1, (asked.size + calls - 1) / calls)).toSeq) { ids =>
           try spark.sessionState.catalog.getTablesByName(ids)
@@ -347,6 +348,9 @@ object DeltaTableVersion {
       read.foreach(table => StatementSnapshots.rememberEntry(spark, table.identifier, table))
       known.values ++ read
     }
+
+  private def readsBatches(spark: SparkSession): Boolean =
+    spark.sharedState.externalCatalog.unwrapped.getClass.getName.startsWith("org.apache.spark.")
 
   private[common] def looksLikePath(tableNameOrPath: String): Boolean =
     tableNameOrPath.startsWith("/") || tableNameOrPath.startsWith("file:") || tableNameOrPath.contains("/")

@@ -4,7 +4,13 @@ import org.apache.hadoop.fs.FileStatus
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, CTESubstitution, TimeTravelSpec, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.analysis.{
+  AnalysisContext,
+  CTESubstitution,
+  RelationTimeTravel,
+  TimeTravelSpec,
+  UnresolvedRelation
+}
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType, CatalogUtils}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{Command, InsertIntoStatement, LogicalPlan, View}
@@ -15,6 +21,7 @@ import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
 
+import java.util.Locale
 import scala.collection.mutable
 import scala.util.Try
 import scala.util.control.{ControlThrowable, NonFatal}
@@ -194,17 +201,23 @@ object StatementSnapshots extends Logging {
       val tables = looks.tables.toSeq.map { case (path, (log, id)) =>
         path -> LookupCache.start(spark)(tableId(log.update(checkIfUpdatedSinceTs = Some(current.since))) == id)
       }
-      val entries = looks.first.toSeq.map { case ((_, id), table) =>
-        (id, table) ->
-          LookupCache.start(spark)(leadsTo(SessionCatalogLookup.getTableMetadata(spark, id)) == leadsTo(table))
+      val entries = looks.first.toSeq.map { case ((_, id), table) => id -> leadsTo(table) }
+      // The session catalog can describe an entry of a list and one asked for alone differently, and it was read by
+      // either one. Alone it takes three calls, so only the entries the list does not confirm are.
+      val listed = entries.filter(_._1.catalog.isEmpty).groupBy(_._1.database).values.flatMap { named =>
+        val found = DeltaTableVersion
+          .registrations(spark, named.map(_._1))
+          .map(table => folded(table.identifier.table) -> leadsTo(table))
+          .toMap
+        named.collect { case (id, entry) if found.get(folded(id.table)).contains(entry) => id }
+      }.toSet
+      val alone = entries.collect { case (id, entry) if !listed(id) =>
+        id.unquotedString ->
+          LookupCache.start(spark)(leadsTo(SessionCatalogLookup.getTableMetadata(spark, id)) == entry)
       }
-      def changed[A](looked: Seq[(A, LookupCache.Lookup[Boolean])]): Seq[A] =
+      def changed(looked: Seq[(String, LookupCache.Lookup[Boolean])]): Seq[String] =
         looked.collect { case (what, same) if !same.answer().contains(true) => what }
-      // The session catalog can describe an entry differently in its two lookups, and it was read by either one.
-      def listed(id: TableIdentifier, table: CatalogTable) =
-        id.catalog.isEmpty && DeltaTableVersion.registrations(spark, Seq(id)).exists(leadsTo(_) == leadsTo(table))
-      val others = changed(tables) ++
-        changed(entries).collect { case (id, table) if !listed(id, table) => id.unquotedString }
+      val others = changed(tables) ++ changed(alone)
       if (others.nonEmpty) startOver(current, s"it planned with what is another table now: ${others.mkString(", ")}")
       current.checked = true
     }
@@ -446,27 +459,45 @@ object StatementSnapshots extends Logging {
     Option(scope.get).fold(spark.sql(sql))(rows(_, spark, spark.sessionState.sqlParser.parsePlan(sql)))
 
   /** `spark.sql(sql).queryExecution.analyzed`. Once its relations are [[admitted]] a statement makes it without a query,
-    * over each relation it already resolved that the catalog and the relation's Delta logs still have as it was
-    * resolved: it looks at all of them at the same time, and while it plans not again.
+    * over each relation `sql` names that it already resolved and that the catalog and the relation's Delta logs still
+    * have as it was resolved: it looks at all of them at the same time, and while it plans not again.
     */
   def analysis(spark: SparkSession, sql: String): LogicalPlan =
     Option(scope.get).filter(_.admitted).fold(spark.sql(sql).queryExecution.analyzed) { current =>
-      if (current.looks.isEmpty) {
-        dropChanged(
-          spark,
-          relationsOf(current, spark),
-          if (current.checked) current.since else System.currentTimeMillis()
-        )
-        current.checked = false
+      if (current.looks.isDefined) plan(spark, sql)
+      else {
+        val parsed    = spark.sessionState.sqlParser.parsePlan(sql)
+        val names     = namesIn(parsed)
+        val relations = relationsOf(current, spark)
+        // Any other relation stays out of this analysis: a view that `sql` names can read one that changed since.
+        val (named, others) = relations.toSeq.partition { case ((name, _), _) => names(folded(name.last)) }
+        relations.clear()
+        relations ++= named
+        try {
+          dropChanged(spark, relations, if (current.checked) current.since else System.currentTimeMillis())
+          current.checked = false
+          plan(spark, sql, parsed)
+        } finally others.foreach { case (key, relation) => relations.getOrElseUpdate(key, relation) }
       }
-      plan(spark, sql)
     }
 
+  private def folded(name: String): String = name.toLowerCase(Locale.ROOT)
+
+  // The last part of the name of each relation that `parsed` names itself.
+  private def namesIn(parsed: LogicalPlan): Set[String] =
+    CTESubstitution(parsed).collectWithSubqueries {
+      case relation: UnresolvedRelation                           => folded(relation.multipartIdentifier.last)
+      case RelationTimeTravel(relation: UnresolvedRelation, _, _) => folded(relation.multipartIdentifier.last)
+    }.toSet
+
   /** The analyzed plan of [[frame]], for a reader of the plan itself. */
-  def plan(spark: SparkSession, sql: String): LogicalPlan = {
+  def plan(spark: SparkSession, sql: String): LogicalPlan =
+    plan(spark, sql, spark.sessionState.sqlParser.parsePlan(sql))
+
+  private def plan(spark: SparkSession, sql: String, parsed: => LogicalPlan): LogicalPlan = {
     def query = frame(spark, sql).queryExecution.analyzed
     Option(scope.get).filter(_.admitted).fold(query) { current =>
-      try SparkSessionAccess.analyze(spark, bound(current, spark, spark.sessionState.sqlParser.parsePlan(sql)))
+      try SparkSessionAccess.analyze(spark, bound(current, spark, parsed))
       catch { case _: AnalysisException | _: LinkageError => query }
     }
   }

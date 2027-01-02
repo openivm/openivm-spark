@@ -154,6 +154,31 @@ class LookupCacheSpec extends LookupCacheTwins("lookup-cache") {
     assertMvCorrect(s"${p}_view", query(p))
   }
 
+  it("looks again only at the tables a query names, and finds what changed behind a view it names") {
+    Seq("a", "b").foreach(t => sql(s"CREATE TABLE lc_named_$t USING DELTA AS SELECT 1L AS id"))
+    sql("CREATE VIEW lc_named_v AS SELECT id FROM lc_named_a")
+    spark.conf.set(FeatureGate.LookupCacheEnabledKey, "true")
+    try
+      StatementSnapshots.refreshing(uses = true) {
+        StatementSnapshots.admit()
+        def columns(table: String) =
+          StatementSnapshots.analysis(spark, s"SELECT * FROM lc_named_$table").output.map(_.name)
+        Seq("a", "b").foreach(columns(_) shouldBe Seq("id"))
+        val listed = ConcurrentHashMap.newKeySet[String]()
+        LookupCacheTwins.seeing(path => if (path.getName == "_delta_log") listed.add(path.getParent.getName)) {
+          columns("b")
+        }
+        listed.asScala shouldBe Set("lc_named_b")
+        StatementSnapshots.outside {
+          sql("CREATE OR REPLACE TABLE lc_named_a (id LONG, later INT) USING DELTA")
+          sql("CREATE OR REPLACE VIEW lc_named_v AS SELECT * FROM lc_named_a")
+        }
+        columns("v") shouldBe Seq("id", "later")
+        columns("a") shouldBe Seq("id", "later")
+      }
+    finally spark.conf.unset(FeatureGate.LookupCacheEnabledKey)
+  }
+
   it("reads a commit once for every view over its table, and again where a look ahead failed") {
     spark.conf.set(FeatureGate.LookupCacheEnabledKey, "true")
     try {
