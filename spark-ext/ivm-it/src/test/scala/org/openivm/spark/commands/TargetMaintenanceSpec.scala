@@ -144,15 +144,19 @@ abstract class TargetMaintenanceScenarios extends IvmParitySpecBase("target-main
 class TargetMaintenanceSpec extends TargetMaintenanceScenarios with InterceptMode
 
 class ClusteringMaintenanceCdfSpec extends IvmParitySpecBase("clustering-maintenance") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+
   for (onSource <- Seq(true, false); skip <- Seq(true, false)) {
     it(s"refreshes across a clustering-key change with onSource=$onSource and skip=$skip") {
       val src       = s"cluster_maintenance_${onSource}_${skip}_src"
       val mv        = s"cluster_maintenance_${onSource}_${skip}_mv"
       val srcLayout = if (onSource) "CLUSTER BY (v)" else ""
-      sql(
-        s"CREATE TABLE $src (k INT, v INT) USING DELTA $srcLayout " +
-          "TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"
-      )
+      spark
+        .sql(
+          s"CREATE TABLE $src (k INT, v INT) USING DELTA $srcLayout " +
+            "TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"
+        )
+        .collect()
       sql(s"INSERT INTO $src VALUES (1,10),(1,10),(2,30)")
       val sourceLocation = sql(s"DESCRIBE DETAIL $src").head().getAs[String]("location")
       val input =
