@@ -46,7 +46,7 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
       "TBLPROPERTIES ('delta.enableChangeDataFeed'='false','delta.enableDeletionVectors'='false')")
     sql(s"INSERT INTO $src SELECT 1, CAST(id AS INT) FROM range(65)")
     create(view, s"SELECT id,v FROM $src $exact")
-    val files = DeltaTableVersion.deltaLogFor(spark, src).update().allFiles.collect()
+    val files = DeltaTableVersion.deltaLogOption(spark, src).get.update().allFiles.collect()
     val paths = files.iterator.map(_.path).toSet
     paths.size should be >= 65
     sql(s"UPDATE $src SET v = 2 WHERE id < 64")
