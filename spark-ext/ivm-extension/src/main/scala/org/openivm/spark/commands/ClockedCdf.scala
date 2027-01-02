@@ -121,6 +121,15 @@ private[commands] object ClockedCdf {
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
+    private lazy val textPartitions = NetProjection.textPartitions(
+      calendarFeedTarget.getOrElse(
+        StatementSnapshots.at(DeltaLog.forTable(spark, new Path(meta.location)), meta.lastVersion)
+      )
+    )
+
+    /** `rows` of the view as its table stores them, to compare them with the stored ones. */
+    def asStored(rows: DataFrame): DataFrame = NetProjection.storedPartitions(rows, textPartitions)
+
     // Delta must apply the same partition and data filters as the actual scan.
     // A retired file outside this relation is not evidence of a missing input.
     def priorRows(rows: DataFrame): DataFrame = {

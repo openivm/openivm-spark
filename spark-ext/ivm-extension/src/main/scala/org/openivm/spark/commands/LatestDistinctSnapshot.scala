@@ -232,16 +232,16 @@ private[commands] object LatestDistinctSnapshot {
                 if (old != next) {
                   // When the last winning row disappears, look up its predecessor.
                   val now = next.orElse(winner(current.where(!touched)))
-                  applyDelta(stored, visible(current, now))
+                  applyDelta(stored, input.asStored(visible(current, now)))
                 } else {
-                  val changed = visible(feed, next)
+                  val changed = input.asStored(visible(feed, next))
                   // Both sides use the same SELECT. Give the change keys fresh expression IDs.
                   val keys = changed.select(changed.columns.toSeq.map(name => col(quote(name)).as(name)): _*).persist()
                   try {
                     if (!keys.isEmpty)
                       applyDelta(
                         UnionRepairKeys.restrict(stored, keys),
-                        UnionRepairKeys.restrict(visible(current, next), keys)
+                        UnionRepairKeys.restrict(input.asStored(visible(current, next)), keys)
                       )
                   } finally keys.unpersist()
                 }

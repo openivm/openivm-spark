@@ -17,15 +17,27 @@ class EmptyPartitionFilterCdfSpec extends IvmParitySpecBase("empty-partition-fil
   private val json = new ObjectMapper()
   private val hash = "a1f3b5a7c9e1f3a5b7d9f1a3c5e7b9d1"
 
-  private def check(view: String, key: String, partition: String, query: String): Unit = {
+  private def compare(view: String, partition: String, query: String): Unit = {
     val expected = NetProjection.storedPartitions(spark.sql(query), Set(partition))
     val actual   = spark.table(view).selectExpr(expected.columns.toSeq: _*)
     withClue(s"extra and missing rows of $view: ") {
       actual.exceptAll(expected).collect().toSeq shouldBe empty
       expected.exceptAll(actual).collect().toSeq shouldBe empty
     }
-    actual.select(key).distinct().count() shouldBe actual.count()
   }
+
+  private def check(view: String, key: String, partition: String, query: String): Unit = {
+    compare(view, partition, query)
+    val keys = spark.table(view).select(key)
+    keys.distinct().count() shouldBe keys.count()
+  }
+
+  private def steps(view: String): Seq[String] =
+    sql("SHOW OPENIVM REFRESH PROFILE")
+      .collect()
+      .toSeq
+      .filter(_.getAs[String]("view_name").endsWith(view))
+      .map(_.getAs[String]("step_name"))
 
   private def summarized(p: String, options: String): String =
     s"""WITH base AS (
@@ -123,20 +135,13 @@ class EmptyPartitionFilterCdfSpec extends IvmParitySpecBase("empty-partition-fil
   private class Projected(p: String) {
     private def query(options: String) = s"SELECT id, v, k FROM ${p}_s $options"
 
-    private def steps: Seq[String] =
-      sql("SHOW OPENIVM REFRESH PROFILE")
-        .collect()
-        .toSeq
-        .filter(_.getAs[String]("view_name").endsWith(s"${p}_mv"))
-        .map(_.getAs[String]("step_name"))
-
     def change(statement: String): Unit = {
       sql(statement).collect()
       refreshMv(s"${p}_mv")
       check(s"${p}_mv", "id", "k", query(""))
     }
 
-    def nets: Int = steps.count(_ == "calendar_projection_net")
+    def nets: Int = steps(s"${p}_mv").count(_ == "calendar_projection_net")
 
     sql(s"CREATE TABLE ${p}_s (id INT, v INT, k STRING) USING DELTA")
     Seq(0, 100).foreach { first =>
@@ -162,5 +167,53 @@ class EmptyPartitionFilterCdfSpec extends IvmParitySpecBase("empty-partition-fil
     val rows = new Projected("epf_wide")
     rows.change("UPDATE epf_wide_s SET v = 1 WHERE id < 70 OR k = ''")
     rows.nets shouldBe 1
+  }
+
+  // The latest pull stays the same, but its rows with an empty region change beside an equal one with NULL.
+  Seq(
+    "deleted from" -> "DELETE FROM %s WHERE r = ''",
+    "changed in"   -> "UPDATE %s SET v = 1 WHERE r = ''",
+    "repeated in"  -> "INSERT INTO %s VALUES (2, 5, 2, 0, '')"
+  ).zipWithIndex.foreach { case ((name, change), i) =>
+    it(s"keeps the exact copies of rows $name the latest pull") {
+      val (src, view) = (s"epf_pull_$i", s"epf_pull_${i}_mv")
+      val query =
+        s"""WITH p AS (SELECT max(part) AS part FROM default.$src),
+           | s AS (SELECT a.part, max(a.stamp) AS stamp FROM default.$src a JOIN p ON a.part = p.part GROUP BY a.part)
+           | SELECT t.id, t.v, t.r FROM default.$src t JOIN s ON t.part = s.part AND t.stamp = s.stamp""".stripMargin
+      def refresh(statement: String): Unit = {
+        sql(statement).collect()
+        refreshMv(view)
+        compare(view, "r", query)
+      }
+      sql(s"CREATE TABLE $src (part INT, stamp INT, id INT, v INT, r STRING) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1, 1, 1, 0, 'a'), (2, 5, 1, 0, 'a')").collect()
+      sql(s"CREATE MATERIALIZED VIEW $view PARTITIONED BY (r) REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+      refresh(s"INSERT INTO $src VALUES (2, 5, 2, 0, ''), (2, 5, 2, 0, NULL)")
+      refresh(change.format(src))
+      steps(view).count(_ == "latest_distinct_snapshot") shouldBe 2
+    }
+  }
+
+  it("removes a deleted row with an empty partition value from a bounded sample") {
+    sql("CREATE TABLE epf_any (id INT, r STRING) USING DELTA")
+    sql("INSERT INTO epf_any VALUES (1, 'a')").collect()
+    spark.conf.set(AnyRowsLimit.Enabled, "true")
+    try
+      sql(
+        "CREATE MATERIALIZED VIEW epf_any_mv PARTITIONED BY (r) REFRESH POLICY INCREMENTAL STRICT AS " +
+          "SELECT id, r FROM epf_any LIMIT 3"
+      ).collect()
+    finally spark.conf.unset(AnyRowsLimit.Enabled)
+    Seq(
+      Seq("INSERT INTO epf_any VALUES (2, ''), (3, NULL)"),
+      // The source again holds as many rows as the view may, so the view has to hold them all.
+      Seq("INSERT INTO epf_any VALUES (4, 'd')", "DELETE FROM epf_any WHERE r = ''")
+    ).foreach { night =>
+      night.foreach(sql(_).collect())
+      refreshMv("epf_any_mv")
+      check("epf_any_mv", "id", "r", "SELECT id, r FROM epf_any")
+    }
+    steps("epf_any_mv").count(_ == AnyRowsLimit.Step) shouldBe 2
   }
 }
