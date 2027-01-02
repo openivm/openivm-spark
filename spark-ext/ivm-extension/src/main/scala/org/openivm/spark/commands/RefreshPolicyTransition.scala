@@ -893,6 +893,7 @@ private[commands] object RefreshPolicyTransition {
           sparkInitialLoadSql,
           plan.output.map(_.name)
         )
+      LostOuterSetFilter.requireSupported(spark, meta.name, meta.querySql, compiled.refreshType)
       val publicationHaving = publicationHavingPredicate(spark, compiled.refreshType, bridge, plan, sparkInitialLoadSql)
       val having            = publicationHaving.toOption.flatten
       val classification = classifyEffectiveRefreshType(

@@ -241,7 +241,7 @@ object PublicOutputNames {
       listed: Seq[NamedExpression],
       named: Seq[NamedExpression]
   ): Option[Plan] = {
-    val original    = spark.sql(sql).queryExecution.analyzed
+    val original    = StatementSnapshots.analysis(spark, sql)
     val outputNames = original.output.map(_.name)
     val duplicateOutputs =
       outputNames.groupBy(_.toLowerCase(Locale.ROOT)).exists(_._2.size > 1)
@@ -259,7 +259,7 @@ object PublicOutputNames {
       columns.exists(column => mapped(column.name)) &&
       rewrite(sql, Seq(listing(span, columns, _ => None))).exists { text =>
         Try {
-          val written = spark.sql(text).queryExecution.analyzed
+          val written = StatementSnapshots.analysis(spark, text)
           written.output.map(_.name) == outputNames && sameResult(written, original)
         }.getOrElse(false)
       }
@@ -307,7 +307,7 @@ object PublicOutputNames {
       if (selfEdits.isEmpty) Some(sql)
       else
         rewrite(sql, selfEdits).filter { self =>
-          Try(spark.sql(self).queryExecution.analyzed.output.map(_.name) == outputNames).getOrElse(false)
+          Try(StatementSnapshots.analysis(spark, self).output.map(_.name) == outputNames).getOrElse(false)
         }
     if (baseline.isEmpty) return None
     val referenceEdits = aliasReferences(tree).flatMap { expression =>
@@ -350,8 +350,8 @@ object PublicOutputNames {
   private def verified(spark: SparkSession, sql: String, rewritten: String, expected: Seq[String]): Boolean =
     (1 to VerifyAttempts).exists { _ =>
       Try {
-        val before = spark.sql(sql).queryExecution.analyzed
-        val after  = spark.sql(rewritten).queryExecution.analyzed
+        val before = StatementSnapshots.analysis(spark, sql)
+        val after  = StatementSnapshots.analysis(spark, rewritten)
         after.output.map(_.name) == expected &&
         after.output.map(_.dataType) == before.output.map(_.dataType) &&
         sameResult(after, before)

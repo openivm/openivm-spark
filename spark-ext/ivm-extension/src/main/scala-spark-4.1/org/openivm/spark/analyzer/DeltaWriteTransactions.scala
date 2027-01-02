@@ -8,6 +8,8 @@ import org.apache.spark.sql.delta.{
   TransactionExecutionObserver
 }
 
+import org.openivm.spark.common.StatementSnapshots
+
 import java.util.concurrent.ConcurrentHashMap
 import scala.jdk.CollectionConverters._
 
@@ -44,6 +46,22 @@ private[spark] object DeltaWriteTransactions {
   def preparing[A](prepare: OptimisticTransaction => OptimisticTransaction)(body: => A): A =
     TransactionExecutionObserver.withObserver(new Recorder(TransactionExecutionObserver.getObserver, prepare))(body)
 
+  /** Run `body` and show `note` each Delta transaction it starts on this thread, without counting them as writes of the
+    * statement: a [[recording]] inside still does.
+    */
+  def watching[A](note: OptimisticTransaction => Unit)(body: => A): A =
+    TransactionExecutionObserver.withObserver(
+      new Recorder(
+        TransactionExecutionObserver.getObserver,
+        txn => {
+          note(txn)
+          txn
+        }
+      ) {
+        override protected def starting(): Unit = ()
+      }
+    )(body)
+
   def fenced[A](expected: Snapshot, canAdvance: Snapshot => Boolean = _ => false)(body: => A): A = {
     val previous = TransactionExecutionObserver.getObserver
     val observer = new Recorder(
@@ -68,9 +86,12 @@ private[spark] object DeltaWriteTransactions {
   ) extends TransactionExecutionObserver {
     val logs = new ConcurrentHashMap[String, DeltaLog]()
 
+    protected def starting(): Unit = StatementSnapshots.writes()
+
     override def createChild(): TransactionExecutionObserver = previous.createChild()
 
     override def startingTransaction(f: => OptimisticTransaction): OptimisticTransaction = {
+      starting()
       val txn = previous.startingTransaction(prepare(f))
       logs.put(txn.txnId, txn.deltaLog)
       txn

@@ -717,7 +717,7 @@ private[spark] object Incrementalization {
                   s"INCREMENTAL STRICT refreshes this view by the $repaired a change reaches, and refused $changes: " +
                     s"$reason. This refresh wrote nothing, and the view keeps its last refreshed rows. Rewrite that " +
                     s"part of the query, or run ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO, which " +
-                    "recomputes what it can't trace."
+                    "recomputes what it can't trace, or SET REFRESH POLICY FULL, which recomputes every refresh."
                 )
               )
             ))

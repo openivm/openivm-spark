@@ -111,6 +111,21 @@ class WideRowPlanningCdfSpec extends IvmParitySpecBase("wide-row-planning") with
     }
   }
 
+  it("refreshes a wide UNION that stores a hidden key and has too many changed rows to broadcast") {
+    Seq("wrp_left", "wrp_right").foreach(source)
+    val body =
+      s"""SELECT id, ts, seen, lower(c1) AS c1, ${texts.tail.mkString(", ")}, event_date FROM (
+         |  SELECT * FROM wrp_left
+         |  UNION SELECT id, ts + 1, seen, ${texts.mkString(", ")}, event_date FROM wrp_right)""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW wrp_union REFRESH POLICY INCREMENTAL STRICT AS $body")
+    sql("UPDATE wrp_left SET c2 = 'changed' WHERE id = 3")
+    sql("DELETE FROM wrp_right WHERE id = 3")
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.autoBroadcastJoinThreshold" -> "-1")) {
+      refreshInTime("wrp_union")
+    }
+    assertMvCorrect("wrp_union", body)
+  }
+
   it("compares a view that orders and renames whole rows with its stored rows") {
     source("wrp_compared")
     val others = columns(_ != "c2").mkString(", ")

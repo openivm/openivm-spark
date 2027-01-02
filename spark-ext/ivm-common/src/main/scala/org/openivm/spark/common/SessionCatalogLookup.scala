@@ -33,7 +33,7 @@ import org.apache.spark.sql.openivm.SparkSessionAccess
 private[spark] object SessionCatalogLookup {
 
   /** Whether the session catalog registers a table or view as `id`. */
-  def tableExists(spark: SparkSession, id: TableIdentifier): Boolean = {
+  def tableExists(spark: SparkSession, id: TableIdentifier): Boolean = StatementSnapshots.hasEntry(spark, id) || {
     val catalog = spark.sessionState.catalog
     read(spark, id)(catalog.tableExists) {
       case (Resolved(entry), _) => catalog.tableExists(entry)
@@ -43,7 +43,7 @@ private[spark] object SessionCatalogLookup {
   }
 
   /** The session catalog's entry for `id`. Fails as the catalog does when it registers nothing as `id`. */
-  def getTableMetadata(spark: SparkSession, id: TableIdentifier): CatalogTable = {
+  def getTableMetadata(spark: SparkSession, id: TableIdentifier): CatalogTable = StatementSnapshots.entry(spark, id) {
     val catalog = spark.sessionState.catalog
     read(spark, id)(catalog.getTableMetadata) {
       case (Resolved(entry), _)  => catalog.getTableMetadata(entry)

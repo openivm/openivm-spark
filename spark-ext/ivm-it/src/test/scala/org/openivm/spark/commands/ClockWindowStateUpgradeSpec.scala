@@ -75,7 +75,7 @@ class ClockWindowStateUpgradeSpec extends IvmParitySpecBase("clock-window-state-
            |  ('e3', 'green', TIMESTAMP '2026-03-08 12:00:00')""".stripMargin)
     s"""WITH a AS (SELECT team, COUNT_IF(state = 'Active') AS n_active FROM ${prefix}_inc GROUP BY team),
        |p AS (SELECT team, MAX(sev_score) AS peak FROM ${prefix}_inc GROUP BY team)
-       |SELECT e.id, e.team, e.ts, a.n_active, p.peak
+       |SELECT e.id, e.team, a.n_active, p.peak
        |FROM ${prefix}_ev e JOIN a ON a.team = e.team JOIN p ON p.team = e.team
        |WHERE e.ts >= current_timestamp() - INTERVAL 7 DAYS""".stripMargin
   }

@@ -695,7 +695,7 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     check()
     RefreshProfileCatalog
       .scanAll(spark)
-      .count(r => r.viewName.endsWith("readings_mv") && r.stepName == "group_winner_keys_partition_keys") shouldBe 2
+      .count(r => r.viewName.endsWith("readings_mv") && r.stepName == "stored_partition_groups") shouldBe 2
   }
 
   it("does not evaluate ANSI grouping keys for nonqualifying signed images") {
@@ -816,10 +816,11 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     sql(s"CREATE MATERIALIZED VIEW issues_b_feed $policy AS SELECT k,n FROM b_issues")
     val q = """WITH issues AS (SELECT * FROM issues_a_feed UNION SELECT * FROM issues_b_feed)
       |SELECT CAST(k AS STRING) AS code, CAST(n AS INT) AS issue_count FROM issues""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW issues_mv $policy AS $q")
+    sql(s"CREATE MATERIALIZED VIEW issues_mv REFRESH POLICY INCREMENTAL AS $q")
+    sql(s"CREATE MATERIALIZED VIEW issues_strict $policy AS $q")
     def check(): Unit = {
-      Seq("issues_a_feed", "issues_b_feed", "issues_mv").foreach(refreshMv(_))
-      assertMvCorrect("issues_mv", q)
+      Seq("issues_a_feed", "issues_b_feed", "issues_mv", "issues_strict").foreach(refreshMv(_))
+      Seq("issues_mv", "issues_strict").foreach(assertMvCorrect(_, q))
     }
     sql("UPDATE a_issues SET k=NULL WHERE n=2")
     check()
@@ -868,12 +869,12 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
       |)
       |SELECT CASE WHEN trim(k) RLIKE '^[A-Za-z]' THEN lower(trim(k)) ELSE NULL END AS code, lower(tag) AS tag
       |FROM identifiers""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW united_ids $policy AS $q")
+    sql(s"CREATE MATERIALIZED VIEW united_ids REFRESH POLICY INCREMENTAL AS $q")
+    sql(s"CREATE MATERIALIZED VIEW united_strict $policy AS $q")
     sql(s"CREATE MATERIALIZED VIEW id_copy $policy AS SELECT code,tag FROM united_ids")
     def check(): Unit = {
-      Seq("north_feed", "south_feed", "united_ids", "id_copy").foreach(refreshMv(_))
-      assertMvCorrect("united_ids", q)
-      assertMvCorrect("id_copy", q)
+      Seq("north_feed", "south_feed", "united_ids", "united_strict", "id_copy").foreach(refreshMv(_))
+      Seq("united_ids", "united_strict", "id_copy").foreach(assertMvCorrect(_, q))
     }
     // Hashing skips NULL fields. (NULL,'X') and ('X',NULL) collide, and the latter must survive.
     sql("DELETE FROM north_ids WHERE (k='X' AND tag IS NOT NULL) OR k IS NULL")

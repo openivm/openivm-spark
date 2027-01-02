@@ -17,6 +17,7 @@ import org.apache.spark.sql.delta.openivm.InlineVectorSize
 import org.apache.spark.sql.delta.util.FileNames
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.types.{StructType, TimestampType}
+import org.openivm.spark.common.DeltaCommits._
 
 import scala.util.Try
 
@@ -169,7 +170,8 @@ object InlineDeletionVectors extends Logging {
 
   /** The actions of each commit of `log` in (`startExclusive`, `endInclusive`], read from the commit files of the
     * snapshot `log` last loaded when it holds them all, so checking a range neither lists nor updates the log. A range
-    * that snapshot doesn't hold, such as one before its checkpoint, is read from the log.
+    * that snapshot doesn't hold, such as one before its checkpoint, is read from the log. So is, with the
+    * [[LookupCache]], one that the log still lists whole.
     */
   private[spark] def commits(
       log: DeltaLog,
@@ -183,10 +185,12 @@ object InlineDeletionVectors extends Logging {
       .map(path => FileNames.deltaVersion(path) -> path)
       .filter { case (version, _) => version > startExclusive && version <= endInclusive }
       .sortBy(_._1)
-    if (files.map(_._1) == (startExclusive + 1L to endInclusive)) {
-      val conf = log.newDeltaHadoopConf()
-      files.iterator.map { case (version, path) => version -> log.store.read(path, conf).map(Action.fromJson) }
-    } else log.getChanges(startExclusive + 1L, failOnDataLoss = failOnDataLoss).takeWhile(_._1 <= endInclusive)
+    if (files.map(_._1) == (startExclusive + 1L to endInclusive))
+      log.listed(startExclusive + 1L, endInclusive).getOrElse {
+        val conf = log.newDeltaHadoopConf()
+        files.iterator.map { case (version, path) => version -> log.store.read(path, conf).map(Action.fromJson) }
+      }
+    else log.commits(startExclusive + 1L, failOnDataLoss = failOnDataLoss).takeWhile(_._1 <= endInclusive)
   }
 
   /** `rows`, the replay of `version` of `log`, stamped with the commit timestamp Delta's change-feed reader gives it. */

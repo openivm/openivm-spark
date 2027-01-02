@@ -114,8 +114,23 @@ class FabricUpstreamKeysCdfSpec extends IvmParitySpecBase("fabric-upstream-keys"
         s"""SELECT CAST(ROW_NUMBER() OVER (ORDER BY f.rid, f.aid) AS INT) AS fact_key, f.rid, f.aid,
            |  COALESCE(c.code_key, -1) AS code_key
            |FROM ${p}_facts f LEFT JOIN ${p}_codes c ON f.code = c.code""".stripMargin
-      explain(s"${p}_fact", fact).getAs[String]("plan") should include(
+      TieOrder.findings(spark, sql(fact).queryExecution.analyzed).map(_.message).mkString should include(
         s"""'openivm.contract.uniqueKey'='["code"]' on `$db`.`${prefix}_codes`"""
+      )
+      // Without that key a repeated code ties its rows, which the order that EXPLAIN reports numbers.
+      explain(s"${p}_tied", fact).getAs[String]("plan") should include(
+        "Completed window ORDER BY with: STRUCT(`rid`, `aid`, `f`.`code`, `code_key`, `c`.`code`)"
+      )
+      create(s"${p}_tied", fact)
+      maintains(
+        s"${p}_tied",
+        fact.replace("f.rid, f.aid)", "f.rid, f.aid, STRUCT(f.rid, f.aid, f.code, c.code_key, c.code))"),
+        Seq(s"${p}_facts", s"${p}_codes"),
+        Seq(
+          s"INSERT INTO ${p}_code_raw VALUES ('e1')",
+          s"DELETE FROM ${p}_code_raw WHERE code = 'e1'",
+          s"INSERT INTO ${p}_code_raw VALUES ('e1')"
+        )
       )
       create(s"IF NOT EXISTS ${p}_codes", codes, Some("""["code"]"""))
       create(s"${p}_fact", fact)

@@ -382,14 +382,17 @@ private[commands] object ClockedCdf {
     val log = head.deltaLog
     val target =
       CdfCreateSnapshots.Source("target", log.dataPath.toString, head.metadata.id, version, head.schema, false)
-    val held = CdfCreateSnapshots.readSnapshot(spark, target)
+    val held       = CdfCreateSnapshots.readSnapshot(spark, target)
+    val partitions = NetProjection.textPartitions(head)
+    def expected(plan: LogicalPlan): DataFrame =
+      NetProjection.storedPartitions(cut.initialRows(spark, plan), partitions)
     if (storedProof) {
       val changed = FloatingSums.derivation(bound) match {
-        case Some(d) => FloatingSums.differs(held, cut.initialRows(spark, d.plan), d)
-        case None    => differs(held, cut.initialRows(spark, bound))
+        case Some(d) => FloatingSums.differs(held, expected(d.plan), d)
+        case None    => differs(held, expected(bound))
       }
       if (changed) throw new ExactTextCdf.StoredRowsChanged(version)
-    } else requireComplete(held, cut.initialRows(spark, bound))
+    } else requireComplete(held, expected(bound))
     cut.verify(spark)
     val after = log.update()
     require(
@@ -790,7 +793,7 @@ private[commands] object ClockedCdf {
           profile.timeStep("stored_rows_proof") {
             verifyBaseline(
               spark,
-              spark.sql(meta.querySql).queryExecution.analyzed,
+              StatementSnapshots.analysis(spark, meta.querySql),
               last,
               baselineRows,
               head,
@@ -1021,7 +1024,7 @@ private[commands] object ClockedCdf {
         require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Byte-exact CDF requires strict file reads")
         val log =
           locked.get(source.name).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, source.dataPath)).get
-        val end = log.getSnapshotAt(source.version)
+        val end = StatementSnapshots.version(log, source.version)
         require(end.version == source.version && end.metadata.id == source.tableId)
         CollectedChangeFeed.changes(
           spark,
