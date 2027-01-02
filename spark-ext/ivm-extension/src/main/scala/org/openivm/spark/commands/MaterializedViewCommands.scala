@@ -5105,7 +5105,8 @@ case class CreateMaterializedViewCommand(
     inputDefaults: Boolean = true,
     refreshExisting: Option[Boolean] = None,
     authoredQueryText: Option[String] = None,
-    windowOrder: Option[StrictWindowBinding] = None
+    windowOrder: Option[StrictWindowBinding] = None,
+    private[commands] val ownedInputCut: Option[CdfCreateSnapshots.Captured] = None
 ) extends LeafRunnableCommand {
 
   override val output: Seq[Attribute] =
@@ -5143,6 +5144,15 @@ case class CreateMaterializedViewCommand(
       }
 
   private def statement(spark: SparkSession): Seq[Row] = {
+    ownedInputCut.foreach { cut =>
+      require(
+        name.table.endsWith("__ivm_data") && refreshPolicy == RefreshPolicy.IncrementalStrict &&
+          !ifNotExists && !orReplace && replacing.isEmpty && refreshExisting.isEmpty &&
+          sourceOptions.isEmpty && !inputDefaults && cut.readsOnlySnapshots && cut.sources.forall(_.tracked),
+        "Owned child CREATE requires a fresh internal STRICT target and exact captured inputs"
+      )
+      cut.verify(spark)
+    }
     val began = System.currentTimeMillis()
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
@@ -5677,7 +5687,8 @@ case class CreateMaterializedViewCommand(
     import MvCommandHelper._
 
     val propagation =
-      if (sourceOptions.nonEmpty) new CdfChangePropagation else ChangePropagationFactory.forSession(spark)
+      if (sourceOptions.nonEmpty || ownedInputCut.nonEmpty) new CdfChangePropagation
+      else ChangePropagationFactory.forSession(spark)
     require(
       !properties.keys.exists(_.equalsIgnoreCase(DeltaSourcePolicy.Property)),
       "Reserved Delta subscription property"
@@ -5918,7 +5929,7 @@ case class CreateMaterializedViewCommand(
     // data table still carries the change feed its consumers read. Changing it
     // to an incremental policy validates the sources then.
     val sourceRules =
-      if (sourceOptions.isEmpty) Map.empty[String, DeltaInputs.Rule]
+      if (sourceOptions.isEmpty && ownedInputCut.isEmpty) Map.empty[String, DeltaInputs.Rule]
       else {
         require(
           refreshPolicy != RefreshPolicy.Full && pinBinding.resolvedPins.isEmpty,
@@ -5928,6 +5939,14 @@ case class CreateMaterializedViewCommand(
           DeltaInputs.resolve(spark, analyzed, sourceOptions, qualNames, Some(name))
         }
       }
+    ownedInputCut.foreach { cut =>
+      require(
+        pinBinding.resolvedPins.isEmpty && cut.versions.keySet == qualNames.toSet &&
+          cut.sources.forall(s => qualSchemas.get(s.name).contains(s.schema)) &&
+          sourceRules.values.forall(rule => !rule.policy.skip),
+        "Owned child inputs differ from the captured exact source cut"
+      )
+    }
     // A non-Delta input has no change feed to validate: INCREMENTAL and INCREMENTAL STRICT refuse it as such.
     if (refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict) {
       val inputs = Incrementalization.inputs(analyzed)
@@ -7227,12 +7246,14 @@ case class CreateMaterializedViewCommand(
           recovered
         case None =>
           if (propagation.mode == ChangeFeedMode.Cdf) {
-            val captured = CdfCreateSnapshots.capture(
-              spark,
-              qualNames,
-              qualSchemas,
-              pinBinding.resolvedPins,
-              physicalInitialPlan
+            val captured = ownedInputCut.getOrElse(
+              CdfCreateSnapshots.capture(
+                spark,
+                qualNames,
+                qualSchemas,
+                pinBinding.resolvedPins,
+                physicalInitialPlan
+              )
             )
             val foreign = managedParents.filter(_.ownerHome.isDefined)
             if (foreign.nonEmpty) {
@@ -7318,6 +7339,12 @@ case class CreateMaterializedViewCommand(
             MvMetadata.changeWatermarkProperties(watermarks) ++ pinnedWatermarks ++ load ++ settings ++ bindings
           }
       }
+    }
+    ownedInputCut.foreach { cut =>
+      require(
+        watermarkProps.get(CdfCreateSnapshots.Property) == cut.properties.get(CdfCreateSnapshots.Property),
+        "Owned child recovery cannot substitute another source cut"
+      )
     }
     val initialClock =
       if (
