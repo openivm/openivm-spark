@@ -13183,7 +13183,53 @@ case class RefreshMaterializedViewCommand(
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
       var projectionOutput         = Option.empty[MvStateLag.ProjectionTarget]
 
+      // Takes the commits of a refresh that fails with `error` back out, which leaves the rows readers see as they were.
+      def takeBack(error: AnalysisException, remember: Snapshot => Unit = _ => ()): Unit = {
+        val head  = publicationBase.deltaLog.update()
+        val wrote = head.version > publicationBase.version && head.metadata.id == publicationBase.metadata.id
+        if (wrote)
+          try remember(head)
+          catch { case NonFatal(e) => error.addSuppressed(e) }
+        // Staged changes go first: a refresh that stops before the restore leaves readers waiting on its commits,
+        // never reading changes of rows the restore took back out.
+        StagingCatalog.withdrawProducedBy(spark, Set(refreshId))
+        CommandConcurrencyInjection.maybePauseBeforeRefusalRestore()
+        if (wrote && RefreshCommitEvidence.restorable(spark, publicationBase, head))
+          RefreshCommitEvidence.restore(spark, publicationBase, head)
+      }
+
+      // Refuses a refresh that could leave stale rows of an empty text partition key (#819). Returns the record that
+      // spares the next refresh the check.
+      def requireStoredPartitions(): Option[(String, String)] = {
+        val head = publicationBase.deltaLog.update()
+        val whole = forcedFull || initializingPolicy || cdfRebaselineReasons.nonEmpty ||
+          meta.refreshType == RefreshTypeCode.FullRefresh || head.metadata.id != publicationBase.metadata.id
+        if (whole || EmptyTextPartitions.columns(head).isEmpty || EmptyTextPartitions.repaired(meta, scopeQuery)) None
+        else
+          profile.timeStep("empty_partition_key_check") {
+            val started = meta.changeWatermarks.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v }
+            def instant(properties: Map[String, String]) =
+              ClockedCdf.recordedInstant(meta.copy(properties = properties)).map(i => org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(i))
+            def empty(versions: Map[String, Long], properties: Map[String, String]) =
+              EmptyTextPartitions.emptyColumn(spark, meta, scopeQuery, versions, instant(properties), head)
+            val before =
+              if (!EmptyTextPartitions.unproven(meta, publicationBase)) None else empty(started, meta.properties)
+            val found = before.orElse {
+              if (!EmptyTextPartitions.wroteNull(head, publicationBase.version)) None
+              else empty(started ++ CdfChangePropagation.consumedVersions(changeBatches), refreshProperties)
+            }
+            found.foreach { column =>
+              val error = EmptyTextPartitions.refusal(sqlIdent(name), column)
+              try takeBack(error)
+              catch { case NonFatal(e) => error.addSuppressed(e) }
+              throw error
+            }
+            Some(EmptyTextPartitions.record(head))
+          }
+      }
+
       def finalizeRefresh(): Unit = {
+        val storedPartitions = requireStoredPartitions()
         // A unique key the view declares holds on every row it publishes. A refresh whose rows repeat it takes its own
         // commits back out with a RESTORE before it fails. That leaves the rows readers see as they were, so the views
         // that read this one keep refreshing against them (#462). Rows a check last proved unique cannot repeat a key
@@ -13200,20 +13246,7 @@ case class RefreshMaterializedViewCommand(
             PublicOutputNames.of(meta.properties),
             "so the refresh published nothing and left the view's rows as they were. Each refresh fails this way " +
               "until no rows repeat the key"
-          ) { error =>
-            val head  = publicationBase.deltaLog.update()
-            val wrote = head.version > publicationBase.version && head.metadata.id == publicationBase.metadata.id
-            // Readers that must wait on these commits name the refusal until a refresh publishes.
-            if (wrote)
-              try MvColumnContract.rememberRefused(spark, name, head, error)
-              catch { case NonFatal(e) => error.addSuppressed(e) }
-            // Staged changes go first: a refresh that stops before the restore leaves readers waiting on its commits,
-            // never reading changes of rows the restore took back out.
-            StagingCatalog.withdrawProducedBy(spark, Set(refreshId))
-            CommandConcurrencyInjection.maybePauseBeforeRefusalRestore()
-            if (wrote && RefreshCommitEvidence.restorable(spark, publicationBase, head))
-              RefreshCommitEvidence.restore(spark, publicationBase, head)
-          }
+          )(error => takeBack(error, MvColumnContract.rememberRefused(spark, name, _, error)))
           profile.appendStep("unique_key_check", s"scope=$scope", (System.nanoTime() - started) / 1000000L)
           record
         }
@@ -13346,7 +13379,7 @@ case class RefreshMaterializedViewCommand(
             repairStarted.fold(Map.empty[String, String])(
               RepairLimit.measured(spark, meta, whole = false, _, profile)
             ) ++
-            clockedTextWindow.flatMap(_.groupedEvidence(dataSnapshot))
+            clockedTextWindow.flatMap(_.groupedEvidence(dataSnapshot)) ++ storedPartitions
         )
         // An incremental refresh publishes the registration it read with new cursors, so a proof is recorded after it.
         if (provedDecimals) ExactDecimalSums.record(spark, name)

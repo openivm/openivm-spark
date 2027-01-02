@@ -955,6 +955,45 @@ private[commands] object DeltaInputRefresh extends Logging {
   /** Refreshes a view with a Delta subscription. `schemaDrift` reports a changed or widened input read and, for an
     * eligible subscription, the cut-specific approval needed to adopt it.
     */
+  // Refuses, before it writes, a refresh that could leave stale rows of an empty text partition key (#819). A view over
+  // one input gets a new empty key only from that input's change rows. Returns whether the stored keys are proven.
+  private def requireStoredPartitions(
+      spark: SparkSession,
+      meta: MvMetadata,
+      query: LogicalPlan,
+      program: ClockedCdf.Program,
+      committed: => CdfCreateSnapshots.Captured,
+      previousMicros: Option[Long],
+      cut: DeltaInputs.Cut,
+      target: Snapshot,
+      profile: RefreshProfile
+  ): Option[Unit] =
+    if (
+      cut.overwrite || cut.projectionOverwrite || EmptyTextPartitions.columns(target).isEmpty ||
+      EmptyTextPartitions.repaired(meta, query)
+    ) None
+    else
+      profile.timeStep("empty_partition_key_check") {
+        def empty(rows: org.apache.spark.sql.DataFrame) = EmptyTextPartitions.emptyColumn(rows, meta, target)
+        val before =
+          if (!EmptyTextPartitions.unproven(meta, target)) None
+          else
+            previousMicros
+              .fold(Option(query))(EvaluationClock.bind(spark, query, _))
+              .flatMap(bound => empty(committed.initialRows(spark, bound)))
+        val inputs = cut.active.map(_.baseTable).distinct match {
+          case Seq(source) if meta.sourceTables.distinct == Seq(source) && cut.feeds.contains(source) =>
+            val rows = cut.feeds(source)
+            val added = rows.where(rows("_change_type").isin("insert", "update_postimage")).drop("_change_type")
+            cut.pinned.withInput(source, () => added)
+          case _ => cut.pinned
+        }
+        before.orElse(empty(inputs.initialRows(spark, program.plan.frozen))).foreach { column =>
+          throw EmptyTextPartitions.refusal(metaName(meta.name), column)
+        }
+        Some(())
+      }
+
   def run(
       spark: SparkSession,
       meta: MvMetadata,
@@ -1841,6 +1880,9 @@ private[commands] object DeltaInputRefresh extends Logging {
       case _                                          => DeltaInputs.requireHistory(view, cut.encoded)
     }
     if (checked.approvals.nonEmpty) cut = cut.copy(encoded = checked.audit(cut.encoded))
+    val storedPartitions =
+      if (!instruction.isInstanceOf[ClockedCdf.Update]) None
+      else requireStoredPartitions(spark, meta, query, program, committed, previousMicros, cut, snapshot, profile)
     if (deferredRepair.nonEmpty) CdfWatermarkCatalog.putAll(spark, view, deferredRepair)
     cut.pinned.verify(spark)
     scope.verifyRoots(spark)
@@ -1910,7 +1952,10 @@ private[commands] object DeltaInputRefresh extends Logging {
                 ExactTextCdf.clockWindowRows(spark, meta, tableId, after.version, clock, program.definition)
             )
           else meta
-        result(spark, nextMeta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
+        val recorded =
+          if (storedPartitions.isEmpty) nextMeta
+          else nextMeta.copy(properties = nextMeta.properties + EmptyTextPartitions.record(after))
+        result(spark, recorded, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
     }
     exact.foreach(_.remember(completed.meta.lastVersion))
     // A quiet subscription need not read the target, but cannot certify it for the next active cut.
