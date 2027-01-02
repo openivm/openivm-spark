@@ -1284,7 +1284,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         profile.timeStep("stored_rows_proof") {
           ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), previous, committed, snapshot, stored)
         }
-        priorWindow.remember(meta.lastVersion)
+        priorWindow.compared()
       }
     lazy val proveExact: Unit =
       if (!replaced && legacyExact && program.proofQuery.isEmpty) {
@@ -1362,7 +1362,7 @@ private[commands] object DeltaInputRefresh extends Logging {
             storedProof = true
           )
         }
-        priorWindow.remember(meta.lastVersion)
+        priorWindow.compared()
       } catch {
         case changed: ExactTextCdf.StoredRowsChanged => changedRows = Some(changed)
         case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>

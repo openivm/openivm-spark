@@ -450,6 +450,10 @@ private[commands] object ClockedCdf {
       }
     }
 
+    // The same input rows in other files can give such a view another result.
+    private def tieDependent(meta: MvMetadata): Boolean =
+      meta.properties.get(TieOrder.DependentKey).contains("true")
+
     /** The saved proof of `meta`'s rows, moved to the ends of `batches`, whose change rows cancel: the definition gives
       * the same rows there. `None` when no saved proof covers the inputs' starts, which leaves the rows unproven.
       */
@@ -477,7 +481,7 @@ private[commands] object ClockedCdf {
         ends.forall { case (name, end) => pinned.versions.get(name).contains(end) } &&
         starts.versions.forall { case (name, start) =>
           meta.changeWatermarks.get(name).contains(ChangeWatermark.DeltaVersion(start))
-        } && window(starts).groupedRecorded(head)
+        } && !tieDependent(meta) && window(starts).groupedRecorded(head)
       ) window(pinned).groupedEvidence(head)
       else None
     }
@@ -630,7 +634,7 @@ private[commands] object ClockedCdf {
         (batches.exists(batch => !keptRows(batch.baseTable)) || !plan.unchanged(last) ||
           plan.isInstanceOf[ClockWindow.Recompute])
       val windowed   = pinned.sources.exists(plan.textWindow)
-      val textWindow = windowed || checkGroups || proveGroups && batches.nonEmpty
+      val textWindow = windowed || checkGroups || proveGroups && batches.nonEmpty && !tieDependent(meta)
       val durableGroups = textWindow && !plan.isInstanceOf[ClockWindow.Recompute] &&
         !meta.properties.contains(DeltaSourcePolicy.Property) && proofQuery.isEmpty
       var provedGroups = false
@@ -714,7 +718,7 @@ private[commands] object ClockedCdf {
               storedProof = checkGroups
             )
           }
-          cut.remember(meta.lastVersion)
+          cut.compared()
           provedGroups = useDurableGroups
         }
       }

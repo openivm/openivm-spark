@@ -15,6 +15,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Project,
   SubqueryAlias,
   Union,
+  View,
   Window
 }
 import org.apache.spark.sql.functions.{col, count, lit}
@@ -113,9 +114,14 @@ private[commands] object ExactTextCdf {
       sql: String,
       clock: Option[String] = None,
       subscription: Option[String] = None,
-      build: Option[String] = None
+      build: Option[String] = None,
+      views: Option[String] = None
   )
   private val verified = ConcurrentHashMap.newKeySet[Key]()
+
+  // The tables, by location and ID, in which this driver wrote rows that Delta may store otherwise since their last
+  // comparison. Its later refreshes still build on what it wrote, but leave no proof of it to another driver.
+  private val altered = ConcurrentHashMap.newKeySet[(String, String)]()
 
   // A source read before a replacement gave it its table ID is known by the ID it had there (#503).
   private def identified(sources: Seq[CdfCreateSnapshots.Source]): Seq[CdfCreateSnapshots.Source] =
@@ -215,7 +221,10 @@ private[commands] object ExactTextCdf {
   }
 
   /** Forgets every proof this JVM made, as a new driver starts with none. */
-  private[spark] def forgetProofsForTesting(): Unit = verified.clear()
+  private[spark] def forgetProofsForTesting(): Unit = {
+    verified.clear()
+    altered.clear()
+  }
 
   /** The property in which a refresh records, for the first refresh of a later driver, that the rows of a version of
     * the view's table are the rows its definition gives at the input versions it consumed, as
@@ -261,7 +270,13 @@ private[commands] object ExactTextCdf {
   /** Whether `target` holds the rows written since `recorded` as they were computed. A file with a NULL text partition
     * key may hold an empty one, so its rows are left for the next driver to compare.
     */
-  private def preservesWrites(spark: SparkSession, target: Snapshot, recorded: Long): Boolean =
+  private def preservesWrites(spark: SparkSession, meta: MvMetadata, target: Snapshot): Boolean = {
+    val table = meta.location -> target.metadata.id
+    if (!writesPreserved(spark, target, meta.lastVersion)) altered.add(table)
+    !altered.contains(table)
+  }
+
+  private def writesPreserved(spark: SparkSession, target: Snapshot, recorded: Long): Boolean =
     preservesTimestamps(spark, target) && {
       val keys = textPartitions(target)
       keys.isEmpty || Try(
@@ -357,10 +372,17 @@ private[commands] object ExactTextCdf {
       meta.querySql,
       Some(clock),
       subscription.map(RewriteLineage.sha256Utf8),
-      MaintenanceBuild.fingerprint(spark)
+      MaintenanceBuild.fingerprint(spark),
+      definition.flatMap(RefreshEvidence.viewDefinitions)
     )
     def known: Boolean                = key.build.nonEmpty && verified.contains(key)
     def remember(version: Long): Unit = if (key.build.nonEmpty) record(key.copy(version = version))
+
+    /** Notes a comparison of all stored rows at [[MvMetadata.lastVersion]]. */
+    def compared(): Unit = {
+      altered.remove(key.target -> key.id)
+      remember(meta.lastVersion)
+    }
 
     private lazy val groupedSources = key.sources.sortBy(_.name)
 
@@ -380,7 +402,7 @@ private[commands] object ExactTextCdf {
         target <- SourceHistory.recordTarget(head, version).values.headOption
         history = SourceHistory.commits(spark, inputs)
         if history.size == groupedSources.size
-        views <- definition.flatMap(RefreshEvidence.viewDefinitions)
+        views <- key.views
       } yield MaintenanceBuild.sha256(
         Seq(ClockedGroupRowsProperty, build, meta.location, key.id, meta.querySql, views, clock, target) ++
           key.subscription ++
@@ -399,7 +421,7 @@ private[commands] object ExactTextCdf {
 
     def groupedEvidence(head: Snapshot): Option[(String, String)] =
       groupedDigest(head, head.version)
-        .filter(_ => preservesWrites(spark, head, meta.lastVersion))
+        .filter(_ => preservesWrites(spark, meta, head))
         .map(d => ClockedGroupRowsProperty -> s"${key.id}@${head.version}:$d")
 
     def groupedRecorded(head: Snapshot): Boolean =
@@ -428,7 +450,8 @@ private[commands] object ExactTextCdf {
         targetId,
         targetVersion,
         identified(cut.sources),
-        meta.querySql
+        meta.querySql,
+        views = definitions
       )
 
     def remember(targetVersion: Long): Unit = record(key(targetVersion, captured))
@@ -473,7 +496,7 @@ private[commands] object ExactTextCdf {
       digest(spark, captured)
         .filter { _ =>
           val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
-          head.version == targetVersion && preservesWrites(spark, head, meta.lastVersion)
+          head.version == targetVersion && preservesWrites(spark, meta, head)
         }
         .map(d => ProvenProperty -> s"$targetId@$targetVersion:$d")
 
@@ -535,8 +558,11 @@ private[commands] object ExactTextCdf {
       )
       val history = versions.collect { case (name, v) if v < inputs(name).version => name }.toSet
       val prior   = captured.atVersions(versions).withCollectedHistory(spark, history)
-      if (meta.properties.get(CdfCreateSnapshots.Property) == prior.properties.get(CdfCreateSnapshots.Property))
-        return "outcome=skipped;reason=create_cut"
+      // CREATE loaded these rows through the catalog views as they were then.
+      if (
+        meta.properties.get(CdfCreateSnapshots.Property) == prior.properties.get(CdfCreateSnapshots.Property) &&
+        query.collectWithSubqueries { case view: View if !MvProjectionSource.isProjection(view) => view }.isEmpty
+      ) return "outcome=skipped;reason=create_cut"
       require(
         prior.sources.forall(s =>
           CdfCreateSnapshots.trackedAtCreate(meta.properties, s.name, s.dataPath, s.tableId, s.version)
@@ -621,6 +647,7 @@ private[commands] object ExactTextCdf {
       }
       val changed = floating.fold(ClockedCdf.differs(stored, expected))(FloatingSums.differs(stored, expected, _))
       if (changed) throw new StoredRowsChanged(targetVersion)
+      altered.remove(meta.location -> targetId)
       record(proof)
       s"outcome=proved;version=$targetVersion"
     }

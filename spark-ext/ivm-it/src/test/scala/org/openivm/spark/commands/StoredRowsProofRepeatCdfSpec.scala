@@ -181,4 +181,26 @@ class StoredRowsProofRepeatCdfSpec extends IvmParitySpecBase("stored-rows-proof-
     spark.table("srn_part_mv").where("k IS NULL").count() shouldBe 1L
     saved shouldBe false
   }
+
+  it("saves no proof of such rows after a later refresh of the same driver either") {
+    sql("CREATE TABLE srn_key USING DELTA AS SELECT 1 AS id, 'a' AS name, 'k' AS k")
+    sql(
+      "CREATE MATERIALIZED VIEW srn_key_mv PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS " +
+        "SELECT id, upper(name) AS name, k FROM srn_key"
+    )
+    def saved: Boolean =
+      meta("srn_key_mv").properties
+        .get(ExactTextCdf.ProvenProperty)
+        .exists(_.contains(s"@${mvDataVersion("srn_key_mv")}:"))
+    def insert(row: String): Unit = {
+      sql(s"INSERT INTO srn_key VALUES $row")
+      refreshMv("srn_key_mv")
+    }
+    insert("(2, 'b', 'k')")
+    saved shouldBe true
+    insert("(3, 'c', '')")
+    saved shouldBe false
+    insert("(4, 'd', 'k')")
+    saved shouldBe false
+  }
 }
