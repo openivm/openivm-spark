@@ -13,18 +13,27 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BindReferences, Expression, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.physical.RoundRobinPartitioning
 import org.apache.spark.sql.execution.{
   BinaryExecNode,
+  CoalescedPartitionSpec,
   CollapseCodegenStages,
+  ColumnarToRowExec,
+  InputAdapter,
   LeafExecNode,
   LocalTableScanExec,
+  ProjectExec,
   RDDScanExec,
   SparkPlan,
-  SQLExecution
+  SQLExecution,
+  WholeStageCodegenExec
 }
-import org.apache.spark.sql.execution.exchange.EnsureRequirements
+import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.exchange.{EnsureRequirements, REPARTITION_BY_NUM, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.{ThreadUtils, Utils}
+import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.optimizer.BroadcastBoundedSides
 
 /** Statistics only nominate a build side. Ship the measured Spark hash table, or that of the rows a few probe rows
@@ -43,9 +52,10 @@ case class BudgetedHashJoinExec(
   private def shuffled                = SortMergeJoinExec(leftKeys, rightKeys, joinType, condition, left, right)
   override def output: Seq[Attribute] = shuffled.output
   override lazy val metrics: Map[String, SQLMetric] = Map(
-    "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"),
-    "dataSize"      -> SQLMetrics.createSizeMetric(sparkContext, "built relation bytes broadcast"),
-    "fallback"      -> SQLMetrics.createMetric(sparkContext, "shuffle fallbacks")
+    "numOutputRows"   -> SQLMetrics.createMetric(sparkContext, "number of output rows"),
+    "dataSize"        -> SQLMetrics.createSizeMetric(sparkContext, "built relation bytes broadcast"),
+    "fallback"        -> SQLMetrics.createMetric(sparkContext, "shuffle fallbacks"),
+    "probePartitions" -> SQLMetrics.createMetric(sparkContext, "row-balanced probe partitions")
   )
 
   override protected def doExecute(): RDD[InternalRow] = {
@@ -110,8 +120,9 @@ case class BudgetedHashJoinExec(
         catch { case e: ExecutionException if e.getCause != null => throw e.getCause }
       measured match {
         // Runtime joins need their own codegen pass, without revisiting already prepared child pipelines.
-        case Some(table) => return broadcast(buildSide, BudgetedBroadcastInput(build.output, table), probeRows)
-        case None        =>
+        case Some(table) =>
+          return broadcast(buildSide, BudgetedBroadcastInput(build.output, table), balancedProbe(probe, probeRows))
+        case None =>
           // Every join type here keeps only the build rows that match. Of a large lookup probed by a few changed rows
           // these can fit, and finding them doesn't shuffle the lookup.
           for {
@@ -146,6 +157,55 @@ case class BudgetedHashJoinExec(
 
   private def scan(plan: SparkPlan, rows: RDD[InternalRow], name: String) =
     RDDScanExec(plan.output, rows, name, plan.outputPartitioning, plan.outputOrdering)
+
+  private def probeShuffle(plan: SparkPlan): Option[AQEShuffleReadExec] = plan match {
+    case read: AQEShuffleReadExec if read.getClass == classOf[AQEShuffleReadExec] => Some(read)
+    case project: ProjectExec if project.expressions.forall(_.deterministic)      => probeShuffle(project.child)
+    case rows: ColumnarToRowExec                                                  => probeShuffle(rows.child)
+    case adapter: InputAdapter                                                    => probeShuffle(adapter.child)
+    case generated: WholeStageCodegenExec                                         => probeShuffle(generated.child)
+    case _                                                                        => None
+  }
+
+  /** Use completed shuffle statistics, never another evaluation of an upstream join or aggregate. */
+  private def balancedProbe(plan: SparkPlan, input: RDDScanExec): SparkPlan = {
+    if (
+      !FeatureGate.enabled(session) || !condition.forall(_.deterministic) ||
+      !SQLConf.get.getConfString(FeatureGate.TextScanGuardScopeKey, "false").equalsIgnoreCase("true")
+    ) return input
+    val candidate = probeShuffle(plan).flatMap { read =>
+      read.child match {
+        case stage: ShuffleQueryStageExec
+            if stage.isMaterialized && read.partitionSpecs.forall(_.isInstanceOf[CoalescedPartitionSpec]) =>
+          for {
+            rows  <- stage.getRuntimeStatistics.rowCount if rows >= BalancedJoinInputExec.MinRows
+            stats <- stage.mapStats
+          } yield {
+            val bytes = read.partitionSpecs.collect { case spec: CoalescedPartitionSpec =>
+              stats.bytesByPartitionId
+                .slice(spec.startReducerIndex, spec.endReducerIndex)
+                .foldLeft(BigInt(0))((sum, n) => sum + n)
+            }
+            val useful = (rows + BalancedJoinInputExec.RowsPerTask - 1) / BalancedJoinInputExec.RowsPerTask
+            val target = useful.min(BigInt(sparkContext.defaultParallelism.max(1))).toInt
+            (bytes.sum, bytes.max, target)
+          }
+        case _ => None
+      }
+    }
+    candidate match {
+      case Some((total, largest, target)) if target >= 2 && largest > (total / target) * 2 =>
+        longMetric("probePartitions") += target
+        SQLMetrics.postDriverMetricUpdates(
+          sparkContext,
+          sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY),
+          Seq(longMetric("probePartitions"))
+        )
+        val shuffled = ShuffleExchangeExec(RoundRobinPartitioning(target), input, REPARTITION_BY_NUM)
+        RDDScanExec(plan.output, shuffled.execute(), "row-balanced measured probe")
+      case _ => input
+    }
+  }
 
   /** The rows of `plan`, or None if they exceed `budget`.
     *
