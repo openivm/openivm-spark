@@ -113,6 +113,41 @@ class RepairRefusalCdfSpec extends IvmParitySpecBase("repair-refusal") with CdfM
     refuses()
   }
 
+  it("records a grouped trial under its repair family") {
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map("spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true")
+    ) {
+      sql("CREATE TABLE rrt_cores (machine STRING, cores INT) USING DELTA")
+      sql("INSERT INTO rrt_cores VALUES ('a', 1), ('b', 2)")
+      val view = "rrt_systems"
+      val body =
+        "SELECT machine, COUNT(DISTINCT cores) AS n, MAX(cores) AS hi, MIN(cores) AS lo " +
+          "FROM rrt_cores GROUP BY machine"
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
+      val stored = MvCatalog.lookup(spark, identifier(view)).get
+      stored.refreshType shouldBe org.openivm.spark.common.RefreshTypeCode.GroupRecompute
+      MvCatalog.upsert(
+        spark,
+        stored.copy(properties =
+          stored.properties - RepairLimit.RepairMsProperty +
+            (RepairLimit.ComputeMsProperty -> RepairLimit.recorded(600000L, RepairLimit.cluster(spark)))
+        )
+      )
+      val before = steps(view).map(_.refreshId).toSet
+      sql("INSERT INTO rrt_cores VALUES ('a', 3)")
+      refreshMv(view)
+      assertMvCorrect(view, body)
+      MvCatalog.lookup(spark, identifier(view)).get.lastVersion should be > stored.lastVersion
+      val added = steps(view).filterNot(step => before(step.refreshId))
+      val trial = added.filter(s => s.stepName == "group_repair_limit" && s.detail.startsWith("decision=trial;"))
+      trial.size shouldBe 1
+      trial.head.detail should include(";compute_ms=600000")
+      trial.head.detail.split("repair_ms=", 2)(1).takeWhile(_ != ';').toLong should be > 0L
+      added.exists(_.stepName == "window_repair_limit") shouldBe false
+    }
+  }
+
   it("computes a joined group view whose repair refuses") {
     sql("CREATE TABLE rrg_os (machine STRING, started BIGINT, os STRING) USING DELTA")
     sql("CREATE TABLE rrg_cores (machine STRING, cores INT) USING DELTA")

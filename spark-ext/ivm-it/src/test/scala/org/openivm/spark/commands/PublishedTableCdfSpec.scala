@@ -68,18 +68,45 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     val newer = meta(mv)
     MvCatalog.updateProperties(spark, newer.name, newer.properties + (key -> (supported + 1).toString))
     val before = (meta(mv), mvDataVersion(mv), head(out).version)
-    sql(s"INSERT INTO $src VALUES (4)")
     def refuse(action: => Any): Unit = {
       val error = intercept[IllegalStateException](action)
       error.getMessage should include(s"requires OpenIVM feature level ${supported + 1}")
       error.getMessage should include("Use the newer OpenIVM JAR, or DROP and CREATE")
       (meta(mv), mvDataVersion(mv), head(out).version) shouldBe before
     }
+    Seq(mv, s"${spark.catalog.currentDatabase}.$mv").foreach { name =>
+      refuse(sql(cine.replace(s"EXISTS $mv ", s"EXISTS $name ")).collect())
+    }
+    sql(s"INSERT INTO $src VALUES (4)")
     refuse(sql(cine).collect())
     refuse(refreshMv(mv))
     refuse(PublishedTable.publish(spark, newer.name, None, "future-feature-level", rebuild = false))
     sql(s"DROP MATERIALIZED VIEW $mv")
     MvCatalog.lookupReadOnly(spark, newer.name) shouldBe None
+  }
+
+  it("checks a qualified stored feature level before a bare-name warm CREATE") {
+    val source    = "pub_feature_qualified_src"
+    val bare      = "pub_feature_qualified_mv"
+    val qualified = s"${spark.catalog.currentDatabase}.$bare"
+    val body      = s"SELECT k FROM $source"
+    sql(s"CREATE TABLE $source(k INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1)")
+    sql(s"CREATE MATERIALIZED VIEW $qualified REFRESH POLICY INCREMENTAL STRICT AS $body")
+    val stored = meta(qualified)
+    stored.name.database shouldBe Some(spark.catalog.currentDatabase)
+    val newer = MaterializedViewLifecycle.FeatureLevel + 1
+    MvCatalog.updateProperties(
+      spark,
+      stored.name,
+      stored.properties + (MaterializedViewLifecycle.FeatureLevelKey -> newer.toString)
+    )
+    val before = (meta(qualified), mvDataVersion(qualified))
+    val error = intercept[IllegalStateException] {
+      sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS $bare REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+    }
+    error.getMessage should include(s"requires OpenIVM feature level $newer")
+    (meta(qualified), mvDataVersion(qualified)) shouldBe before
   }
 
   Seq("append", "copy", "dv").foreach { layout =>
