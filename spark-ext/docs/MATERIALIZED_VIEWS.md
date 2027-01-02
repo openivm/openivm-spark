@@ -1029,6 +1029,11 @@ entries and then its original entry sequence; a computed or unsupported MAP
 is not guessed. EXPLAIN lists the added terms in `completed_window_orders`,
 and the CREATE profile lists them under `complete_window_order`.
 
+When two readers use different columns of the same ranked CTE, they still
+share one winner. The order may include a proven upstream key made of stored
+columns rather than force a cast that one reader would not evaluate. If the
+remaining terms do not determine the result for **every** reader, STRICT refuses.
+
 Completing the order selects one result the authored query already permits.
 Rows identical in every observable field are interchangeable.
 The registered query includes the tie-breaker, so refresh

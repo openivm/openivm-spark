@@ -170,7 +170,8 @@ private[commands] object StrictWindowOrder {
       windows: Seq[Window],
       saved: Option[Seq[String]],
       live: Set[ExprId],
-      legacy: Boolean
+      legacy: Boolean,
+      keys: UniqueKeys
   ): Option[(String, Seq[String])] = {
     if (windows.size == 1) return terms(windows.head, saved, live, legacy)
     val inputs = windows.map(w => from(w.child))
@@ -178,10 +179,21 @@ private[commands] object StrictWindowOrder {
     if (!inputs.forall(_.schema == schema)) return None
     // An omitted derived value may already be fixed by these fields (for example a unique upstream winner).
     // The final window proof must still cover every value observed by every copy.
-    val used = schema.fields.indices.filter { i =>
-      inputs.exists(p => live(p.output(i).exprId)) &&
-      (legacy || inputs.forall(p => live(p.output(i).exprId) || storedColumn(p, p.output(i))))
-    }
+    val wanted = schema.fields.indices.filter(i => inputs.exists(p => live(p.output(i).exprId)))
+    val safe =
+      wanted.filter(i => legacy || inputs.forall(p => live(p.output(i).exprId) || storedColumn(p, p.output(i))))
+    val key =
+      if (safe.size == wanted.size) Nil
+      else
+        inputs
+          .map(keys.outputKeyPositions)
+          .reduce(_ intersect _)
+          .toSeq
+          .filter(_.forall(i => inputs.forall(p => storedColumn(p, p.output(i)))))
+          .sortBy(k => (k.size, k.mkString(",")))
+          .headOption
+          .getOrElse(Nil)
+    val used = (safe ++ key).distinct.sorted
     val choices = windows.zip(inputs).map { case (w, p) =>
       val columns = used.map(p.output)
       terms(w, saved, columns.iterator.map(_.exprId).toSet, legacy)
@@ -333,7 +345,7 @@ private[commands] object StrictWindowOrder {
         .groupBy(_._1)
         .flatMap { case (at, occurrences) =>
           if (occurrences.exists(_._2._2))
-            sharedTerms(occurrences.map(_._2._1), savedColumns.get(at.start), live, legacy).map(at -> _)
+            sharedTerms(occurrences.map(_._2._1), savedColumns.get(at.start), live, legacy, keys).map(at -> _)
           else None
         }
       if (targets.isEmpty) return unchanged

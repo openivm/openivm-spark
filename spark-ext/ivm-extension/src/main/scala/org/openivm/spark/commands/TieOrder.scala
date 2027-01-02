@@ -775,6 +775,8 @@ private[commands] final class UniqueKeys(
 
   def keysOf(plan: LogicalPlan): Set[ExpressionSet] = Try(marked(plan).distinctKeys).getOrElse(Set.empty)
 
+  def outputKeyPositions(plan: LogicalPlan): Set[Seq[Int]] = positions(plan, keysOf(plan)).toSet
+
   /** The columns of `plan` whose value in a row `known` fixes: known columns, deterministic functions of fixed
     * columns that keep the equality those columns are fixed up to (see [[UniqueKeys.agreement]]), and every column of
     * a subtree once one of its unique keys is fixed. Each is marked by whether the rows hold the same value of it, as

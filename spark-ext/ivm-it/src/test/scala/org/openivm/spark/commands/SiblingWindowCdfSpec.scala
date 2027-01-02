@@ -59,14 +59,14 @@ class SiblingWindowCdfSpec extends IvmParitySpecBase("sibling-window") with CdfM
       |    SELECT *,row_number() OVER (PARTITION BY k ORDER BY t DESC) n FROM one
       |  ) b WHERE n=1
       |)
-      |SELECT x.k,x.id,x.amount,z.m FROM picked x JOIN (SELECT k,max(t) m FROM picked GROUP BY k) z ON x.k=z.k
+      |SELECT x.k,x.amount,z.m FROM picked x JOIN (SELECT k,max(t) m FROM picked GROUP BY k) z ON x.k=z.k
       |""".stripMargin
     MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "true")) {
       create("ssk_nested_mv", "INCREMENTAL STRICT", query)
-      assertMvCorrect("ssk_nested_mv", "SELECT * FROM VALUES (1,1,5,8) t(k,id,amount,m)")
+      assertMvCorrect("ssk_nested_mv", "SELECT * FROM VALUES (1,5,8) t(k,amount,m)")
       sql("INSERT INTO ssk_nested VALUES (1,2,9,'6')")
       refresh("ssk_nested_mv").getAs[String]("outcome") shouldBe "incremental_executed"
-      assertMvCorrect("ssk_nested_mv", "SELECT * FROM VALUES (1,2,6,9) t(k,id,amount,m)")
+      assertMvCorrect("ssk_nested_mv", "SELECT * FROM VALUES (1,6,9) t(k,amount,m)")
     }
   }
 
