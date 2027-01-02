@@ -424,6 +424,19 @@ class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = 
         }
         spark.sql(s"REFRESH MATERIALIZED VIEW $view")
         parity(query)
+        if (!point.startsWith("finalize")) {
+          val recovered = snapshot(spark)
+          recovered.version shouldBe before.version + (if (point == "before") 1L else 0L)
+          val files = recovered.allFiles.collect().toSet
+          (1 to 2).foreach { _ =>
+            spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+            val idle = snapshot(spark)
+            idle.version shouldBe recovered.version
+            idle.metadata shouldBe recovered.metadata
+            idle.allFiles.collect().toSet shouldBe files
+            parity(query)
+          }
+        }
         spark.sql(s"INSERT INTO $input VALUES (3,15),(4,10)")
         spark.sql(s"REFRESH MATERIALIZED VIEW $view")
         parity(query)

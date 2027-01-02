@@ -248,9 +248,15 @@ its acknowledgement, it validates the existing declaration and destination
 but leaves rows and metadata unchanged for REFRESH to recover. The MV's
 committed state can be ahead of publication, never use an unacknowledged cut
 as a source. A committed publication records its cursor atomically with the
-rows; an idle refresh advances only metadata. Row-local changes use signed
+rows. An ordinary idle refresh leaves the public table's version, files and
+receipt unchanged when its current version is exactly the recorded receipt
+and the acknowledged backing cut has not advanced. Identity, schema and
+catalog guards still run; foreign commits and unfinished publications retain
+their recovery checks. Row-local changes use signed
 backing images when available; deletes use deletion vectors where supported
-or rewrite touched files. A limit or absent feed can require comparing both
+or rewrite touched files. Signed projection replacements and publication deletes
+can skip files using known partition values or supported Delta statistics.
+A limit or absent feed can require comparing both
 snapshots. The first changed text publication after upgrading a legacy
 publisher compares the snapshots once to repair any normalized UTF-8 copies.
 Use `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1 FULL` for an explicit
@@ -1768,7 +1774,10 @@ Its keys must have an exact type: not `FLOAT` or `DOUBLE`, a collated string
 or a nested type. For the first two kinds, one `MERGE` inserts each new key,
 replaces a stored winner that an appended row ranks before, and adds the
 appended counts, sums and extremes to a stored group. A key whose row the
-appends don't change keeps it. With deletion vectors, which views use by
+appends don't change keeps it. When a key is `sha2(to_json(struct(...)), 256)`
+and the view also outputs an integer field of that struct as is, such as the
+event time, the `MERGE` reads only files whose statistics can hold the appended
+rows' values of that column (#804). With deletion vectors, which views use by
 default, it also keeps its file, so the view's change feed holds only rows that
 changed. For a target of at most 16 MiB, a merge with a proven update uses
 copy-on-write unless the session explicitly configures Delta's merge vectors. This avoids
@@ -3634,6 +3643,11 @@ A projected boolean flag based on `current_timestamp()` or `now()` can use
 stable. Each refresh checks for flag changes, including within one day, at
 the recorded instant. Timestamp-based integer ages do not use this fallback.
 
+A calendar repair with a proven direct temporal lookup can keep the owner
+and date together. Both change images are checked against the original
+interval boundaries, including open ends. Other lookups keep the broader
+repair when that narrower scope cannot be proven.
+
 ### Stored groups
 
 When a CDF refresh depends on prior groups, a new driver replays the recorded
@@ -4495,6 +4509,16 @@ Set `spark.openivm.refresh.windowTupleSlice.enabled=false` to replace every
 partition the per-column scope reaches again.
 
 ## Refresh timing
+
+Plain-table publishers record `publish` around the complete publication, including
+receipt validation and catalog work. Its `publish_read`, `publish_write` and
+`publish_commit` intervals cover net-change materialization and row location,
+Parquet/deletion-vector writes, and the Delta commit including its synchronous
+hooks, respectively. A phase can have several intervals; sum those with the same
+name, but do not add them to their enclosing `publish` interval. Time not covered
+by these inner intervals remains visible in `publish`. An unchanged receipt has
+no write or commit interval. Each observed interval includes its monotonic start,
+duration and success/failure status.
 
 With `spark.openivm.profile.refresh=true` and synchronous remote backup enabled,
 `SHOW OPENIVM REFRESH PROFILE` includes `state_backup` for the required durable state backup, `after_query_span`

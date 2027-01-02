@@ -3038,6 +3038,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               project(keys, terms.map(through(_, g.generatorOutput, keys.output)))
             )
           case g: Generate if terms.forall(_.references.subsetOf(g.child.outputSet)) => affected(g.child, terms)
+          // EXPLODE is row-local: both change images already witness every affected generated key.
+          case g: Generate if g.generator.isInstanceOf[Explode] && directLookup(g.child, filters = true) =>
+            val used    = g.generator.references ++ AttributeSet(terms.flatMap(_.references))
+            val columns = g.child.output.filter(used.contains)
+            affected(g.child, columns).map { images =>
+              val child = Project(
+                columns.zip(images.output).map { case (original, image) =>
+                  Alias(image, original.name)(exprId = original.exprId, qualifier = original.qualifier)
+                },
+                images
+              )
+              project(g.copy(child = child, unrequiredChildIndex = Nil), terms)
+            }
           // Each generated row comes from one input row. Find the changed input rows by the input columns the key
           // inherits, or else those the generator reads, replay them in both images and generate them again.
           case g: Generate =>

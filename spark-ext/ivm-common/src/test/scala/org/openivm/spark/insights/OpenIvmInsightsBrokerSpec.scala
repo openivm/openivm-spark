@@ -1,6 +1,7 @@
 package org.openivm.spark.insights
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobEnd}
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.insights.OpenIvmInsightsContract.{
   BranchCode,
@@ -487,6 +488,100 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
       OpenIvmInsightsBroker.activeMetricRequestCount(spark) shouldBe 0
 
       spark.sql(s"DROP TABLE IF EXISTS $tableName")
+    }
+
+    it("returns from END while a listener lags, and completes the request with its metrics afterwards") {
+      val caughtUp = new CountDownLatch(1)
+      val slow = new SparkListener {
+        override def onJobEnd(event: SparkListenerJobEnd): Unit = {
+          caughtUp.await(4, TimeUnit.SECONDS)
+          ()
+        }
+      }
+      spark.sparkContext.addSparkListener(slow)
+      try {
+        OpenIvmInsightsBroker
+          .begin(
+            spark,
+            "lagging",
+            "run-lagging",
+            "node-lagging",
+            Some("materialized_view"),
+            Some("analytics.lagging_mv")
+          )
+        retained += "lagging"
+        spark.sparkContext.parallelize(1 to 8, 2).count() shouldBe 8L
+        val start = System.nanoTime()
+        OpenIvmInsightsBroker.end(spark, "lagging", succeeded = true)
+        (System.nanoTime() - start) / 1000000L should be < 2000L
+        spark.sparkContext.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty) shouldBe null
+        OpenIvmInsightsBroker.page(spark, "lagging", 0L, 100).status.terminal shouldBe false
+        intercept[IllegalArgumentException] {
+          OpenIvmInsightsBroker.annotateMvQueryHashDecision(
+            spark,
+            MvQueryHashDecision(
+              "analytics.lagging_mv",
+              "0123456789abcdef0123456789abcdef",
+              "fedcba9876543210fedcba9876543210",
+              MvQueryHashDecision.RebuildPolicy,
+              MvQueryHashDecision.RebuildDecision,
+              "query_hash_changed"
+            ),
+            Some("lagging")
+          )
+        }.getMessage should include(FailureCode.ActiveCaptureRequired)
+        // A repeated END is no error, and one with another status still is.
+        OpenIvmInsightsBroker.end(spark, "lagging", succeeded = true)
+        intercept[IllegalArgumentException] {
+          OpenIvmInsightsBroker.end(spark, "lagging", succeeded = false)
+        }.getMessage should include(FailureCode.EndStatusConflict)
+      } finally caughtUp.countDown()
+      try {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        while (!OpenIvmInsightsBroker.page(spark, "lagging", 0L, 100).status.terminal && System.nanoTime() < deadline)
+          Thread.sleep(20)
+        val page = OpenIvmInsightsBroker.page(spark, "lagging", 0L, 100)
+        page.status.captureStatus shouldBe CaptureStatus.Complete
+        page.events.map(_.code) should not contain OpenIvmInsightsContract.Code.MvQueryHashDecisionAnnotated
+        val event   = page.events.find(_.code == OpenIvmInsightsContract.Code.RegularSparkCompleted).get
+        val metrics = mapper.readTree(event.detailsJson.get).path(DetailField.Metrics)
+        metrics.path(OpenIvmInsightsContract.MetricField.TaskCount).asLong() shouldBe 2L
+      } finally spark.sparkContext.removeSparkListener(slow)
+    }
+
+    it("keeps the ID of a request released while it ends until its events arrived") {
+      val caughtUp = new CountDownLatch(1)
+      val slow = new SparkListener {
+        override def onJobEnd(event: SparkListenerJobEnd): Unit = {
+          caughtUp.await(4, TimeUnit.SECONDS)
+          ()
+        }
+      }
+      def reserve(): Unit =
+        OpenIvmInsightsBroker.begin(spark, "reused", "run-reused", "node-reused", None, None, detached = true)
+      spark.sparkContext.addSparkListener(slow)
+      try {
+        begin("reused")
+        // The second job's events wait behind the first job's end.
+        (1 to 2).foreach(_ => spark.sparkContext.parallelize(1 to 8, 2).count() shouldBe 8L)
+        OpenIvmInsightsBroker.end(spark, "reused", succeeded = true)
+        OpenIvmInsightsBroker.release(spark, "reused")
+        OpenIvmInsightsBroker.page(spark, "reused", 0L, 100).status.captureStatus shouldBe CaptureStatus.Missing
+        intercept[IllegalArgumentException](reserve()).getMessage should include(FailureCode.CaptureExists)
+        caughtUp.countDown()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        while (OpenIvmInsightsBroker.activeMetricRequestCount(spark) > 0 && System.nanoTime() < deadline)
+          Thread.sleep(20)
+        reserve()
+        OpenIvmInsightsBroker.end(spark, "reused", succeeded = true)
+        val page = OpenIvmInsightsBroker.page(spark, "reused", 0L, 100)
+        page.status.captureStatus shouldBe CaptureStatus.Complete
+        val event = page.events.find(_.code == OpenIvmInsightsContract.Code.RegularSparkCompleted).get
+        mapper.readTree(event.detailsJson.get).path(DetailField.Metrics).isMissingNode shouldBe true
+      } finally {
+        caughtUp.countDown()
+        spark.sparkContext.removeSparkListener(slow)
+      }
     }
 
     it("emits R3 with safe failure identity and no exception-message leakage") {

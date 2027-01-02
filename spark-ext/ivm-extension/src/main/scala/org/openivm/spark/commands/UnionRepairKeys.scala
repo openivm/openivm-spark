@@ -7,21 +7,32 @@ import org.apache.spark.sql.catalyst.expressions.{
   Attribute,
   AttributeMap,
   AttributeSet,
+  BinaryExpression,
   CaseWhen,
   Cast,
   Coalesce,
+  DateAdd,
+  DateSub,
   EqualNullSafe,
   EqualTo,
   Explode,
   Expression,
+  ExtractANSIIntervalDays,
   GetStructField,
   GreaterThan,
+  GreaterThanOrEqual,
+  IsNotNull,
+  IsNull,
+  LessThan,
+  LessThanOrEqual,
   Literal,
+  Or,
   RLike,
   Md5,
   Sha2,
   Stack,
   SpecifiedWindowFrame,
+  TryEval,
   UnboundedFollowing,
   UnboundedPreceding,
   WindowExpression,
@@ -32,7 +43,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{BooleanType, DataType, LongType, StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, DateType, LongType, StringType, StructType, TimestampType}
 import scala.util.control.NonFatal
 
 /** Derive repair keys for UNION ALL queries and joined window partitions.
@@ -153,6 +164,55 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       }
   }
 
+  // A right-side preimage can reopen an older match. Probe both images
+  // with the original endpoint tests, including an open-ended interval.
+  private def temporalBounds(join: Join, owner: LogicalPlan, images: LogicalPlan): Option[Expression] = {
+    def temporal(e: Expression): Boolean = e.dataType == DateType || e.dataType == TimestampType
+    def point(e: Expression): Boolean = e match {
+      case a: Attribute                                        => temporal(a) && owner.outputSet.contains(a)
+      case c: Cast if temporal(c)                              => point(c.child)
+      case DateAdd(start, _: Literal)                          => point(start)
+      case DateAdd(start, ExtractANSIIntervalDays(_: Literal)) => point(start)
+      case DateSub(start, _: Literal)                          => point(start)
+      case shift: BinaryExpression if Set("TimeAdd", "TimestampAddInterval")(shift.getClass.getSimpleName) =>
+        point(shift.left) && shift.right.isInstanceOf[Literal]
+      case _ => false
+    }
+    def endpoint(e: Expression): Boolean = e match {
+      case a: Attribute => temporal(a) && images.outputSet.contains(a)
+      case _            => false
+    }
+    def bound(e: Expression): Option[(Expression, Expression)] = e match {
+      case _: GreaterThan | _: GreaterThanOrEqual | _: LessThan | _: LessThanOrEqual =>
+        val l    = e.children.head
+        val r    = e.children.last
+        val axis = if (point(l) && endpoint(r)) Some(0) else if (point(r) && endpoint(l)) Some(1) else None
+        axis.map { i =>
+          val value = e.children(i)
+          val predicate = value match {
+            case _: Attribute => e
+            case _ =>
+              val safe       = TryEval(value)
+              val comparison = e.withNewChildren(e.children.updated(i, safe))
+              // A probe can read facts the final query filters out. Never prune on arithmetic overflow.
+              Or(comparison, And(IsNull(safe), IsNotNull(value.references.head)))
+          }
+          e.children(1 - i) -> predicate
+        }
+      case _ => None
+    }
+    join.condition.toSeq
+      .flatMap(splitConjunctivePredicates)
+      .flatMap {
+        case Or(test, isNull @ IsNull(e)) =>
+          bound(test).collect { case (edge, predicate) if edge.semanticEquals(e) => Or(predicate, isNull) }
+        case Or(isNull @ IsNull(e), test) =>
+          bound(test).collect { case (edge, predicate) if edge.semanticEquals(e) => Or(predicate, isNull) }
+        case test => bound(test).map(_._2)
+      }
+      .reduceOption(And(_, _))
+  }
+
   // Multi-DISTINCT expands one fact into several independent sets. Repair
   // whole groups so deleting one copy need not retract a still-present value.
   def distinctCounts(plan: LogicalPlan): Boolean = plan match {
@@ -218,7 +278,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         output: Expression,
         includeImages: Boolean = false,
         matches: (Expression, Expression) => Expression = EqualNullSafe.apply,
-        previous: Option[Lookup] = None
+        previous: Option[Lookup] = None,
+        bounds: Option[Expression] = None
     )
     final case class Arm(
         source: String,
@@ -593,9 +654,17 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
                 }
               trace(other, foreign).map { arm =>
                 require(windowSlice || arm.lookup.isEmpty)
+                val bounds =
+                  if (
+                    bindCalendar.nonEmpty && !useCurrentOwner && j.joinType == LeftOuter && windows.isEmpty &&
+                    sourceOf(lookup.owner).nonEmpty && sourceOf(other).nonEmpty &&
+                    lookup.previous.isEmpty && !lookup.includeImages && arm.lookup.isEmpty && arm.replay.isEmpty
+                  )
+                    temporalBounds(j, lookup.owner, other)
+                  else None
                 def link(step: Lookup): Lookup = step.previous match {
                   case Some(prev) => step.copy(previous = Some(link(prev)))
-                  case None       => step.copy(matches = equality(nullSafe), previous = arm.lookup)
+                  case None       => step.copy(matches = equality(nullSafe), previous = arm.lookup, bounds = bounds)
                 }
                 arm.copy(lookup = Some(link(lookup)))
               }
@@ -706,10 +775,11 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       case e @ (_: EqualNullSafe | _: EqualTo) => Some(e.getClass)
       case _                                   => None
     }
-    val widened = bindCalendar.nonEmpty && !useCurrentOwner && simple.nonEmpty && attempts.size > simple.size && {
+    val widened = bindCalendar.nonEmpty && !useCurrentOwner && attempts.size > proofs.size && {
       val indices = attempts.head._2.indices
       attempts.forall(_._2.size == indices.size) &&
-      indices.exists(i => attempts.forall(_._2(i).lookup.isEmpty)) &&
+      ((simple.nonEmpty && indices.exists(i => attempts.forall(_._2(i).lookup.isEmpty))) ||
+        indices.forall(i => attempts.forall(_._2(i).lookup.forall(_.bounds.nonEmpty)))) &&
       indices.forall { i =>
         val arms  = attempts.map(_._2(i))
         val steps = arms.flatMap(_.lookup)
@@ -718,7 +788,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           steps.forall { step =>
             step.previous.isEmpty && !step.includeImages && (step.owner eq first.owner) &&
             step.joinKey.semanticEquals(first.joinKey) && matchKind(step).nonEmpty &&
-            matchKind(step) == matchKind(first)
+            matchKind(step) == matchKind(first) && step.bounds == first.bounds
           } && arms.forall(_.key.semanticEquals(arms.head.key))
         })
       }
@@ -796,18 +866,35 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         Alias(through(key, attrs, columns), output.name)()
       }
       val projected = Project(keys, delta)
+      def matchingOwners(step: Lookup, probe: LogicalPlan, relation: LogicalPlan, joinOn: Expression): LogicalPlan = {
+        val equality = step.matches(joinOn, probe.output.head)
+        val (effect, condition) = step.bounds match {
+          case Some(bounds) =>
+            val imageRefs = attrs.filter(bounds.references.contains)
+            val aliases = imageRefs.map { a =>
+              Alias(through(a, attrs, columns), s"openivm_interval_${a.name}")()
+            }
+            val expanded = probe match {
+              case p: Project => p.copy(projectList = p.projectList ++ aliases)
+              case _          => throw new IllegalStateException("Temporal lookup requires direct change images")
+            }
+            val refs  = AttributeMap(imageRefs.zip(aliases.map(_.toAttribute)))
+            val range = bounds.transformUp { case a: Attribute if refs.contains(a) => refs(a) }
+            expanded -> And(equality, range)
+          case _ => probe -> equality
+        }
+        Join(relation, effect, LeftSemi, Some(condition), JoinHint.NONE)
+      }
       def owners(step: Option[Lookup]): LogicalPlan = step match {
         case None => projected
-        case Some(Lookup(owner, id, key, includeImages, matches, previous)) =>
+        case Some(step @ Lookup(owner, id, key, includeImages, _, previous, _)) =>
           val foreignKeys = owners(previous)
-          val changed     = foreignKeys.output.head
           val saved =
             if (useCurrentOwner && !includeImages && previous.isEmpty && owner.exists(_.isInstanceOf[Window]))
               retainedLookup(owner, id, key)
             else None
           val (relation, joinOn, project) = saved.getOrElse((pin(owner), id, key))
-          val condition                   = matches(joinOn, changed)
-          val matched                     = Join(relation, foreignKeys, LeftSemi, Some(condition), JoinHint.NONE)
+          val matched                     = matchingOwners(step, foreignKeys, relation, joinOn)
           val name                        = proofs.head._1.name
           val currentKeys                 = Project(Seq(Alias(project, name)()), matched)
           if (includeImages) {
@@ -822,7 +909,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           val probe =
             Project(Seq(Alias(through(proofs.head._2(index).key, attrs, columns), "openivm_lookup_key")()), delta)
           val matched =
-            Join(pin(step.owner), probe, LeftSemi, Some(step.matches(step.joinKey, probe.output.head)), JoinHint.NONE)
+            matchingOwners(step, probe, pin(step.owner), step.joinKey)
           Project(
             proofs.map { case (output, arms) => Alias(arms(index).lookup.fold(step.joinKey)(_.output), output.name)() },
             matched

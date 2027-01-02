@@ -13,7 +13,7 @@ import org.apache.spark.scheduler.{
 }
 
 import java.util.Properties
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable
 import scala.util.control.NonFatal
@@ -504,18 +504,16 @@ private[insights] object OpenIvmRequestMetricsCollector {
    * previously posted job/task events. This schedules no Spark work and does
    * not wait for unrelated events posted after the barrier.
    */
-  def awaitListenerDrain(context: SparkContext, timeoutMs: Long): Unit =
+  def postListenerBarrier(context: SparkContext): CountDownLatch = {
+    val barrier = new ListenerBarrier(new CountDownLatch(1))
     try {
-      val barrier     = new ListenerBarrier(new CountDownLatch(1))
       val listenerBus = context.getClass.getMethod("listenerBus").invoke(context)
       listenerBus.getClass
         .getMethod("post", classOf[SparkListenerEvent])
         .invoke(listenerBus, barrier)
-      barrier.latch.await(timeoutMs, TimeUnit.MILLISECONDS)
-      ()
     } catch {
-      case _: InterruptedException =>
-        Thread.currentThread().interrupt()
-      case NonFatal(_) => ()
+      case NonFatal(_) => barrier.latch.countDown()
     }
+    barrier.latch
+  }
 }

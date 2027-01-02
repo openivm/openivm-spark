@@ -62,6 +62,27 @@ class UnreadCteExpressionCdfSpec extends IvmParitySpecBase("unread-cte-expressio
     s"WITH hist AS (SELECT k, d, t, e, a, b FROM $table), $unread " +
       s"SELECT k, d, v, COUNT(*) AS n FROM (SELECT k, d, $value OVER ($window) AS v FROM hist) w GROUP BY k, d, v"
 
+  it("admits STRICT readers that prune computed columns from one or both CTEs") {
+    Seq("uce_pa", "uce_pb").foreach { table =>
+      sql(s"CREATE TABLE $table (s STRING, id BIGINT, day DATE, payload STRING) USING DELTA")
+    }
+    maintains(
+      "uce_projection",
+      "WITH p AS (SELECT id, lower(payload) AS unused FROM uce_pa) SELECT id FROM p",
+      Seq("INSERT INTO uce_pa VALUES ('1', 1, NULL, 'x100')")
+    )
+    def branch(table: String): String =
+      s"SELECT CAST(s AS BIGINT) AS id, CAST(regexp_replace(payload,'x','') AS DOUBLE)/100.0 AS unused " +
+        s"FROM $table WHERE TRY_CAST(s AS BIGINT)>0"
+    maintains(
+      "uce_union",
+      s"WITH pa AS (${branch("uce_pa")}), pb AS (${branch("uce_pb")}), " +
+        "u AS (SELECT id FROM pa UNION ALL SELECT id FROM pb) " +
+        "SELECT DISTINCT id FROM u WHERE id IS NOT NULL AND (id>0 OR id=-1)",
+      Seq("INSERT INTO uce_pb VALUES ('1', 1, NULL, 'x200'), ('2', 2, NULL, 'x300')")
+    )
+  }
+
   it("admits DISTINCT over FIRST_VALUE IGNORE NULLS while an unread CTE lowers text") {
     val changes = source("uce_s1")
     val unread =

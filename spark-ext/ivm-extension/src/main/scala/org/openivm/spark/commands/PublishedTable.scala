@@ -587,6 +587,11 @@ private[commands] object PublishedTable {
       if (retake && declaration.exists(_.ifNotExists) && !props.contains(InitialCut)) return
       val previous = if (attached && !retake) state(Cut).toLong else -1L
       require(previous <= source.version, "Published cut is ahead of the restored view")
+      if (
+        !creating && !rebuild && attached && !retake && previous == source.version &&
+        state.get(Receipt).contains(head.version.toString) &&
+        !((replaces(props) || emptyStart) && props.contains(InitialCut))
+      ) return
       if (!creating || !attached || retake || previous != source.version) {
         val text          = schema.exists(_.dataType == StringType) && PublishedChanges.comparable(schema)
         val textCertified = text && exactTextAt(log, state.get(Receipt))
@@ -682,7 +687,9 @@ private[commands] object PublishedTable {
               spark.conf.getOption(DeltaCommitClassifier.CommitUserMetadataKey)).mkString(";")
           )
         )
-        val version = txn.commit(actions, operation)
+        val version = RefreshProfile.timeObservedActiveStep("publish_commit") {
+          txn.commit(actions, operation)
+        }
         CommandConcurrencyInjection.publicationCommit(committed = true)
         require(version == head.version + 1L, "Publication version changed during commit")
         spark.catalog.refreshByPath(path)
@@ -703,12 +710,13 @@ private[commands] object PublishedTable {
     }
   }
 
-  def write(txn: OptimisticTransaction, rows: DataFrame): Seq[Action] = {
-    val options = txn.metadata.configuration.get("delta.parquet.vorder.enabled").map { enabled =>
-      new DeltaOptions(Map("parquet.vorder.enabled" -> enabled), rows.sparkSession.sessionState.conf)
+  def write(txn: OptimisticTransaction, rows: DataFrame): Seq[Action] =
+    RefreshProfile.timeObservedActiveStep("publish_write") {
+      val options = txn.metadata.configuration.get("delta.parquet.vorder.enabled").map { enabled =>
+        new DeltaOptions(Map("parquet.vorder.enabled" -> enabled), rows.sparkSession.sessionState.conf)
+      }
+      txn.writeFiles(rows, options)
     }
-    txn.writeFiles(rows, options)
-  }
 
   def replace(txn: OptimisticTransaction, rows: => DataFrame): Seq[Action] = {
     DeltaLog.assertRemovable(txn.snapshot)

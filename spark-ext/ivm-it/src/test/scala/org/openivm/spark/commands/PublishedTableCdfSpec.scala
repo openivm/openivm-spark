@@ -72,7 +72,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     spark.table("pub_alias_foreign").inputFiles.toSet shouldBe files
   }
 
-  it("#564 projects public rows, advances an idle receipt without files, and only appends the new rows") {
+  it("#564 keeps idle publications unchanged and only appends the new rows") {
     sql("CREATE TABLE pub564_src(k INT,v STRING) USING DELTA")
     sql("INSERT INTO pub564_src VALUES (1,'a'),(2,NULL)")
     val query = "SELECT k,v FROM pub564_src"
@@ -80,16 +80,17 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     sql(publish("pub564_mv", out, query))
     assertMvCorrect(out, query)
     val start = head(out)
-    refreshMv("pub564_mv")
-    val idle = head(out)
-    idle.version shouldBe start.version + 1
-    idle.metadata.configuration("openivm.publication.refreshId") should not be start.metadata.configuration(
-      "openivm.publication.refreshId"
-    )
-    idle.deltaLog.getChanges(idle.version, failOnDataLoss = true).next()._2.exists {
-      case _: AddFile | _: RemoveFile => true
-      case _                          => false
-    } shouldBe false
+    val files = start.allFiles.collect().toSet
+    CommandConcurrencyInjection.withPublicationPoint(_ => fail("Unchanged publication attempted a commit")) {
+      (1 to 2).foreach { _ =>
+        refreshMv("pub564_mv")
+        val idle = head(out)
+        idle.version shouldBe start.version
+        idle.metadata shouldBe start.metadata
+        idle.allFiles.collect().toSet shouldBe files
+        assertMvCorrect(out, query)
+      }
+    }
     sql("INSERT INTO pub564_src VALUES (3,'b')")
     refreshMv("pub564_mv")
     val appended = head(out)
@@ -100,12 +101,36 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
       .exists(_.isInstanceOf[RemoveFile]) shouldBe false
     assertMvCorrect(out, query)
     sql("UPDATE pub564_src SET v='x' WHERE k=2")
-    refreshMv("pub564_mv")
+    val profiled = spark.newSession()
+    profiled.conf.set("spark.openivm.profile.refresh", "true")
+    profiled.sql("REFRESH MATERIALIZED VIEW pub564_mv").collect()
+    val steps = profiled.sql("SHOW OPENIVM REFRESH PROFILE").collect().filter(_.getString(1).endsWith("pub564_mv"))
+    val names = Set("publish", "publish_read", "publish_write", "publish_commit")
+    steps.map(_.getString(4)).toSet should contain allElementsOf names
+    def interval(detail: String): (Long, Long) = {
+      val fields = detail.split(";").map(_.split("=", 2)).collect { case Array(k, v) => k -> v }.toMap
+      fields("status") shouldBe "success"
+      val begin = fields("start_monotonic_ns").toLong
+      begin -> (begin + fields("duration_ns").toLong)
+    }
+    val (begin, end) = interval(steps.find(_.getString(4) == "publish").get.getString(6))
+    steps.filter(r => names(r.getString(4))).foreach { row =>
+      val (start, finish) = interval(row.getString(6))
+      start should be >= begin
+      finish should be <= end
+    }
     assertMvCorrect(out, query)
     sql("DELETE FROM pub564_src WHERE k=3")
     sql("REFRESH MATERIALIZED VIEW pub564_mv FULL")
     assertMvCorrect(out, query)
     head(out).metadata.id shouldBe start.metadata.id
+    sql(s"INSERT INTO $out VALUES (99,'foreign')")
+    val foreign = head(out)
+    intercept[IllegalArgumentException](refreshMv("pub564_mv")).getMessage should include(
+      "Published table changed outside OpenIVM"
+    )
+    head(out).version shouldBe foreign.version
+    assertMvCorrect(out, s"$query UNION ALL SELECT 99,'foreign'")
   }
 
   it(
@@ -127,7 +152,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     val first = guard(out)
     sql(ddl.replace("VIEW ", "VIEW IF NOT EXISTS "))
     guard(out) shouldBe first
-    // #727: a STRICT consumer sees a receipt-only WRITE, then inserts, updates, deletes and a full overwrite.
+    // #727: a STRICT consumer stays idle, then sees inserts, updates, deletes and a full overwrite.
     val reader = "pub727_reader"
     val body   = s"SELECT k, SUM(total) AS amount FROM $out GROUP BY k"
     sql(s"CREATE MATERIALIZED VIEW $reader REFRESH POLICY INCREMENTAL STRICT AS $body")

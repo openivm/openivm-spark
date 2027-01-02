@@ -761,6 +761,13 @@ publication, and any other request for the next one. Disable this with
 `spark.openivm.stateSync.checkpoint.enabled=false`, which publishes a fresh
 generation for every synchronous request batch.
 
+A complete, verified V2 restore into an empty local root also supplies coverage
+for unchanged requests once the application owns the writer lease. It avoids
+republishing the restored root on the first no-op REFRESH. Local-ahead state,
+quarantined stores, uncommitted uploads, V3 upgrades and unsafe telemetry sinks
+do not qualify. A change after restore still requires a covering publication;
+a failed publication is never acknowledged by the older restored generation.
+
 Owned REFRESH admission tracks recovery-state writes through the command's
 complete epoch. Read-only scopes and writes confined to the diagnostic
 `refresh_profile` and `refresh_sql_log` stores hold the barrier during their

@@ -5534,13 +5534,15 @@ case class CreateMaterializedViewCommand(
               } else OpenIvmStateSync.backupForCommand(spark)
             }
             if (properties.contains(PublishedTable.Table))
-              PublishedTable.publish(
-                spark,
-                name,
-                declaration = Some(this),
-                refreshId = profile.refreshId,
-                rebuild = false
-              )
+              RefreshProfile.timeObservedActiveStep("publish") {
+                PublishedTable.publish(
+                  spark,
+                  name,
+                  declaration = Some(this),
+                  refreshId = profile.refreshId,
+                  rebuild = false
+                )
+              }
             createOutcome = reconciledRefresh.fold(outcome)(_.outcome)
             reconciledRefresh.foreach { result =>
               profile.appendStep(
@@ -8728,9 +8730,9 @@ case class CreateMaterializedViewCommand(
     } finally {
       replacementWindow.foreach(_.close())
       loadLease.foreach(_.release())
-      groupedInitialView.foreach(spark.catalog.dropTempView)
+      groupedInitialView.foreach(TempViewSql.dropPrivateView(spark, _))
       if (!publicationCommitted) rangeBaseline.foreach(_.discardAfterFailedCreate(meta))
-      cdfInitialView.foreach(spark.catalog.dropTempView)
+      cdfInitialView.foreach(TempViewSql.dropPrivateView(spark, _))
       groupedInitial.foreach(_.close())
     }
     if (skipCreate) {
@@ -9532,14 +9534,16 @@ case class RefreshMaterializedViewCommand(
       publication.foreach { expected =>
         val id =
           completedRefresh.map(_._1).getOrElse(throw new IllegalStateException("Missing publisher refresh proof"))
-        PublishedTable.publish(
-          spark,
-          name,
-          declaration = None,
-          refreshId = id,
-          rebuild = full || resumeInputs || policyChange.nonEmpty,
-          expected = Some(expected)
-        )
+        RefreshProfile.timeObservedActiveStep("publish") {
+          PublishedTable.publish(
+            spark,
+            name,
+            declaration = None,
+            refreshId = id,
+            rebuild = full || resumeInputs || policyChange.nonEmpty,
+            expected = Some(expected)
+          )
+        }
       }
       commandCompleted = true
       onCompleted.foreach { observe =>

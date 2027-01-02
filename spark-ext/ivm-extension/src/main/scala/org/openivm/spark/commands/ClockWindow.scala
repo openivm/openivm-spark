@@ -1365,11 +1365,11 @@ private[commands] object ClockWindow extends PredicateHelper {
       case None =>
         val prior = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = head.version))
         if (RecomputeDiff.supports(prior.schema)) {
-          val changed = RecomputeDiff.changes(rows, prior, prior.schema).persist()
+          val start   = System.nanoTime()
+          val changed = WindowRankOne.plannedCandidates(RecomputeDiff.changes(rows, prior, prior.schema)).persist()
           try {
             // The count fills the cache the write reads next, so it only splits the time between diff and write.
             if (profile.isActive) {
-              val start = System.nanoTime()
               val count = changed.count()
               profile.appendStep("clock_window_diff", s"changed_rows=$count", (System.nanoTime() - start) / 1000000L)
             }
