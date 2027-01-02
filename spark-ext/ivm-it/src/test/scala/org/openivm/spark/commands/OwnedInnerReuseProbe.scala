@@ -49,20 +49,21 @@ class OwnedInnerReuseProbe extends IvmParitySpecBase("owned-inner-reuse-probe") 
     spark.sessionState.catalog.tableExists(child) shouldBe false
     split.admitsOuter(spark, child) shouldBe true
     spark.sessionState.catalog.tableExists(child) shouldBe false
-    val properties = split.childProperties
-      .map { case (key, value) =>
-        s"'${key.replace("'", "''")}'='${value.replace("'", "''")}'"
-      }
-      .mkString("TBLPROPERTIES (", ", ", ")")
-    sql(
-      s"CREATE MATERIALIZED VIEW oir_plan__ivm_data $properties REFRESH POLICY INCREMENTAL STRICT AS ${split.innerSql}"
-    )
-    val rebound  = split.bind(spark, spark.table("oir_plan__ivm_data"))
-    val expected = spark.sql(text)
+    sql("INSERT INTO oir_plan_src VALUES (1, 19), (3, 8)")
+    sql("INSERT INTO oir_plan_dim VALUES (1), (3)")
+    intercept[IllegalArgumentException] {
+      split.createChild(spark, child, cut.withInput(split.source.name, () => spark.table("oir_plan_src")))
+    }
+    spark.sessionState.catalog.tableExists(child) shouldBe false
+    val meta = split.createChild(spark, child, cut)
+    meta.changeWatermarks shouldBe Map(split.source.name -> ChangeWatermark.DeltaVersion(split.source.version))
+    val childRows = spark.read.format("delta").option("versionAsOf", meta.lastVersion).load(meta.location)
+    val rebound   = cut.initialRows(spark, split.bind(spark, childRows).queryExecution.analyzed)
+    val expected  = cut.initialRows(spark, analyzed)
     rebound.queryExecution.analyzed.output shouldBe analyzed.output
     rebound.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(rebound).count() shouldBe 0L
-    val rewritten = spark.sql(split.outerSql(child))
+    val rewritten = cut.initialRows(spark, spark.sql(split.outerSql(child)).queryExecution.analyzed)
     rewritten.schema shouldBe expected.schema
     rewritten.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(rewritten).count() shouldBe 0L

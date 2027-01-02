@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.openivm.spark.common.{MvCatalog, MvMetadata, RefreshPolicy}
 
 /** One child and its consumer; recognition and SQL rendering belong to the operator-specific planner. */
 private[commands] trait OwnedInnerPlan {
@@ -24,5 +25,28 @@ private[commands] trait OwnedInnerPlan {
     val preview = outerPlan(child)
     val sources = (MvCommandHelper.collectSourceSchemas(preview)._1 :+ MvCommandHelper.metaName(child)).distinct
     ClockedCdf.prepare(spark, outerSql(child), preview, sources, sourceLocal = true).nonEmpty
+  }
+
+  final def createChild(
+      spark: SparkSession,
+      child: TableIdentifier,
+      cut: CdfCreateSnapshots.Captured
+  ): MvMetadata = {
+    require(cut.sources.contains(source), "Owned inner plan does not belong to the captured cut")
+    val childCut = cut.snapshotsFor(Set(source.name))
+    CreateMaterializedViewCommand(
+      child,
+      spark.sessionState.sqlParser.parsePlan(innerSql),
+      childProperties,
+      ifNotExists = false,
+      provider = None,
+      originalQueryText = innerSql,
+      refreshPolicy = RefreshPolicy.IncrementalStrict,
+      inputDefaults = false,
+      ownedInputCut = Some(childCut)
+    ).run(spark)
+    MvCatalog.lookup(spark, child).getOrElse {
+      throw new IllegalStateException("Owned inner CREATE did not publish its child metadata")
+    }
   }
 }

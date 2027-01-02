@@ -135,6 +135,22 @@ private[spark] object CdfCreateSnapshots {
 
     private[commands] def hasLogicalInputs: Boolean = previous.nonEmpty
 
+    private[commands] def snapshotsFor(names: Set[String]): Captured = {
+      require(readsOnlySnapshots && !hasLogicalInputs, "Cannot narrow a logical input cut to physical snapshots")
+      val selected = sources.filter(source => names(source.name))
+      require(
+        names.nonEmpty && selected.map(_.name).toSet == names && selected.size == names.size &&
+          selected.forall(_.tracked),
+        "Every selected input must have one captured Delta snapshot"
+      )
+      new Captured(
+        selected,
+        locked.filter { case (name, _) => names(name) },
+        emptySources.intersect(names),
+        paths = paths.filter { case (name, _) => names(name) }
+      )
+    }
+
     private[commands] def emptyExactInput(spark: SparkSession, name: String): Boolean =
       !retained.contains(name) && sources.find(_.name == name).exists(s => readSnapshot(spark, s).isEmpty)
 
