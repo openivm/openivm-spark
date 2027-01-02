@@ -55,6 +55,7 @@ package org.openivm.spark.commands {
       renamed shouldBe under(rebase, "LEGACY")
       val changing = Seq(
         "files.supportSecondOffsetFormat"                                   -> false,
+        "optimizer.decorrelateInnerQuery.enabled"                           -> false,
         "optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled" -> true,
         "optimizer.metadataOnly"                                            -> true
       ) ++ (if (!spark.version.startsWith("4.")) Nil

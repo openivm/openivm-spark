@@ -252,6 +252,7 @@ private[spark] object SqlSettingsDigestInput {
   private val CountedWhenChanged = Map(
     "files.supportSecondOffsetFormat"                                         -> "true",
     "optimizer.decorrelateExistsSubqueryLegacyIncorrectCountHandling.enabled" -> "false",
+    "optimizer.decorrelateInnerQuery.enabled"                                 -> "true",
     "optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled"       -> "false",
     "optimizer.decorrelateSubqueryPreventConstantHoldingForCountBug.enabled"  -> "true",
     "optimizer.decorrelateUnionOrSetOpUnderLimit.enabled"                     -> "true",
