@@ -129,11 +129,17 @@ class ClockWindowClockDeltaSkippedSpec extends IvmParitySpecBase("clock-window-c
     steps("clock_window_region_skipped")
   }
 
-  it("expires the pinned ordinary feed only across pure appends") {
+  it("expires the pinned ordinary feed across appends and row-preserving maintenance") {
     val feeds = new Feeds("ordinary", 2)
     feeds.seed()
-    val view  = "ordinary_window"
-    val query = feeds.body(feeds.ledgers)
+    val view   = "ordinary_window"
+    val query  = feeds.body(feeds.ledgers)
+    val source = feeds.ledgers.head
+    val floor  = hours(5.5 - 197)
+    val edges = Seq(floor.minusNanos(1000), floor).flatMap(at =>
+      Seq.fill(2)(s"('edge', '${instant.format(at)}', 'eastus', 'r', '${month.format(at)}')")
+    )
+    sql(s"INSERT INTO $source VALUES ${edges.mkString(",")}")
     EvaluationClock.withFixedClock(T0) {
       sql(
         s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
@@ -150,9 +156,14 @@ class ClockWindowClockDeltaSkippedSpec extends IvmParitySpecBase("clock-window-c
         .scanAll(spark)
         .exists(r => r.refreshId == id && r.stepName == "clock_window_range_expiry") shouldBe expiry
     }
-    val source = feeds.ledgers.head
-    val late   = feeds.row(0, "late", hours(-1))
+    val late = feeds.row(0, "late", hours(-1))
+    sql(s"VACUUM $source RETAIN 168 HOURS").collect()
     sql(s"INSERT INTO $source VALUES $late, $late, ${feeds.row(0, "stale", hours(-300))}")
+    val files = spark.table(source).inputFiles.length
+    sql(s"OPTIMIZE $source").collect()
+    spark.table(source).inputFiles.length should be < files
+    sql(s"INSERT INTO $source VALUES ${feeds.row(0, "after", hours(1))}")
+    sql(s"VACUUM $source RETAIN 168 HOURS").collect()
     check(6, expiry = true)
     sql(s"UPDATE $source SET id = 'changed' WHERE id = 'late'")
     check(7, expiry = false)
@@ -161,6 +172,37 @@ class ClockWindowClockDeltaSkippedSpec extends IvmParitySpecBase("clock-window-c
     check(8, expiry = false)
     sql(s"INSERT INTO ${feeds.dim} VALUES ('ordinary_t1')")
     check(9, expiry = false)
+  }
+
+  it("appends exact ordinary changes across a moving ceiling with a fixed hour floor") {
+    val feeds = new Feeds("ceiling", 2)
+    feeds.seed()
+    val view            = "ceiling_window"
+    val query           = feeds.body(feeds.ledgers)
+    val table           = feeds.ledgers.head
+    def pair(t: String) = Seq.fill(2)(s"('pair', '$t', 'eastus', 'r', '202603')").mkString(",")
+    val on              = pair("2026-03-05 10:30:00")
+    val above           = pair("2026-03-05 10:30:00.000001")
+    sql(s"INSERT INTO $table VALUES $on, $above")
+    EvaluationClock.withFixedClock(T0) {
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+    }
+    val start = mvDataVersion(view)
+    sql(s"INSERT INTO $table VALUES $on, $above")
+    val at = hours(0.25)
+    EvaluationClock.withFixedClock(at)(refreshMv(view))
+    assertMvCorrect(view, frozen(query, at))
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(r => r.viewName.endsWith(view) && r.stepName == "clock_window_ceiling_append") shouldBe true
+    val feed = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", start + 1)
+      .load(mvDataLocation(view))
+    feed.groupBy("_change_type").count().collect().map(r => r.getString(0) -> r.getLong(1)).toSeq shouldBe Seq(
+      "insert" -> 6L
+    )
   }
 
   it("stays equal to a whole recompute across skipped UPDATEs and DELETEs, accepted appends and a VACUUM") {
