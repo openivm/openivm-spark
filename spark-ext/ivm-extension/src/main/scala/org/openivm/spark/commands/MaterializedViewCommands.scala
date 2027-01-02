@@ -1726,8 +1726,8 @@ private[commands] object MvCommandHelper {
     else Map.empty
   }
 
-  val SnapshotPartitionsKey     = "spark.databricks.delta.snapshotPartitions"
-  val RefreshSnapshotPartitions = "8"
+  val SnapshotPartitionsKey     = SnapshotReplayPartitions.Key
+  val RefreshSnapshotPartitions = SnapshotReplayPartitions.Small.toString
 
   def withIsolatedCommandSession[A](spark: SparkSession)(body: SparkSession => A): A =
     org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
@@ -10138,7 +10138,7 @@ case class RefreshMaterializedViewCommand(
       upstreamCuts: Map[MvCommandHelper.DirectMvDependency, Long],
       approval: Option[String],
       targetWrites: DeltaWriteTransactions.Recording
-  ): Seq[Row] = {
+  ): Seq[Row] = SnapshotReplayPartitions.withAutomatic(spark) {
     import MvCommandHelper._
     import org.openivm.spark.compiler.LptsSparkDialect
 
@@ -10175,11 +10175,6 @@ case class RefreshMaterializedViewCommand(
     // above), so this override applies only to this refresh and does not
     // leak to sibling refreshes or to user queries.
     spark.conf.set("spark.sql.adaptive.autoBroadcastJoinThreshold", "-1")
-
-    // A refresh loads the state of each Delta table it reads or commits to, and Delta runs every job on that state
-    // over 50 partitions, however few files the table has. A setting of the user's own stays.
-    if (spark.conf.getOption(MvCommandHelper.SnapshotPartitionsKey).isEmpty)
-      spark.conf.set(MvCommandHelper.SnapshotPartitionsKey, MvCommandHelper.RefreshSnapshotPartitions)
 
     // Tag this refresh's Delta commits, so a later refresh can tell its own unacknowledged target commits from any
     // other writer's. Once the recorded state is loaded, every tag also carries that state's binding.
