@@ -14,7 +14,7 @@ class PublicationReceiptContractSpec extends AnyFunSpec with Matchers {
   private val write = Action.fromJson(
     """{"commitInfo":{"timestamp":0,"operation":"WRITE","operationParameters":{"mode":"Overwrite"}}}"""
   )
-  private val receipts = Seq("generation", "version", "commit", "refreshId", "originalVersion", "reason", "exactTextCommit")
+  private val receipts = Seq("generation", "version", "commit", "refreshId", "originalVersion", "reason")
     .map("openivm.publication." + _)
   private val published = before.copy(configuration = before.configuration ++ receipts.map(_ -> "next"))
 

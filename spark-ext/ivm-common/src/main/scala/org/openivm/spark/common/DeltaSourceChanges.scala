@@ -840,7 +840,7 @@ object DeltaSourceChanges {
   private[spark] val CheckpointPolicy = "delta.checkpointpolicy"
 
   private val PublicationReceiptProperties =
-    Set("generation", "version", "commit", "refreshId", "originalVersion", "reason", "exactTextCommit")
+    Set("generation", "version", "commit", "refreshId", "originalVersion", "reason")
       .map("openivm.publication." + _)
 
   private[spark] def isPublicationReceipt(key: String): Boolean = PublicationReceiptProperties(key)
