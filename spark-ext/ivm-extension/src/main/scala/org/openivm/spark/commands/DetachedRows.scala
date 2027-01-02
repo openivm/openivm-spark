@@ -20,17 +20,40 @@ import scala.util.control.NonFatal
   */
 private[commands] object DetachedRows {
 
-  // Staged rows whose plan depends on no floating-point sum: Spark computes them the same again where a block is lost.
-  private val repeatable = java.util.Collections.synchronizedMap(new java.util.WeakHashMap[RDD[_], java.lang.Boolean]())
+  // Staged rows by whether their plan depends on a floating-point sum. Spark computes the others the same again where
+  // a block is lost. Rows of unknown origin are judged by their columns.
+  private val origin = java.util.Collections.synchronizedMap(new java.util.WeakHashMap[RDD[_], java.lang.Boolean]())
 
-  /** `data`, marked as rows Spark computes the same again. */
-  def repeats(data: RDD[InternalRow]): RDD[InternalRow] = {
-    repeatable.put(data, java.lang.Boolean.TRUE)
+  /** `data`, recorded as staged from rows that do or do not depend on a floating-point sum. */
+  def staged(data: RDD[InternalRow], varies: Boolean): RDD[InternalRow] = {
+    origin.put(data, varies)
     data
   }
 
+  /** `data`, marked as rows Spark computes the same again. */
+  def repeats(data: RDD[InternalRow]): RDD[InternalRow] = staged(data, varies = false)
+
   /** Whether every read of `data` returns the same rows: they were kept as first computed, or compute the same again. */
-  def fixed(data: RDD[_]): Boolean = data.isCheckpointed || repeatable.containsKey(data)
+  def fixed(data: RDD[_]): Boolean = data.isCheckpointed || java.lang.Boolean.FALSE == origin.get(data)
+
+  /** Whether `data` was staged, and not kept, from rows that depend on a floating-point sum. */
+  def varying(data: RDD[_]): Boolean = !data.isCheckpointed && java.lang.Boolean.TRUE == origin.get(data)
+
+  private val lose = new java.util.concurrent.atomic.AtomicReference[String]()
+
+  /** For tests: runs `body`, losing once, right after they are staged, the blocks of the rows staged under a name that
+    * ends in `suffix`, and tells whether it lost them.
+    */
+  def withLostStage[A](suffix: String)(body: => A): (scala.util.Try[A], Boolean) = {
+    lose.set(suffix)
+    val result = scala.util.Try(body)
+    result -> (lose.getAndSet(null) == null)
+  }
+
+  private[commands] def maybeLose(name: String, data: RDD[_]): Unit = {
+    val suffix = lose.get
+    if (suffix != null && name.endsWith(suffix) && lose.compareAndSet(suffix, null)) data.unpersist(blocking = true)
+  }
 
   /** `data`, kept as the first job that computes all of it leaves it. */
   def mark(data: RDD[InternalRow]): RDD[InternalRow] = data.persist(StorageLevel.MEMORY_AND_DISK).localCheckpoint()

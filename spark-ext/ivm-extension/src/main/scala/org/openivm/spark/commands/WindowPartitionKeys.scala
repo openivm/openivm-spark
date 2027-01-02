@@ -1339,16 +1339,25 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         forWrite: Boolean = false,
         forKeys: Boolean = false,
         measure: Boolean = false,
-        changedKeys: Boolean = false
+        changedKeys: Boolean = false,
+        images: Boolean = false
     ): Staged = {
       // A dry run reads no rows: what it would stage stays an unread relation of the same columns.
       if (dry) return Staged(unread(spark, frame.schema), 1L, singleWriter = false)
       if (writeKeys.nonEmpty && limit.exists(_.exceeded)) throw RepairLimit.Exceeded
       val start     = System.nanoTime()
       val execution = frame.queryExecution
+      // The changed keys and the changed images decide which rows the write removes and which it inserts. Where they
+      // depend on a floating-point sum they are kept as first computed, so every read returns them or fails. Other
+      // staged rows keep their lineage and record whether they may vary (#842).
+      val varies = StableGrouping.varies(frame)
+      val detach = varies && (changedKeys || images)
       ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(execution.analyzed)) {
         SQLExecution.withNewExecutionId(execution, Some(name)) {
-          val data = execution.toRdd.map(_.copy()).setName(name).persist(StorageLevel.MEMORY_AND_DISK)
+          val rows = execution.toRdd.map(_.copy()).setName(name)
+          val data =
+            if (detach) DetachedRows.mark(rows)
+            else DetachedRows.staged(rows.persist(StorageLevel.MEMORY_AND_DISK), varies)
           cached += data
           // Staging hides the scan estimates used by CompactCdfWrite. Measure the
           // actual output during the existing count, before any further filtering.
@@ -1363,6 +1372,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             else broadcastBudget
           val keep                = (forKeys || changedKeys) && broadcastBudget > 0L
           val (size, bytes, keys) = stagedKeys(data, budget, keep, if (local) localKeyRoom else 0L)
+          if (detach) {
+            DetachedRows.verify(data)
+            profile.appendStep(s"${name}_detached", s"rows=$size", 0L)
+          }
+          DetachedRows.maybeLose(name, data)
           profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
           val result = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
           val relation =
@@ -5762,7 +5776,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               .withColumn(sign, org.apache.spark.sql.functions.lit(1L))
               .unionByName(prior.withColumn(sign, org.apache.spark.sql.functions.lit(-1L)))
           ),
-          "window_changed_images"
+          "window_changed_images",
+          images = true
         )
         verifyTarget()
         if (net.size != 0L) {
