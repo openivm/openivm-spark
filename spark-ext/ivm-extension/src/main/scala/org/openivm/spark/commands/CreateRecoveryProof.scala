@@ -237,6 +237,27 @@ private[commands] final class CreateRecoveryProof(
             )
           verifyStaged(preceding, bindInputs = true, readLocation = txn.deltaLog.dataPath.toString).commits
         }
+      if (StreamingDependencyWitness.configured(spark))
+        StreamingDependencyWitness.pendingMaterializedReceipt(spark, location).foreach { witness =>
+          val owner = ownershipPath(spark, location, token, version)
+          val digest = ownershipDigest(
+            spark,
+            command.name,
+            location,
+            txn.metadata,
+            version,
+            token,
+            txn.txnId,
+            previous,
+            actions,
+            witness
+          )
+          write(
+            spark,
+            if (sealing) sealPath(owner, txn.txnId) else owner,
+            witness.getBytes(US_ASCII) ++ Array('\n'.toByte) ++ digest
+          )
+        }
       Seq(true, false).foreach { bindInputs =>
         val marker = stagedPath(spark, location, token, version, declaration = !bindInputs)
         write(
@@ -454,6 +475,163 @@ private[commands] object CreateRecoveryProof {
     val target = RewriteLineage.sha256Utf8(StreamingTableMetadata.normalizePath(spark, location))
     new Path(LakehouseRoots.workRoot(spark), s"_ivm/create-proofs/$target")
   }
+
+  private def ownershipPath(spark: SparkSession, location: String, token: String, version: Long): Path = {
+    require(java.util.UUID.fromString(token).toString == token, "Invalid CREATE ownership token")
+    val target = RewriteLineage.sha256Utf8(StreamingTableMetadata.normalizePath(spark, location))
+    new Path(LakehouseRoots.workRoot(spark), f"_ivm/create-ownership/$target/$token/$version%020d")
+  }
+
+  private def ownershipDigest(
+      spark: SparkSession,
+      name: TableIdentifier,
+      location: String,
+      metadata: Metadata,
+      version: Long,
+      token: String,
+      txnId: String,
+      previous: Vector[String],
+      actions: Seq[Action],
+      witness: String
+  ): Array[Byte] = {
+    val scope = OpenIvmStateSync.publicationBinding(spark)
+    val fields = Array(
+      "create-ownership-v1",
+      DeltaInputPlan.mvKey(spark, name),
+      scope.destination.getOrElse(scope.localRoot),
+      scope.guarded.toString,
+      FeatureGate.catalogBackend(spark),
+      StreamingTableMetadata.normalizePath(spark, location),
+      metadata.id,
+      version.toString,
+      token,
+      txnId,
+      previous.mkString(","),
+      actionDigest(actions),
+      witness
+    )
+    RewriteLineage.sha256Utf8(json.writeValueAsString(fields)).getBytes(US_ASCII)
+  }
+
+  def ownsGeneration(spark: SparkSession, name: TableIdentifier, location: String, target: Snapshot): Boolean = {
+    if (
+      !StreamingDependencyWitness.configured(spark) || target.version < 0L ||
+      !Set("pending", "true")(
+        target.metadata.configuration.getOrElse(MvCommandHelper.CreateRecoveryWatermarksMarker, "")
+      )
+    )
+      return false
+    val token   = target.metadata.configuration.get(CreateCommitReceipt.TokenKey).getOrElse(return false)
+    val owner   = ownershipPath(spark, location, token, target.version)
+    val conf    = spark.sessionState.newHadoopConf()
+    val fs      = owner.getFileSystem(conf)
+    val entries = target.deltaLog.getChanges(target.version, failOnDataLoss = true).take(1).toList
+    val actions = entries match {
+      case List((version, changes)) if version == target.version => changes
+      case _                                                     => return false
+    }
+    val transactions = actions.collect { case info: CommitInfo => info.txnId }.flatten
+    if (transactions.size != 1) return false
+    val candidate = Seq(owner, owner.suffix(".seal." + RewriteLineage.sha256Utf8(transactions.head)))
+      .find(fs.exists)
+      .getOrElse(return false)
+    val status = fs.getFileLinkStatus(candidate)
+    if (!status.isFile || status.isSymlink || status.getLen != 2 * DigestLength + 1) return false
+    val bytes = new Array[Byte](2 * DigestLength + 1)
+    val in    = fs.open(candidate)
+    try { in.readFully(bytes); if (in.read() != -1) return false }
+    finally in.close()
+    if (bytes(DigestLength) != '\n'.toByte) return false
+    val witness = new String(bytes.take(DigestLength), US_ASCII)
+    val pending = StreamingDependencyWitness.pendingMaterializedReceipt(spark, location).getOrElse(return false)
+    if (pending != witness && pending != RewriteLineage.sha256Utf8(s"$witness\n${target.metadata.id}")) return false
+    val receipt = CreateCommitReceipt.read(spark, target.deltaLog.dataPath.toString, token)
+    receipt.tableId == target.metadata.id && receipt.commits.size.toLong == target.version + 1L &&
+    java.util.Arrays.equals(
+      bytes.drop(DigestLength + 1),
+      ownershipDigest(
+        spark,
+        name,
+        location,
+        target.metadata,
+        target.version,
+        token,
+        transactions.head,
+        receipt.commits.dropRight(1),
+        actions,
+        witness
+      )
+    )
+  }
+
+  def stageWrapper(
+      spark: SparkSession,
+      name: TableIdentifier,
+      location: String,
+      target: Snapshot,
+      view: MaterializedViewReplacement.SavedView
+  ): Unit = {
+    if (!ownsGeneration(spark, name, location, target)) return
+    val node = json.createObjectNode()
+    node
+      .put("name", DeltaInputPlan.mvKey(spark, name))
+      .put("table", target.metadata.id)
+      .put("version", target.version)
+      .put("text", view.text)
+    val properties = node.putObject("properties")
+    view.properties.toSeq.sorted.foreach { case (key, value) => properties.put(key, value) }
+    val namespace = node.putArray("namespace")
+    view.namespace.foreach(value => namespace.add(value))
+    val encoded = json.writeValueAsString(node)
+    node.put("digest", RewriteLineage.sha256Utf8(encoded))
+    write(spark, new Path(location, "_openivm-create-wrapper-intent-v1"), json.writeValueAsBytes(node))
+  }
+
+  def ownsWrapper(
+      spark: SparkSession,
+      name: TableIdentifier,
+      data: TableIdentifier,
+      location: String,
+      target: Snapshot,
+      desc: CatalogTable
+  ): Boolean = {
+    import scala.jdk.CollectionConverters._
+    val path = new Path(location, "_openivm-create-wrapper-intent-v1")
+    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(path)) return false
+    val status = fs.getFileLinkStatus(path)
+    if (!status.isFile || status.isSymlink || status.getLen > 1024 * 1024) return false
+    val in = fs.open(path)
+    val node =
+      try json.readTree(in)
+      finally in.close()
+    if (!node.isObject) return false
+    val digest  = node.path("digest").asText()
+    val payload = node.deepCopy[com.fasterxml.jackson.databind.node.ObjectNode]()
+    payload.remove("digest")
+    if (
+      digest != RewriteLineage.sha256Utf8(json.writeValueAsString(payload)) ||
+      node.path("name").asText() != DeltaInputPlan.mvKey(spark, name) ||
+      node.path("table").asText() != target.metadata.id || node.path("version").asLong(-1L) != target.version
+    )
+      return false
+    val propertiesNode = node.path("properties")
+    val properties     = propertiesNode.fieldNames().asScala.map(key => key -> propertiesNode.get(key).asText()).toMap
+    val namespace      = node.path("namespace").elements().asScala.map(_.asText()).toVector
+    val view           = MaterializedViewReplacement.SavedView(name, node.path("text").asText(), properties, namespace)
+    ownsGeneration(spark, name, location, target) &&
+    MaterializedViewReplacement.matchesCreateWrapper(spark, name, data, location, view, desc, recovering = true)
+  }
+
+  def retireStaged(spark: SparkSession, location: String, target: Snapshot): Unit =
+    target.metadata.configuration.get(CreateCommitReceipt.TokenKey).foreach { token =>
+      Seq(stagedPath(spark, location, token, 0L).getParent, ownershipPath(spark, location, token, 0L).getParent)
+        .foreach { path =>
+          val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
+          if (fs.exists(path) && !fs.delete(path, true) && fs.exists(path))
+            throw new java.io.IOException(s"Cannot retire CREATE evidence at $path")
+        }
+    }
 
   def retire(spark: SparkSession, location: String, targetId: String): Unit = {
     val target = DeltaLog.forTable(spark, new Path(location)).update()
