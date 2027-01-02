@@ -693,8 +693,8 @@ private[commands] object DeltaInputRefresh extends Logging {
   /** The intent of the refresh of `meta` that wrote its table after the recorded version, from that write's commit
     * evidence (see [[RefreshCommitEvidence.withIntent]]): OpenIVM state restored from before that refresh's
     * publication holds none of it. It counts only when the refresh started from `meta`'s cut and clock, nothing but
-    * maintenance precedes its write, and the target proves that write its own with nothing but maintenance after it,
-    * as for an intent this driver prepared.
+    * maintenance precedes its write (unless it replaces every row), and the target proves that write its own with
+    * nothing but maintenance after it, as for an intent this driver prepared.
     */
   private def committedIntent(
       target: DeltaLog,
@@ -1281,11 +1281,12 @@ private[commands] object DeltaInputRefresh extends Logging {
       if (rewrittenTarget || (!separate && lag.isEmpty && base == meta.lastVersion)) None
       else RetainedDeltaRows.pending(spark, view).map(intent => intent -> json.readTree(intent))
     // OpenIVM state restored from before a refresh's publication holds none of its intent, but its write's evidence
-    // does. Only a view whose inputs skip change commits needs it: a rebuild of any other loses nothing.
+    // does. STRICT also needs that proof for ordinary inputs: it cannot rebuild an unproven target.
     lazy val skipping = skipsChangeCommits(meta)
     val recovered =
       if (
-        rewrittenTarget || prepared.nonEmpty || lag.isEmpty || (!skipping && !program.plan.isInstanceOf[AnyRowsLimit])
+        rewrittenTarget || prepared.nonEmpty || lag.isEmpty ||
+        (!skipping && !program.plan.isInstanceOf[AnyRowsLimit] && meta.refreshPolicy != RefreshPolicy.IncrementalStrict)
       )
         None
       else committedIntent(target, meta, tableId, base, lag)
