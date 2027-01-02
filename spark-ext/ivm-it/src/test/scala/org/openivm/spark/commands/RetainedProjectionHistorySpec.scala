@@ -5,6 +5,8 @@ import java.time.Instant
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.functions.lit
 import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -37,8 +39,33 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
       ()
     }
 
-  private def refresh(mv: String, date: String) =
+  private def refresh(mv: String, date: String) = {
+    spark.conf.set("spark.openivm.lookupCache.enabled", "true")
+    spark.conf.set("spark.openivm.changeFeed.mode", "cdf")
+    spark.conf.set("spark.openivm.stateSync.async.enabled", "false")
+    spark.conf.set("spark.openivm.stateSync.incremental.enabled", "false")
     at(date) { sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head() }
+  }
+
+  private def rows(mv: String): DataFrame =
+    spark.table(mv).select("id", "payload", "ymd").localCheckpoint(eager = true)
+
+  private def checkCdf(mv: String, prior: DataFrame, start: Long): Unit = {
+    val current = rows(mv)
+    val expected = current
+      .exceptAll(prior)
+      .withColumn("_change_type", lit("insert"))
+      .unionByName(prior.exceptAll(current).withColumn("_change_type", lit("delete")))
+    val actual = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", start + 1)
+      .option("endingVersion", mvDataVersion(mv))
+      .load(metadata(mv).location)
+      .select("id", "payload", "ymd", "_change_type")
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
+  }
 
   private def source(name: String, future: Boolean = false): Unit = {
     sql(
@@ -52,7 +79,7 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
   }
 
   private def append(name: String, rows: String): Unit =
-    Seq(name, s"${name}_ledger").foreach(n => sql(s"INSERT INTO $n VALUES $rows"))
+    Seq(name, s"${name}_ledger").foreach(n => sql(s"INSERT INTO $n (id,payload,ymd) VALUES $rows"))
 
   private def vacuum(name: String): Unit =
     Console.withOut(new PrintStream(OutputStream.nullOutputStream())) {
@@ -93,34 +120,54 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
 
   it("recovers strict ordinary inputs from compacted unread appends once") {
     val name = "rph_ordinary_src"
-    val mv = "rph_ordinary_mv"
+    val mv   = "rph_ordinary_mv"
     source(name)
     create(mv, s"SELECT id,payload,ymd FROM $name")
     append(name, "(4,NULL,'20260108'),(4,NULL,'20260108')")
     sql(s"OPTIMIZE $name")
     vacuum(name)
+    val prior = rows(mv)
+    val start = mvDataVersion(mv)
     refresh(mv, "2026-01-11").getAs[String]("reason") shouldBe "delta_input_history_rebuilt"
     assertMvCorrect(mv, s"SELECT * FROM $name")
+    checkCdf(mv, prior, start)
     append(name, "(5,NULL,'20260111')")
     refresh(mv, "2026-01-11").getAs[String]("outcome") shouldBe "incremental_executed"
     assertMvCorrect(mv, s"SELECT * FROM $name")
   }
 
-  it("recovers compacted unread accepted appends without losing skipped deletions") {
+  it("recovers compacted unread accepted appends over repeated nightly retention cycles") {
     val names = Seq("rph_unread_a", "rph_unread_b")
-    val mv = "rph_unread_mv"
+    val mv    = "rph_unread_mv"
+    val child = "rph_unread_child"
     names.foreach(source(_))
     create(mv, projection(names))
-    names.foreach { name =>
-      append(name, "(4,NULL,'20260109'),(4,NULL,'20260109')")
-      append(name, "(5,'compacted','20260109')")
-      retire(name)
+    create(child, s"SELECT id,payload,ymd FROM $mv")
+    val initial = json.readTree(metadata(mv).properties(DeltaSourcePolicy.Property))
+    (0 until initial.path("sources").size()).foreach { n =>
+      initial.path("sources").get(n).has(RetainedProjectionDays.Property) shouldBe true
     }
-    refresh(mv, "2026-01-11").getAs[String]("outcome") shouldBe "incremental_executed"
-    check(mv, names, "2026-01-11")
-    append(names.head, "(6,NULL,'20260111')")
-    refresh(mv, "2026-01-11").getAs[String]("outcome") shouldBe "incremental_executed"
-    check(mv, names, "2026-01-11")
+    (11 to 13).foreach { night =>
+      val date    = s"2026-01-$night"
+      val day     = s"202601$night"
+      val retired = if (night == 11) "20260101" else if (night == 12) "20260108" else "20260111"
+      val prior   = rows(mv)
+      val start   = mvDataVersion(mv)
+      names.foreach { name =>
+        append(name, s"($night,NULL,'$day'),($night,NULL,'$day')")
+        append(name, s"(${night + 20},'compacted','$day')")
+        retire(name, retired)
+      }
+      refresh(mv, date).getAs[String]("outcome") shouldBe "incremental_executed"
+      check(mv, names, date)
+      checkCdf(mv, prior, start)
+      refresh(child, date).getAs[String]("outcome") shouldBe "incremental_executed"
+      check(child, names, date)
+      if (night == 11) sql(s"ALTER TABLE ${names.head} ADD COLUMNS (unread STRING)")
+    }
+    append(names.last, "(99,NULL,'20260113')")
+    refresh(mv, "2026-01-13").getAs[String]("outcome") shouldBe "incremental_executed"
+    check(mv, names, "2026-01-13")
   }
 
   it("keeps a calendar union exact after skipped delete files are vacuumed and expires stored duplicates") {
@@ -195,7 +242,7 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
     check(mv, Seq(name), "2026-01-11")
     append(name, "(8,'future','20260113'),(8,'future','20260113')")
     val before = state(mv)
-    intercept[Exception](refresh(mv, "2026-01-12")).getMessage should include("OPENIVM_HISTORY_IN_VIEW")
+    intercept[Exception](refresh(mv, "2026-01-12")).getMessage should include("OPENIVM_INPUT_REBASELINE_REQUIRED")
     state(mv) shouldBe before
     check(mv, Seq(name), "2026-01-11")
     refresh(mv, "2026-01-13").getAs[String]("outcome") shouldBe "incremental_executed"
@@ -237,6 +284,7 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
     create(mv, projection(Seq(name)))
     val before = state(mv)
     append(name, "(4,'unread append','20260108')")
+    sql(s"DELETE FROM $name WHERE ymd='20260108'")
     retire(name)
     intercept[Exception](refresh(mv, "2026-01-11"))
     state(mv) shouldBe before
@@ -245,6 +293,63 @@ class RetainedProjectionHistorySpec extends IvmParitySpecBase("retained-projecti
       "SELECT * FROM VALUES (1,CAST(NULL AS STRING),'20260101'),(1,CAST(NULL AS STRING),'20260101')," +
         "(2,'kept','20260108'),(3,'also kept','20260108') AS t(id,payload,ymd)"
     )
+  }
+
+  it("refuses missing prepublication proof without publishing an inferred baseline") {
+    val name = "rph_unmarked_src"
+    val mv   = "rph_unmarked_mv"
+    source(name)
+    create(mv, projection(Seq(name)))
+    val original = metadata(mv)
+    val cut      = json.readTree(original.properties(DeltaSourcePolicy.Property))
+    cut
+      .path("sources")
+      .get(0)
+      .asInstanceOf[com.fasterxml.jackson.databind.node.ObjectNode]
+      .remove(RetainedProjectionDays.Property)
+    MvCatalog.updateProperties(
+      spark,
+      original.name,
+      original.properties.updated(DeltaSourcePolicy.Property, json.writeValueAsString(cut))
+    )
+    append(name, "(4,'missing proof','20260109')")
+    retire(name)
+    val before = state(mv)
+    intercept[Exception](refresh(mv, "2026-01-11"))
+    state(mv) shouldBe before
+    check(mv, Seq(name), "2026-01-10")
+  }
+
+  it("refuses overlapping skipped mixed changes, restore and overwrite after unread appends") {
+    Seq("mixed", "restore", "overwrite").foreach { shape =>
+      val name = s"rph_overlap_$shape"
+      val mv   = s"${name}_mv"
+      source(name)
+      create(mv, projection(Seq(name)))
+      val before  = state(mv)
+      val version = io.delta.tables.DeltaTable.forName(spark, name).history(1).head().getAs[Long]("version")
+      append(name, "(4,'unread append','20260108')")
+      shape match {
+        case "mixed" =>
+          sql(
+            s"MERGE INTO $name t USING (SELECT * FROM VALUES " +
+              "(2,'changed','20260108'),(44,'skipped insert','20260108') AS s(id,payload,ymd)) s " +
+              "ON t.id=s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"
+          )
+        case "restore" => sql(s"RESTORE TABLE $name TO VERSION AS OF $version")
+        case _         => sql(s"INSERT OVERWRITE $name SELECT 44,'replacement','20260108'")
+      }
+      sql(s"OPTIMIZE $name")
+      vacuum(name)
+      intercept[Exception](refresh(mv, "2026-01-11"))
+      state(mv) shouldBe before
+      assertMvCorrect(
+        mv,
+        "SELECT * FROM VALUES (1,CAST(NULL AS STRING),'20260101')," +
+          "(1,CAST(NULL AS STRING),'20260101'),(2,'kept','20260108')," +
+          "(3,'also kept','20260108') AS t(id,payload,ymd)"
+      )
+    }
   }
 
   it("still retracts deleted rows from an exact input instead of retaining them") {

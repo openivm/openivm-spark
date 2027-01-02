@@ -31,6 +31,10 @@ private[commands] object RetainedProjectionRestartDriver {
       )
     def refresh(name: String, date: String): String =
       at(date) {
+        spark.conf.set("spark.openivm.lookupCache.enabled", "true")
+        spark.conf.set("spark.openivm.changeFeed.mode", "cdf")
+        spark.conf.set("spark.openivm.stateSync.async.enabled", "false")
+        spark.conf.set("spark.openivm.stateSync.incremental.enabled", "false")
         spark
           .sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS")
           .head()

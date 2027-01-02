@@ -155,8 +155,11 @@ private[commands] object UnpublishedRefreshDriver {
     try {
       MvCatalog.ensureTables(spark)
       StagingCatalog.ensureTables(spark)
-      val fixture = new Fixture(spark, c)
-      if (phase == "crash") fixture.crash() else fixture.recover()
+      if (c.scenario == "retained-projection") RetainedProjectionRestartDriver.run(spark, c.prefix, phase)
+      else {
+        val fixture = new Fixture(spark, c)
+        if (phase == "crash") fixture.crash() else fixture.recover()
+      }
     } finally spark.stop()
   }
 
