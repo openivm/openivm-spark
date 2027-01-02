@@ -698,6 +698,23 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
       .count(r => r.viewName.endsWith("readings_mv") && r.stepName == "group_winner_keys_partition_keys") shouldBe 2
   }
 
+  it("does not evaluate ANSI grouping keys for nonqualifying signed images") {
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "true")) {
+      val src = "urk_filtered_group_src"
+      val mv  = "urk_filtered_group_mv"
+      val query =
+        s"SELECT count(*) AS n, k FROM (SELECT CAST(CAST(raw AS INT) AS STRING) AS k FROM $src WHERE keep) t GROUP BY k"
+      sql(s"CREATE TABLE $src (raw STRING, keep BOOLEAN) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (NULL,true),('1',true)")
+      sql(s"CREATE MATERIALIZED VIEW $mv PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS $query")
+      val before = mvDataVersion(mv)
+      sql(s"INSERT INTO $src VALUES ('bad',false),(NULL,true)")
+      refreshMv(mv)
+      assertMvCorrect(mv, query)
+      changesSince(mv, before).where("k IS NOT NULL").count() shouldBe 0L
+    }
+  }
+
   it("repairs the hidden group of a MAX_BY struct when winners move or disappear") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE state_log(k STRING, ts INT, v STRING) USING DELTA")

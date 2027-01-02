@@ -15818,7 +15818,8 @@ case class RefreshMaterializedViewCommand(
           unlockedInputs.map { case (source, id) => bindInput(source, id) },
           lockedInputs,
           keyRows,
-          partitionGroups = textPartitions
+          partitionGroups = textPartitions,
+          filterDistinctImages = true
         )
         repair match {
           case Right((keys, current)) if UnionRepairKeys.matches(keys, current, spark.table(target).schema) =>
