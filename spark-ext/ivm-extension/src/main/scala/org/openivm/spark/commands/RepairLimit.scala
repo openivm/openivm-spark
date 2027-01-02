@@ -143,7 +143,8 @@ private[commands] object RepairLimit {
       meta: MvMetadata,
       whole: Boolean,
       started: Long,
-      profile: RefreshProfile
+      profile: RefreshProfile,
+      kind: String = "window"
   ): Map[String, String] = {
     val costs = new Costs(spark, meta)
     if (!costs.enabled) Map.empty
@@ -151,7 +152,7 @@ private[commands] object RepairLimit {
       val ms   = (System.nanoTime() - started) / 1000000L
       val took = recorded(ms, cluster(spark))
       if (!whole) costs.trial.foreach { compute =>
-        profile.appendStep("window_repair_limit", s"decision=trial;repair_ms=$ms;compute_ms=$compute", 0L)
+        profile.appendStep(s"${kind}_repair_limit", s"decision=trial;repair_ms=$ms;compute_ms=$compute", 0L)
       }
       if (!whole) Map(RepairMsProperty -> took)
       else

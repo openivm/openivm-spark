@@ -736,9 +736,9 @@ private[commands] object DeltaInputRefresh extends Logging {
             .getOrElse(false)
         }
 
-  /** The refusal of a refresh of `view`, a view whose inputs skip change commits, when refreshes of it wrote its table
+  /** The refusal of a refresh of `view` when refreshes of it wrote its table
     * after the version its OpenIVM state records and that state cannot publish them, as when it was restored from
-    * before they were published. A rebuild from its inputs' current snapshots alone would lose the rows those commits
+    * before they were published. For inputs that skip change commits, a rebuild from current snapshots loses the rows those commits
     * removed, so the refusal names the re-baseline, which keeps them and the view's policy, rather than DROP and
     * CREATE.
     */
@@ -748,16 +748,24 @@ private[commands] object DeltaInputRefresh extends Logging {
       head: Long,
       why: String,
       rebuild: Option[String] = None
-  ): OpenIvmInputRebaselineRequiredException =
+  ): OpenIvmInputRebaselineRequiredException = {
+    val recovery =
+      if (skipsChangeCommits(meta))
+        s"A rebuild from its inputs' current snapshots alone would lose the rows that the change " +
+          s"commits its inputs skipped removed${rebuild.fold("")(reason => s", and AUTO refuses it because $reason")}. " +
+          s"Nothing was modified. Restore the missing Delta history and retry, or explicitly " +
+          s"${OpenIvmInputRebaselineRequiredException.remedy(view)}. ${OpenIvmInputRebaselineRequiredException.Restating}"
+      else
+        rebuild.fold("")(reason => s"AUTO refuses a rebuild because $reason. ") +
+          "Nothing was modified. Restore the unavailable source cut named above and retry. " +
+          s"If it cannot be restored, ${OpenIvmInputRebaselineRequiredException.rebaselineRemedy(view)}."
     new OpenIvmInputRebaselineRequiredException(
       view,
       s"Materialized view $view cannot continue from its OpenIVM state: refreshes of it wrote its Delta table after " +
         s"version ${meta.lastVersion}, which that state records, through version $head, and that state cannot " +
-        s"publish them: $why. A rebuild from its inputs' current snapshots alone would lose the rows that the change " +
-        s"commits its inputs skipped removed${rebuild.fold("")(reason => s", and AUTO refuses it because $reason")}. " +
-        s"Nothing was modified. Restore the missing Delta history and retry, or explicitly " +
-        s"${OpenIvmInputRebaselineRequiredException.remedy(view)}. ${OpenIvmInputRebaselineRequiredException.Restating}"
+        s"publish them: $why. $recovery"
     )
+  }
 
   /** Whether log cleanup removed the first commit that publishing the write `pending` stages must read: the one after
     * the recorded version or, for a staged rebuild, which needs no older history, the one after its start.

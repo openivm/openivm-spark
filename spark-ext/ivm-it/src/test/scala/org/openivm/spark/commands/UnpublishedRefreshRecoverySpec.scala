@@ -356,9 +356,9 @@ private[commands] object UnpublishedRefreshDriver {
           consumeChild()
           quietAndNext(start)
         case "source-cut-restored" =>
-          val source = DeltaLog.forTable(spark, TableIdentifier(labels))
+          val source  = DeltaLog.forTable(spark, TableIdentifier(labels))
           val version = source.update().version
-          val commit = new HadoopPath(source.logPath, f"$version%020d.json")
+          val commit  = new HadoopPath(source.logPath, f"$version%020d.json")
           require(version > 0L, s"No source commit to roll back: $version")
           require(commit.getFileSystem(spark.sessionState.newHadoopConf()).delete(commit, false))
           DeltaLog.clearCache()

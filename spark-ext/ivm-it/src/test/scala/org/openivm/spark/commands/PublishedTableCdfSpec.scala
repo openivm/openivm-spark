@@ -86,17 +86,21 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
   }
 
   it("checks a qualified stored feature level before a bare-name warm CREATE") {
-    val source = "pub_feature_qualified_src"
-    val bare = "pub_feature_qualified_mv"
+    val source    = "pub_feature_qualified_src"
+    val bare      = "pub_feature_qualified_mv"
     val qualified = s"${spark.catalog.currentDatabase}.$bare"
-    val body = s"SELECT k FROM $source"
+    val body      = s"SELECT k FROM $source"
     sql(s"CREATE TABLE $source(k INT) USING DELTA")
     sql(s"INSERT INTO $source VALUES (1)")
     sql(s"CREATE MATERIALIZED VIEW $qualified REFRESH POLICY INCREMENTAL STRICT AS $body")
     val stored = meta(qualified)
     stored.name.database shouldBe Some(spark.catalog.currentDatabase)
     val newer = MaterializedViewLifecycle.FeatureLevel + 1
-    MvCatalog.updateProperties(spark, stored.name, stored.properties + (MaterializedViewLifecycle.FeatureLevelKey -> newer.toString))
+    MvCatalog.updateProperties(
+      spark,
+      stored.name,
+      stored.properties + (MaterializedViewLifecycle.FeatureLevelKey -> newer.toString)
+    )
     val before = (meta(qualified), mvDataVersion(qualified))
     val error = intercept[IllegalStateException] {
       sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS $bare REFRESH POLICY INCREMENTAL STRICT AS $body").collect()

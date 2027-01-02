@@ -1907,7 +1907,11 @@ private[commands] object DeltaInputs extends Logging {
     val versions = entries.map(n => n.get("name").asText() -> n.get("version").asLong()).toMap
     val intervals = captured.sources.map { source =>
       val version = versions(source.name)
-      require(version >= 0 && version <= source.version, "Captured source version is no longer available")
+      require(
+        version >= 0 && version <= source.version,
+        s"Captured source version is no longer available: ${source.name} at version $version " +
+          s"(latest available ${source.version})"
+      )
       CdfChangeBatch(source.name, version, source.version)
     }
     val cut    = captured.before(intervals).withTableIds(recordedIds(entries))
