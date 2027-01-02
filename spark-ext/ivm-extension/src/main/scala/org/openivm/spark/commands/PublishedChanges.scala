@@ -4,7 +4,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, OptimisticTransaction, Snapshot}
-import org.apache.spark.sql.delta.actions.{Action, AddCDCFile}
+import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, Metadata}
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.expressions.Window
@@ -75,9 +75,9 @@ private[commands] object PublishedChanges {
     RecomputeDiff.supports(schema) && !schema.exists(f => Reserved.exists(_.equalsIgnoreCase(f.name)))
 
   /** A takeover must not report unchanged rows as changes to readers of the published change feed. */
-  def requireExact(spark: SparkSession, head: Snapshot, schema: StructType): Unit =
+  def requireExact(spark: SparkSession, metadata: Metadata, schema: StructType): Unit =
     require(
-      comparable(schema) || !CDCReader.isCDCEnabledOnTable(head.metadata, spark),
+      comparable(schema) || !CDCReader.isCDCEnabledOnTable(metadata, spark),
       "Cannot preserve exact publication changes for this schema; disable the destination's change data feed " +
         "or publish to a new table"
     )
@@ -97,7 +97,7 @@ private[commands] object PublishedChanges {
   ): Seq[Action] = {
     if (previous >= 0L && DeltaInputRefresh.provesMaintenance(source.deltaLog, previous, source)) return Nil
     if (!comparable(schema)) {
-      if (exactFeed) requireExact(spark, txn.snapshot, schema)
+      if (exactFeed) requireExact(spark, txn.metadata, schema)
       return PublishedTable.replace(txn, rows)
     }
     val head        = txn.snapshot

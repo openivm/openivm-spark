@@ -64,6 +64,20 @@ class PublicationPreflightCdfSpec extends IvmParitySpecBase("publication-preflig
     spark.catalog.tableExists("pft_fresh") shouldBe false
   }
 
+  it("checks the change feed being enabled by a nested column reorder before takeover") {
+    val out = "pft_enable"
+    sql("CREATE TABLE pft_enable_src USING DELTA AS SELECT 1 AS k, array(1) AS items")
+    sql(
+      s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='false') AS SELECT * FROM pft_enable_src"
+    )
+    val before = head(out)
+    intercept[IllegalArgumentException] {
+      publish(out, "SELECT items,k FROM pft_enable_src", ",'delta.enableChangeDataFeed'='true'")
+    }.getMessage should include("exact publication changes")
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(out + "_mv")) shouldBe None
+    head(out).version shouldBe before.version
+  }
+
   it("preflights the declared stats columns instead of reinstating the old list after a drop") {
     val out = "pft_stats"
     sql("CREATE TABLE pft_stats_src USING DELTA AS SELECT 1 AS k, 2 AS v")

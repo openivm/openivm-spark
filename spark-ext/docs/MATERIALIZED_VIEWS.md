@@ -173,7 +173,8 @@ data. Dropping, renaming, or retyping columns rewrites the data and schema in on
 commit, retaining layout settings that still apply. CREATE refuses before registering
 the publisher if the retained partition or clustering keys cannot describe the new
 schema, or a nested addition or reorder cannot preserve the destination's exact
-change feed. Use a compatible schema or publish to a new destination. Declared
+change feed, including a feed enabled by the takeover itself.
+Use a compatible schema or publish to a new destination. Declared
 statistics columns and deletion-vector settings apply to the takeover itself.
 Existing STRICT readers
 may need to rebuild after an incompatible schema change. A CDF reader that

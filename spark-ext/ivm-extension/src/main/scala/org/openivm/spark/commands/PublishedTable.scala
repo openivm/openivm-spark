@@ -341,9 +341,10 @@ private[commands] object PublishedTable {
             )
           val changing = !DataType.equalsIgnoreNullability(expected, head.metadata.schema)
           val rewrite  = changing && needsRewrite(expected, head.metadata.schema)
-          if (owner.nonEmpty || (changing && !rewrite)) PublishedChanges.requireExact(spark, head, expected)
+          val state    = head.metadata.configuration ++ deltaProperties(props)
+          if (owner.nonEmpty || (changing && !rewrite))
+            PublishedChanges.requireExact(spark, head.metadata.copy(configuration = state), expected)
           if (changing) {
-            val state            = head.metadata.configuration ++ deltaProperties(props)
             val (metadata, keys) = takeoverLayout(spark, head, projectedSchema(expected, head.metadata.schema), state)
             if (metadata.partitionColumns.nonEmpty)
               DeltaOptionsAccess.validatePartitions(metadata.schema, metadata.partitionColumns)
