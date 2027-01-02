@@ -308,7 +308,8 @@ private[commands] object ExactTextCdf {
       inputs: CdfCreateSnapshots.Captured,
       clock: String,
       subscription: Option[String] = None,
-      durableGroups: Boolean = false
+      durableGroups: Boolean = false,
+      definition: Option[LogicalPlan] = None
   ) {
     private val key = Key(
       meta.location,
@@ -339,11 +340,12 @@ private[commands] object ExactTextCdf {
       )
       for {
         build  <- key.build
+        views  <- definition.flatMap(RefreshEvidence.viewDefinitions)
         target <- SourceHistory.recordTarget(head, version).values.headOption
         history = SourceHistory.record(spark, inputs)
         if history.size == groupedSources.size
       } yield MaintenanceBuild.sha256(
-        Seq(ClockedGroupRowsProperty, build, meta.location, key.id, meta.querySql, clock, target) ++
+        Seq(ClockedGroupRowsProperty, build, meta.location, key.id, meta.querySql, views, clock, target) ++
           groupedSources.flatMap(s =>
             Seq(
               s.name,

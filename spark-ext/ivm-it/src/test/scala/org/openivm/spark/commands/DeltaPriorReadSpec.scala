@@ -228,19 +228,49 @@ class DeltaPriorReadSpec extends IvmParitySpecBase("delta-prior-read") with CdfM
        |CASE WHEN t.day=t.last THEN year(current_timestamp()) ELSE 2000 END AS yr $code
        |FROM (SELECT day,max(day) OVER () AS last FROM $table) t $lookup""".stripMargin
 
-  it("skips collapsed prior candidates when the separate calendar has no changed periods") {
-    sql("CREATE TABLE prh_days(day INT) USING DELTA")
-    sql("INSERT INTO prh_days VALUES (20240101),(20240102)")
-    sql("CREATE TABLE prh_values(subject STRING,metric INT) USING DELTA")
-    sql("INSERT INTO prh_values VALUES ('a',1)")
-    sql("INSERT INTO prh_values VALUES ('a',2)")
-    val q = s"""WITH bounds AS (${dates("prh_days")}), raw AS (SELECT * FROM prh_values), scored AS (
+  private def periodQuery(calendar: String, facts: String): String =
+    s"""WITH bounds AS (${dates(calendar)}), raw AS (SELECT * FROM $facts), scored AS (
       | SELECT subject,ref,metric,row_number() OVER(PARTITION BY subject,ref ORDER BY metric DESC) rn
       | FROM raw CROSS JOIN bounds
       |), candidates AS (SELECT DISTINCT subject,metric FROM scored WHERE rn=1),
       |support AS (SELECT subject,count(*) cnt FROM candidates GROUP BY subject)
       |SELECT o.subject,b.d,o.metric,o.rn,b.yr,s.cnt FROM scored o JOIN bounds b ON o.ref=b.ref
       |LEFT JOIN support s ON o.subject <=> s.subject""".stripMargin
+
+  it("rechecks stored periods after a calendar view changes without a source schema change") {
+    sql("CREATE TABLE prv_days(day INT) USING DELTA")
+    sql("INSERT INTO prv_days VALUES (20240101),(20240102)")
+    sql("CREATE VIEW prv_calendar AS SELECT day FROM prv_days")
+    sql("CREATE TABLE prv_facts(subject STRING,metric INT) USING DELTA")
+    sql("INSERT INTO prv_facts VALUES ('a',1)")
+    val mv = "prv_periods"
+    val q  = periodQuery("prv_calendar", "prv_facts")
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    sql("INSERT INTO prv_facts VALUES ('b',2)")
+    refreshMv(mv)
+    val before = meta(mv)
+    val micros = DateTimeUtils.instantToMicros(ClockedCdf.recordedInstant(before).get)
+    assertMvCorrect(mv, q.replace("current_timestamp()", s"timestamp_micros($micros)"))
+    def cursors = CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(before.name), before.sourceTables)
+    val prior   = cursors
+    before.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe true
+    ExactTextCdf.forgetProofsForTesting()
+    sql("ALTER VIEW prv_calendar AS SELECT day FROM prv_days WHERE day <> 20240101")
+    sql("INSERT INTO prv_facts VALUES ('c',3)")
+    val failure = intercept[org.apache.spark.sql.AnalysisException](refreshMv(mv))
+    failure.getMessage should include("are not the rows its definition gives")
+    mvDataVersion(mv) shouldBe before.lastVersion
+    meta(mv).properties shouldBe before.properties
+    cursors shouldBe prior
+  }
+
+  it("skips collapsed prior candidates when the separate calendar has no changed periods") {
+    sql("CREATE TABLE prh_days(day INT) USING DELTA")
+    sql("INSERT INTO prh_days VALUES (20240101),(20240102)")
+    sql("CREATE TABLE prh_values(subject STRING,metric INT) USING DELTA")
+    sql("INSERT INTO prh_values VALUES ('a',1)")
+    sql("INSERT INTO prh_values VALUES ('a',2)")
+    val q = periodQuery("prh_days", "prh_values")
     create("prh_mv", q, "prh_values", "cdf", "clocked_group_period")
     val old = compact("prh_values")
     sql("INSERT INTO prh_values VALUES ('b',1)")
