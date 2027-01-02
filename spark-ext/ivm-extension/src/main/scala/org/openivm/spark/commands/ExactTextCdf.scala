@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, DateFormatClass, Expression, Literal}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
@@ -22,10 +22,17 @@ import org.apache.spark.sql.functions.{col, count, lit}
 import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.types.{
   ArrayType,
+  BooleanType,
+  ByteType,
   DataType,
   DateType,
+  DecimalType,
+  IntegerType,
+  LongType,
   MapType,
+  ShortType,
   StringType,
+  StructField,
   StructType,
   TimestampNTZType,
   TimestampType
@@ -122,7 +129,8 @@ private[commands] object ExactTextCdf {
       sql: String,
       clock: Option[String] = None,
       subscription: Option[String] = None,
-      build: Option[String] = None
+      build: Option[String] = None,
+      fromCreate: Boolean = false
   )
   private val verified = ConcurrentHashMap.newKeySet[Key]()
 
@@ -242,19 +250,69 @@ private[commands] object ExactTextCdf {
         MvCatalog.updateProperties(spark, meta.name, meta.properties + proven)
     }
 
-  // Delta normalizes empty string partition keys; millisecond Parquet timestamps lose microseconds.
-  private def containsTimestamp(dataType: DataType): Boolean = dataType match {
-    case TimestampType          => true
-    case ArrayType(element, _)  => containsTimestamp(element)
-    case MapType(key, value, _) => containsTimestamp(key) || containsTimestamp(value)
-    case schema: StructType     => schema.fields.exists(f => containsTimestamp(f.dataType))
-    case _                      => false
+  private def nonemptyDateKey(plan: LogicalPlan, key: Attribute): Boolean = plan match {
+    case _ if !plan.outputSet.contains(key) => false
+    case Project(columns, child) =>
+      columns.find(_.exprId == key.exprId).exists {
+        case a: Attribute                 => nonemptyDateKey(child, a)
+        case Alias(a: Attribute, _)       => nonemptyDateKey(child, a)
+        case Alias(d: DateFormatClass, _) => d.right == Literal("yyyyMMdd")
+        case _                            => false
+      }
+    case f: Filter        => nonemptyDateKey(f.child, key)
+    case s: SubqueryAlias => nonemptyDateKey(s.child, key)
+    case j: Join =>
+      j.children.filter(_.outputSet.contains(key)) match {
+        case Seq(child) => nonemptyDateKey(child, key)
+        case _          => false
+      }
+    case _ => false
   }
 
-  def preservesCreateRows(spark: SparkSession, target: Snapshot): Boolean =
-    !target.metadata.partitionSchema.fields.exists(_.dataType.isInstanceOf[StringType]) &&
-      (spark.sessionState.conf.parquetOutputTimestampType.toString != "TIMESTAMP_MILLIS" ||
-        !containsTimestamp(target.schema))
+  // Partition values pass through Delta's text representation, independently of the Parquet write.
+  def preservesCreateRows(spark: SparkSession, plan: LogicalPlan, target: Snapshot, nested: Boolean): Boolean = {
+    def rebases(key: String) =
+      spark.conf.getOption(s"spark.sql.parquet.${key}RebaseModeInWrite").exists(_.equalsIgnoreCase("LEGACY"))
+    val encoding = spark.sessionState.conf.parquetOutputTimestampType.toString
+    def field(f: StructField): Boolean =
+      CharVarcharUtils.getRawType(f.metadata).isEmpty &&
+        !f.metadata.contains("delta.generationExpression") && !f.metadata.contains("delta.identity.start") &&
+        lossless(f.dataType)
+    def lossless(dataType: DataType): Boolean = dataType match {
+      case DateType | TimestampNTZType => !rebases("datetime")
+      case TimestampType =>
+        encoding match {
+          case "INT96"            => !rebases("int96")
+          case "TIMESTAMP_MICROS" => !rebases("datetime")
+          case _                  => false
+        }
+      case ArrayType(element, _) if nested  => lossless(element)
+      case MapType(key, value, _) if nested => lossless(key) && lossless(value)
+      case s: StructType if nested          => s.fields.forall(field)
+      case other                            => CdfNetChangeGrouping.lossless(other)
+    }
+    val stored    = target.metadata.schema
+    val byName    = plan.output.groupBy(_.name)
+    lazy val root = InlineCTE(alwaysInline = true)(plan)
+    !RepairLimit.addsFloatingValues(plan) && stored.size == plan.output.size && stored.fields.forall { output =>
+      byName.get(output.name).exists {
+        case Seq(input) =>
+          DataType.equalsIgnoreNullability(input.dataType, output.dataType) &&
+          field(StructField(input.name, input.dataType, input.nullable, input.metadata)) && field(output)
+        case _ => false
+      }
+    } && target.metadata.partitionSchema.fields.forall { partition =>
+      partition.dataType match {
+        case BooleanType | ByteType | ShortType | IntegerType | LongType | DateType | _: DecimalType => true
+        case StringType =>
+          root.output.filter(_.name == partition.name) match {
+            case Seq(key) => nonemptyDateKey(root, key)
+            case _        => false
+          }
+        case _ => false
+      }
+    }
+  }
 
   /** The property in which CREATE and each refresh of a clock-window view record that a version of its table holds the
     * rows its definition gives at the instant its clocked state records, as `<table id>@<version>:<digest>` (#597). The
@@ -264,19 +322,29 @@ private[commands] object ExactTextCdf {
     * region its clock's move and its inputs' changes reach; any other refresh compares the whole view.
     */
   val ClockWindowRowsProperty = "_ivm_clock_window_rows_proven_v1"
+  private val CreateOrigin    = "create:"
 
   private def clockWindowDigest(
       spark: SparkSession,
       meta: MvMetadata,
       id: String,
       clock: String,
-      definition: Option[LogicalPlan]
+      definition: Option[LogicalPlan],
+      origin: String,
+      createTarget: => Option[String]
   ): Option[String] =
     for {
       build <- MaintenanceBuild.fingerprint(spark)
       views <- definition.flatMap(RefreshEvidence.viewDefinitions)
+      create <-
+        if (origin.isEmpty) Some(Nil)
+        else
+          for {
+            cut    <- meta.properties.get(CdfCreateSnapshots.Property)
+            target <- createTarget
+          } yield Seq(cut, target)
     } yield MaintenanceBuild.sha256(
-      Seq("clock-window-rows-v2", build, meta.location, id, meta.querySql, views, clock)
+      Seq(origin + "clock-window-rows-v2", build, meta.location, id, meta.querySql, views, clock) ++ create
     )
 
   /** The record, for [[ClockWindowRowsProperty]], of a write that left `version` of `meta`'s table `id` with the rows
@@ -288,9 +356,19 @@ private[commands] object ExactTextCdf {
       id: String,
       version: Long,
       clock: String,
-      definition: Option[LogicalPlan]
-  ): Option[(String, String)] =
-    clockWindowDigest(spark, meta, id, clock, definition).map(d => ClockWindowRowsProperty -> s"$id@$version:$d")
+      definition: Option[LogicalPlan],
+      createTarget: Option[Snapshot] = None
+  ): Option[(String, String)] = {
+    val origin = if (createTarget.nonEmpty) CreateOrigin else ""
+    clockWindowDigest(spark, meta, id, clock, definition, origin, createTarget.flatMap(targetFingerprint(_, version)))
+      .map(d => ClockWindowRowsProperty -> s"$origin$id@$version:$d")
+  }
+
+  private def targetFingerprint(target: Snapshot, version: Long): Option[String] =
+    Try(SourceHistory.recordTarget(target, version).values.headOption).toOption.flatten
+
+  def clockWindowCreated(meta: MvMetadata): Boolean =
+    meta.properties.get(ClockWindowRowsProperty).exists(_.startsWith(CreateOrigin))
 
   /** The version `meta` records for its clock-window rows, when this build recorded it at the clocked state `meta`
     * holds and `head` of its table still holds that version's rows: no commit since changed rows, but a RESTORE back to
@@ -303,46 +381,38 @@ private[commands] object ExactTextCdf {
       definition: Option[LogicalPlan]
   ): Option[Long] =
     (meta.properties.get(ClockWindowRowsProperty), meta.properties.get(ClockedCdf.Property)) match {
-      case (Some(Proven(id, version, digested)), Some(clock))
-          if id == head.metadata.id && meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(id) &&
-            version.toLong <= head.version &&
-            clockWindowDigest(spark, meta, id, clock, definition).contains(digested) =>
-        Some(version.toLong).filter { recorded =>
-          Try {
-            DeltaCommitClassifier.unchangedSuffixStart(head.deltaLog, recorded, head.version).isDefined &&
-            DeltaCommitClassifier.stateAt(head.deltaLog, recorded, head).exists(_.schema == head.schema)
-          }.getOrElse(false)
+      case (Some(proof), Some(clock)) =>
+        val origin = if (proof.startsWith(CreateOrigin)) CreateOrigin else ""
+        proof.stripPrefix(origin) match {
+          case Proven(id, version, digest)
+              if id == head.metadata.id && meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(id) &&
+                version.toLong <= head.version && clockWindowDigest(
+                  spark,
+                  meta,
+                  id,
+                  clock,
+                  definition,
+                  origin,
+                  targetFingerprint(head, version.toLong)
+                ).contains(digest) =>
+            val recorded = version.toLong
+            Option(recorded).filter { _ =>
+              Try {
+                if (origin.nonEmpty)
+                  recorded <= meta.lastVersion && !spark.sessionState.conf.ignoreMissingFiles &&
+                  !spark.sessionState.conf.ignoreCorruptFiles &&
+                  DeltaInputRefresh.provesMaintenance(head.deltaLog, recorded, head)
+                else
+                  DeltaCommitClassifier.unchangedSuffixStart(head.deltaLog, recorded, head.version).isDefined &&
+                  DeltaCommitClassifier.stateAt(head.deltaLog, recorded, head).exists(_.schema == head.schema)
+              }.getOrElse(false)
+            }
+          case _ => None
         }
       case _ => None
     }
 
-  val ClockedGroupRowsProperty  = "_ivm_clocked_group_rows_proven_v1"
-  private val CreateGroupOrigin = "create:"
-
-  // CTAS partitions pass through text (including empty strings becoming NULL). Only trust
-  // exact scalar Parquet columns, with no padding, precision loss or calendar rebasing.
-  def losslessGroupLoad(spark: SparkSession, plan: LogicalPlan, target: Snapshot): Boolean = {
-    val stored = target.metadata.schema
-    def rebases(key: String) =
-      spark.conf.getOption(s"spark.sql.parquet.${key}RebaseModeInWrite").exists(_.equalsIgnoreCase("LEGACY"))
-    val encoding = spark.sessionState.conf.parquetOutputTimestampType.toString
-    target.metadata.partitionColumns.isEmpty && plan.output.size == stored.size &&
-    plan.output.zip(stored.fields).forall { case (input, output) =>
-      input.name == output.name && input.dataType == output.dataType &&
-      CharVarcharUtils.getRawType(input.metadata).isEmpty && CharVarcharUtils.getRawType(output.metadata).isEmpty &&
-      !output.metadata.contains("delta.generationExpression") && !output.metadata.contains("delta.identity.start") &&
-      CdfNetChangeGrouping.lossless(output.dataType) && (output.dataType match {
-        case DateType | TimestampNTZType => !rebases("datetime")
-        case TimestampType =>
-          encoding match {
-            case "INT96"            => !rebases("int96")
-            case "TIMESTAMP_MICROS" => !rebases("datetime")
-            case _                  => false
-          }
-        case _ => true
-      })
-    }
-  }
+  val ClockedGroupRowsProperty = "_ivm_clocked_group_rows_proven_v1"
 
   // The same physical input versions can represent different retained bags or different clock ticks.
   final class ClockedWindow(
@@ -364,8 +434,13 @@ private[commands] object ExactTextCdf {
       subscription.map(RewriteLineage.sha256Utf8),
       MaintenanceBuild.fingerprint(spark)
     )
-    def known: Boolean                = key.build.nonEmpty && verified.contains(key)
-    def remember(version: Long): Unit = if (key.build.nonEmpty) record(key.copy(version = version))
+    def known: Boolean = key.build.nonEmpty && (
+      verified.contains(key) || (key.subscription.nonEmpty && FeatureGate.clockWindowRegionProofEnabled(spark) &&
+        verified.contains(key.copy(fromCreate = true)))
+    )
+
+    def remember(version: Long, fromCreate: Boolean = false): Unit =
+      if (key.build.nonEmpty) record(key.copy(version = version, fromCreate = fromCreate))
 
     private lazy val groupedSources = inputs.sources.sortBy(_.name)
 
@@ -403,18 +478,20 @@ private[commands] object ExactTextCdf {
     }.toOption.flatten
 
     def groupedEvidence(head: Snapshot, fromCreate: Boolean = false): Option[(String, String)] = {
-      val origin = if (fromCreate) CreateGroupOrigin else ""
+      val origin = if (fromCreate) CreateOrigin else ""
       groupedDigest(head, head.version, origin)
         .map(d => ClockedGroupRowsProperty -> s"$origin${key.id}@${head.version}:$d")
     }
 
+    def createdGroups: Boolean = meta.properties.get(ClockedGroupRowsProperty).exists(_.startsWith(CreateOrigin))
+
     def groupedRecorded(head: Snapshot): Boolean =
       meta.properties.get(ClockedGroupRowsProperty).exists { proof =>
-        val origin = if (proof.startsWith(CreateGroupOrigin)) CreateGroupOrigin else ""
+        val origin = if (createdGroups) CreateOrigin else ""
         proof.stripPrefix(origin) match {
           case Proven(id, version, digest) if id == key.id && version.toLong <= meta.lastVersion =>
             val recorded = version.toLong
-            if (origin.nonEmpty && (recorded != 0L || meta.lastVersion != recorded || head.version != recorded)) false
+            if (createdGroups && !FeatureGate.clockWindowRegionProofEnabled(spark)) false
             else
               groupedDigest(head, recorded, origin).contains(digest) &&
               Try(DeltaInputRefresh.provesMaintenance(head.deltaLog, recorded, head)).getOrElse(false)

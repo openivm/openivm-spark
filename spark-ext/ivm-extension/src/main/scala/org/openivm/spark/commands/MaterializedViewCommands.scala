@@ -5978,8 +5978,7 @@ case class CreateMaterializedViewCommand(
       val conf = spark.sessionState.conf
       !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles
     }
-    var strictGroupedLoad   = strictCreateReads
-    var losslessGroupedLoad = false
+    var strictGroupedLoad = strictCreateReads
     val clocked =
       if (sourceRules.nonEmpty)
         Some(
@@ -8431,8 +8430,8 @@ case class CreateMaterializedViewCommand(
           // a `DeltaTable.history` read would submit a Spark job that has to
           // queue behind the concurrent Delta data writes for a task slot.
           val target = DeltaTableVersion.requireSnapshot(spark, dataLocation)
-          losslessGroupedLoad = clocked.exists(_.proveGroups) && strictGroupedLoad &&
-            ExactTextCdf.losslessGroupLoad(spark, physicalInitialPlan, target)
+          val losslessGroupedLoad = clocked.exists(_.proveGroups) && strictGroupedLoad &&
+            ExactTextCdf.preservesCreateRows(spark, physicalInitialPlan, target, nested = false)
           val managedBase =
             plainTarget
               .map(_.version)
@@ -8470,15 +8469,6 @@ case class CreateMaterializedViewCommand(
                 watermarkProps,
                 writtenDataTableId.get
               )
-            // The rows CREATE loaded are its definition's at the instant its clocked plan records (#597).
-            val clockWindowRows = clocked
-              .filter(p => !reusedDeltaPath && recovering.isEmpty && p.plan.isInstanceOf[ClockWindow.Recompute])
-              .filter(_ => FeatureGate.clockWindowRegionProofEnabled(spark))
-              .filter(_ => ExactTextCdf.preservesCreateRows(spark, target))
-              .flatMap(p => p.state.get(ClockedCdf.Property).map(_ -> p.definition))
-              .flatMap { case (clock, definition) =>
-                ExactTextCdf.clockWindowRows(spark, meta, writtenDataTableId.get, version, clock, definition)
-              }
             val builtMeta = meta.copy(
               lastVersion = version,
               properties = committed ++ kindPublic ++ signedKindSources.map { case (source, backing) =>
@@ -8487,7 +8477,7 @@ case class CreateMaterializedViewCommand(
                 (if (propagation.mode == ChangeFeedMode.Cdf || committed.contains(DeltaSourcePolicy.Property))
                    SourceHistory.recordTarget(target, version)
                  else Map.empty) ++
-                clockWindowRows ++ InputViews.record(analyzed) ++ EvaluationClock.recorded(createClock) ++
+                InputViews.record(analyzed) ++ EvaluationClock.recorded(createClock) ++
                 (if (reusedDeltaPath) None
                  else
                    Some(
@@ -8521,16 +8511,36 @@ case class CreateMaterializedViewCommand(
                   .filterNot(_ => reusedDeltaPath)
                   .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
             )
+            val pinnedCtas = (freshCdf || (cdf && skipCreate)) && cdfInitialView.nonEmpty && strictGroupedLoad &&
+              FeatureGate.clockWindowRegionProofEnabled(spark) && groupedInitial.isEmpty && rangeBaseline.isEmpty &&
+              requiredColumns.isEmpty && !orReplace && !preexistingDeltaPath && !reusedDeltaPath &&
+              recoveredLoad.isEmpty && recovering.isEmpty && stagedRecovery.isEmpty && !readerRebuild &&
+              !reclaimedLoad && !rebuildReserved && !discardedStaleLoad && target.version == version &&
+              createReceipt.exists(r =>
+                r.tableId == target.metadata.id && r.ctasRowsIntact(spark, dataLocation, version)
+              )
+            val clockWindowRows = for {
+              plan     <- clocked if pinnedCtas && plan.plan.isInstanceOf[ClockWindow.Recompute]
+              captured <- cdfCreateSnapshots if captured.sources.forall(_.tracked) && captured.readsOnlySnapshots
+              clock    <- builtMeta.properties.get(ClockedCdf.Property)
+              if RepairLimit.repeatable(builtMeta, physicalInitialPlan) &&
+                ExactTextCdf.preservesCreateRows(spark, physicalInitialPlan, target, nested = true)
+              proof <- ExactTextCdf.clockWindowRows(
+                spark,
+                builtMeta,
+                target.metadata.id,
+                version,
+                clock,
+                plan.definition,
+                createTarget = Some(target)
+              )
+            } yield proof
             val groupedRows = for {
-              plan     <- clocked if plan.proveGroups && !plan.plan.isInstanceOf[ClockWindow.Recompute]
+              plan <- clocked
+              if pinnedCtas && losslessGroupedLoad && plan.proveGroups && !plan.plan.isInstanceOf[ClockWindow.Recompute]
+              if RepairLimit.repeatable(builtMeta, physicalInitialPlan)
               captured <- cdfCreateSnapshots
               clock    <- builtMeta.properties.get(ClockedCdf.Property)
-              if freshCdf && cdfInitialView.nonEmpty && losslessGroupedLoad &&
-                groupedInitial.isEmpty && rangeBaseline.isEmpty && requiredColumns.isEmpty && !orReplace &&
-                !preexistingDeltaPath && !reusedDeltaPath && recoveredLoad.isEmpty && recovering.isEmpty &&
-                stagedRecovery.isEmpty && !readerRebuild && !reclaimedLoad && !rebuildReserved && !discardedStaleLoad
-              if version == 0L && target.version == version &&
-                createReceipt.exists(r => r.tableId == target.metadata.id && r.commits.size == 1)
               proof <- new ExactTextCdf.ClockedWindow(
                 spark,
                 builtMeta,
@@ -8541,7 +8551,7 @@ case class CreateMaterializedViewCommand(
                 definition = Some(analyzed)
               ).groupedEvidence(target, fromCreate = true)
             } yield proof
-            val provedMeta = builtMeta.copy(properties = builtMeta.properties ++ groupedRows)
+            val provedMeta = builtMeta.copy(properties = builtMeta.properties ++ groupedRows ++ clockWindowRows)
             val boundMeta =
               if (reusedDeltaPath || recovering.nonEmpty) provedMeta
               else BoundRestatement.record(spark, this, provedMeta, analyzed)
@@ -8622,25 +8632,17 @@ case class CreateMaterializedViewCommand(
                 case NonFatal(error) =>
                   logWarning(s"[openivm] ${metaName(name)} is registered but its edges keep the load proof: $error")
               }
+            // A live subscription can use its own initial rows to reconcile a reordered lookup, not replay its old files.
+            if (pinnedCtas && losslessGroupedLoad && target.metadata.partitionColumns.isEmpty && strictCreateReads)
+              for {
+                captured     <- cdfCreateSnapshots
+                clock        <- publishedMeta.properties.get(ClockedCdf.Property)
+                subscription <- publishedMeta.properties.get(DeltaSourcePolicy.Property)
+              } {
+                new ExactTextCdf.ClockedWindow(spark, publishedMeta, captured, clock, Some(subscription))
+                  .remember(version, fromCreate = true)
+              }
             publishedMeta
-          }
-        }
-        // A fresh CTAS evaluated this cut. Recovered, reused, declared-schema or lenient loads must not seed a proof.
-        if (
-          cdfInitialView.nonEmpty && groupedInitial.isEmpty && !reusedDeltaPath && recovering.isEmpty &&
-          !spark.sessionState.conf.ignoreMissingFiles && !spark.sessionState.conf.ignoreCorruptFiles &&
-          losslessGroupedLoad && requiredColumns.isEmpty &&
-          createReceipt.exists(_.ctasRowsIntact(spark, dataLocation, published.lastVersion))
-        ) {
-          for (captured <- cdfCreateSnapshots; clock <- published.properties.get(ClockedCdf.Property)) {
-            new ExactTextCdf.ClockedWindow(
-              spark,
-              published,
-              captured,
-              clock,
-              published.properties.get(DeltaSourcePolicy.Property)
-            )
-              .remember(published.lastVersion)
           }
         }
         if (inPlace) {
@@ -14778,7 +14780,9 @@ case class RefreshMaterializedViewCommand(
                             val timed = FixedDurationAdd(grouped)
                             if (timed ne grouped) profile.appendStep("full_refresh_fixed_duration", "", 0L)
                             val df = sourceOrder.fold(timed) { schema =>
-                              timed.select(schema.fieldNames.toSeq.map(name => col(s"`${name.replace("`", "``")}`")): _*)
+                              timed.select(
+                                schema.fieldNames.toSeq.map(name => col(s"`${name.replace("`", "``")}`")): _*
+                              )
                             }
                             // Before anything is written: a view's own table, which no public view casts, stores each
                             // column at the type its definition gives, as a CREATE does (#491).

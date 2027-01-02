@@ -446,6 +446,8 @@ private[commands] object ClockedCdf {
             else None
           recorded.foreach { version =>
             input.profile.appendStep("stored_rows_proof", s"proof=clock_window;outcome=reused;version=$version", 0L)
+            if (ExactTextCdf.clockWindowCreated(input.meta))
+              input.profile.appendStep("stored_rows_create_proof", s"proof=clock_window;version=$version", 0L)
           }
           recorded.nonEmpty
         case _ => true
@@ -693,6 +695,8 @@ private[commands] object ClockedCdf {
         )
         val useDurableGroups = cut.supportsGroupedEvidence
         provedGroups = useDurableGroups && cut.groupedRecorded(head)
+        if (provedGroups && cut.createdGroups)
+          profile.appendStep("stored_rows_create_proof", s"proof=clocked_group;version=${meta.lastVersion}", 0L)
         if (
           !provedGroups && !cut.warmKnown && (checkGroups || prior.properties
             .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property))

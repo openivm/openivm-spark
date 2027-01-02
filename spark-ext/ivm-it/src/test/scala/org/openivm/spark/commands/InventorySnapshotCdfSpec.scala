@@ -74,14 +74,14 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     |FROM expanded x JOIN days ON x.d=days.day LEFT JOIN inventory_owners o ON x.owner=o.id
     |WHERE NOT x.deleted""".stripMargin
 
-  private def inventory(prefix: String): String = {
+  private def inventory(prefix: String, layout: String = ""): String = {
     val body = query.replace("inventory_", prefix)
     sql(s"CREATE TABLE ${prefix}events(id STRING,n INT,occurred TIMESTAMP,deleted BOOLEAN,owner STRING) USING DELTA")
     sql(s"CREATE TABLE ${prefix}owners(id STRING,tag STRING) USING DELTA")
     sql(s"INSERT INTO ${prefix}events VALUES ('a',1,TIMESTAMP '2024-02-01',false,'one')")
     sql(s"INSERT INTO ${prefix}owners VALUES ('one','first')")
     sql(s"INSERT INTO ${prefix}owners VALUES ('two','stable')")
-    sql(s"CREATE MATERIALIZED VIEW ${prefix}days REFRESH POLICY INCREMENTAL STRICT AS $body")
+    sql(s"CREATE MATERIALIZED VIEW ${prefix}days $layout REFRESH POLICY INCREMENTAL STRICT AS $body")
     body
   }
 
@@ -178,7 +178,7 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     ("millis", "TIMESTAMP", "TIMESTAMP '2024-02-01 00:00:00.123456'", ""),
     ("nested", "ARRAY<DOUBLE>", "array(-0.0D)", "")
   ).foreach { case (kind, dataType, value, layout) =>
-    it(s"checks stored rows after CREATE with $kind output") {
+    it(s"checks CREATE proof and stored rows with $kind output") {
       val prefix = s"inv_${kind}_"
       val mv     = prefix + "days"
       val start  = Instant.parse("2024-02-05T12:00:00Z")
@@ -194,19 +194,52 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
         EvaluationClock.withFixedClock(start) {
           sql(s"CREATE MATERIALIZED VIEW $mv $layout REFRESH POLICY INCREMENTAL STRICT AS $body")
         }
-        val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
-        meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe false
+        val meta          = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+        val preciseWriter = kind == "millis"
+        if (preciseWriter) {
+          sql(s"SELECT unix_micros(tag) % 1000000L FROM $mv LIMIT 1").head().getLong(0) shouldBe 123456L
+          meta.properties(ExactTextCdf.ClockedGroupRowsProperty) should startWith("create:")
+        } else meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe false
         ExactTextCdf.forgetProofsForTesting()
-        val refresh = scala.util.Try(EvaluationClock.withFixedClock(start.plusSeconds(3600)) { refreshMv(mv) })
-        RefreshProfileCatalog
-          .scanAll(spark)
-          .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof") shouldBe 1
-        if (kind == "partition" || kind == "millis") {
+        val at      = start.plusSeconds(3600)
+        val refresh = scala.util.Try(EvaluationClock.withFixedClock(at) { refreshMv(mv) })
+        val steps   = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(mv)).map(_.stepName)
+        steps.count(_ == "stored_rows_proof") shouldBe (if (preciseWriter) 0 else 1)
+        if (preciseWriter) {
+          refresh.get
+          steps.count(_ == "stored_rows_create_proof") shouldBe 1
+          assertMvCorrect(mv, body.replace("current_timestamp()", s"timestamp_seconds(${at.getEpochSecond})"))
+        } else if (kind == "partition") {
           refresh.isFailure shouldBe true
           MvCatalog.lookup(spark, meta.name).get.changeWatermarks shouldBe meta.changeWatermarks
         } else refresh.get
       }
     }
+  }
+
+  it("reuses the pinned CREATE rows after target compaction") {
+    val start = Instant.parse("2024-02-05T12:00:00Z")
+    val mv    = "invcreate_opt_days"
+    val body = MvCommandHelper.withSessionConf(
+      spark,
+      Map("spark.sql.files.maxRecordsPerFile" -> "1", FeatureGate.DeltaAutoCompactKey -> "false")
+    ) {
+      EvaluationClock.withFixedClock(start) { inventory("invcreate_opt_", "PARTITIONED BY (n)") }
+    }
+    val created = mvDataVersion(mv)
+    val meta    = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    meta.properties(ExactTextCdf.ClockedGroupRowsProperty) should startWith("create:")
+    sql(s"OPTIMIZE delta.`${mvDataLocation(mv)}`").collect()
+    val compacted = mvDataVersion(mv)
+    compacted should be > created
+    val next = start.plusSeconds(3600)
+    ExactTextCdf.forgetProofsForTesting()
+    EvaluationClock.withFixedClock(next) { refreshMv(mv) }
+    mvDataVersion(mv) shouldBe compacted
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(mv)).map(_.stepName)
+    steps should contain("stored_rows_create_proof")
+    steps should not contain "stored_rows_proof"
+    assertMvCorrect(mv, body.replace("current_timestamp()", s"timestamp_seconds(${next.getEpochSecond})"))
   }
 
   it("keeps the clock and the next event incremental across property and target maintenance") {

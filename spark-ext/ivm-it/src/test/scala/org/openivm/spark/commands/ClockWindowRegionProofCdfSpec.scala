@@ -117,8 +117,6 @@ abstract class ClockWindowRegionProofCases(prefix: String, sourceOptions: String
     val (src, view) = (s"${prefix}_fix_ev", s"${prefix}_fix")
     val query       = seed(src)
     created(view, query)
-    reused(refreshed(view, query, hours(1)))
-    // The clock's move from hours(1) to hours(4) reaches a and e only.
     store(view, "id = 'b'", "kind" -> "'gpu'")
     val (outcome, reason, steps) = refresh(view, hours(4))
     withClue("a wrong stored row outside the region: ")(assertMvCorrect(view, frozen(query, hours(4))))
@@ -141,21 +139,47 @@ abstract class ClockWindowRegionProofCases(prefix: String, sourceOptions: String
   }
 
   if (sourceOptions.isEmpty)
-    it("does not prove CREATE rows truncated by the millisecond writer") {
+    it("does not reuse a CREATE receipt after RESTORE to the original load") {
+      val (src, view) = (s"${prefix}_restore_ev", s"${prefix}_restore")
+      val query       = seed(src)
+      created(view, query)
+      withClue("CREATE receipt: ") {
+        meta(view).properties(ExactTextCdf.ClockWindowRowsProperty) should startWith("create:")
+      }
+      mvDataVersion(view) shouldBe 0L
+      val target = s"delta.`${mvDataLocation(view)}`"
+      CommandLocalState.withDmlBypass {
+        sql(s"UPDATE $target SET kind = 'gpu' WHERE id = 'b'").collect()
+        sql(s"RESTORE TABLE $target TO VERSION AS OF 0").collect()
+      }
+      mvDataVersion(view) shouldBe 2L
+      acknowledgeTarget(view)
+      val steps = refreshed(view, query, hours(4))
+      whole(steps) shouldBe unproven
+      steps.keySet should not contain "stored_rows_create_proof"
+    }
+
+  if (sourceOptions.isEmpty)
+    it("keeps microsecond clock-window rows and their proof under a caller's millisecond writer") {
       val (src, view) = (s"${prefix}_millis_ev", s"${prefix}_millis")
       val query = seed(src).replace(
         "id, event_time, kind",
         "id, event_time, named_struct('captured', event_time + INTERVAL 123 MICROSECONDS) AS payload"
       )
-      MvCommandHelper.withSessionConf(spark, Map("spark.sql.parquet.outputTimestampType" -> "TIMESTAMP_MILLIS")) {
-        EvaluationClock.withFixedClock(T0) {
-          sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
-        }
+      val writer = "spark.sql.parquet.outputTimestampType"
+      def storedMicros(id: String): Long =
+        sql(s"SELECT unix_micros(payload.captured) % 1000L FROM $view WHERE id = '$id'").head().getLong(0)
+      MvCommandHelper.withSessionConf(spark, Map(writer -> "TIMESTAMP_MILLIS")) {
+        created(view, query)
+        storedMicros("b") shouldBe 123L
+        spark.conf.get(writer) shouldBe "TIMESTAMP_MILLIS"
+        ExactTextCdf.forgetProofsForTesting()
+        val steps = refreshed(view, query, hours(1))
+        steps("stored_rows_proof") should startWith("proof=clock_window;outcome=reused;version=")
+        steps("stored_rows_create_proof") should startWith("proof=clock_window;version=")
+        storedMicros("f") shouldBe 123L
+        spark.conf.get(writer) shouldBe "TIMESTAMP_MILLIS"
       }
-      meta(view).refreshTypeName shouldBe RefreshTypeCode.ClockWindowRecomputeName
-      sql(s"SELECT unix_micros(payload.captured) % 1000L FROM $view WHERE id = 'b'").head().getLong(0) shouldBe 0L
-      ExactTextCdf.forgetProofsForTesting()
-      meta(view).properties.keySet should not contain (ExactTextCdf.ClockWindowRowsProperty)
     }
 
   // A subscription's own scope refuses a redefined catalog view.

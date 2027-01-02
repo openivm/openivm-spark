@@ -213,13 +213,15 @@ private[commands] object RepairLimit {
     * little, and each such row would be written.
     */
   def returnsFloatSums(query: LogicalPlan): Boolean =
-    query.output.exists(a => floating(a.dataType)) &&
-      query
-        .collectWithSubqueries { case node => node }
-        .exists(_.expressions.exists(_.exists {
-          case a: AggregateExpression => addsFloats(a.aggregateFunction)
-          case _                      => false
-        }))
+    query.output.exists(a => floating(a.dataType)) && addsFloatingValues(query)
+
+  def addsFloatingValues(query: LogicalPlan): Boolean =
+    query
+      .collectWithSubqueries { case node => node }
+      .exists(_.expressions.exists(_.exists {
+        case a: AggregateExpression => addsFloats(a.aggregateFunction)
+        case _                      => false
+      }))
 
   /** Whether computing `query` again returns every row that did not change bit for bit, so that it writes no others.
     * CREATE found that no order-dependent function of the view meets a tie.
