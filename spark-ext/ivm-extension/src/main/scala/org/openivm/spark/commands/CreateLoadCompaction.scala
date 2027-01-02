@@ -3,6 +3,7 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
+import org.apache.spark.sql.delta.skipping.clustering.ClusteredTableUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.AutoCompactPartitionStats
 import org.openivm.spark.common.{DeltaTableVersion, LakehouseRoots}
@@ -21,7 +22,8 @@ import scala.util.control.NonFatal
   *
   * The load therefore commits with the hook off, and the files it wrote are
   * then held in Delta's own counter as already considered. Later commits
-  * compact under the table's unchanged policy once enough small files exist.
+  * compact once enough genuinely small files exist, without rewriting medium
+  * files from the load to fill the target size.
   * The load fills at most half of that count: a load that reached it alone
   * would only move the rewrite of the whole table into the first refresh.
   */
@@ -46,8 +48,13 @@ private[commands] object CreateLoadCompaction {
     */
   def beforeRefresh(spark: SparkSession, snapshot: Snapshot): Unit = {
     val conf = spark.sessionState.conf
+    if (snapshot.version < 0L || !applies(spark, snapshot.metadata.configuration, "")) return
+    if (snapshot.metadata.partitionColumns.isEmpty && !ClusteredTableUtils.isSupported(snapshot.protocol)) {
+      val limit = (conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_MAX_FILE_SIZE) / 16).min(16L * 1024 * 1024).max(1L)
+      val key   = DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_FILE_SIZE
+      conf.setConf(key, Some(conf.getConf(key).fold(limit)(_.min(limit))))
+    }
     if (
-      snapshot.version < 0L || !applies(spark, snapshot.metadata.configuration, "") ||
       LakehouseRoots.onOneLake(spark.sparkContext) ||
       !conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_RECORD_PARTITION_STATS_ENABLED)
     ) return

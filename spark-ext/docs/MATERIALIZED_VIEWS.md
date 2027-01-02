@@ -4473,6 +4473,15 @@ unchanged, the normal refresh continues. Terminal windows do not run the probe.
 
 ## Refresh file sizing
 
+For an unpartitioned, unclustered view with table-level auto-compaction and no
+session override of `spark.databricks.delta.autoCompact.enabled`, refresh limits
+compaction candidates to the smaller of 16 MiB and one sixteenth of
+`spark.databricks.delta.autoCompact.maxFileSize`. A smaller explicit
+`spark.databricks.delta.autoCompact.minFileSize` is preserved. The refresh uses
+its isolated session, so the caller's settings and the table properties do not
+change. Tiny files still compact automatically; medium files from the initial
+load are not rewritten just to fill the target size.
+
 When a driver has no Delta auto-compaction counts for a view, refresh seeds
 them from the registered target snapshot. This keeps a small first append
 below the file threshold without disabling compaction when the threshold is
@@ -4480,7 +4489,8 @@ reached. Partitioned views count files per partition, up to Delta's per-table
 statistics limit. Partitions outside that limit retain Delta's own behavior.
 This applies when the table enables auto-compaction, partition statistics are
 enabled and the session has no explicit auto-compaction override. Sessions
-with a OneLake default filesystem or warehouse keep their native behavior.
+with a OneLake default filesystem or warehouse keep their native counter
+management; the refresh candidate-size ceiling still applies.
 
 On cluster and local masters, projection appends and staged window replacements
 use estimated or measured bytes to limit the number of writers. The target is
