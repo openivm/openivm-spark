@@ -1234,13 +1234,6 @@ private[commands] object DeltaInputRefresh extends Logging {
       aligned(CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen))
     }
     SourceHistory.requireMarked(spark, meta, pinned)
-    if (!resume) {
-      val advanced = pinned.sources.filter(s => positions.get(s.name).exists(_ < s.version)).map { source =>
-        source.name -> StatementSnapshots.at(DeltaLog.forTable(spark, new Path(source.dataPath)), source.version)
-      }
-      val orders = SourceReadColumns.recorded(meta).map(_.order).getOrElse(Map.empty[String, Seq[String]])
-      SourceFingerprint.requirePublicationOrder(spark, meta, schemas, positions, advanced.toMap, orders)
-    }
     // A whole-table replacement since the last refresh resets its input, so no proof of the rows it replaced applies.
     val replaced = {
       val recorded = tableIds(meta.properties(Property))
@@ -1736,7 +1729,15 @@ private[commands] object DeltaInputRefresh extends Logging {
       }
     })
     // A complete snapshot rebuild replaces the old baseline; other cuts still prove it.
-    if (!replaced && !cut.recoveryReason.exists(Set("delta_input_history_rebuilt", StateLag, Resumed))) {
+    val rebuiltInputs = cut.recoveryReason.exists(Set("delta_input_history_rebuilt", StateLag, Resumed))
+    if (!resume && !rebuiltInputs) {
+      val advanced = pinned.sources.filter(s => positions.get(s.name).exists(_ < s.version)).map { source =>
+        source.name -> StatementSnapshots.at(DeltaLog.forTable(spark, new Path(source.dataPath)), source.version)
+      }
+      val orders = SourceReadColumns.recorded(meta).map(_.order).getOrElse(Map.empty[String, Seq[String]])
+      SourceFingerprint.requirePublicationOrder(spark, meta, schemas, positions, advanced.toMap, orders)
+    }
+    if (!replaced && !rebuiltInputs) {
       program.proofQuery.foreach { original =>
         ClockedCdf.verifyBaseline(spark, original, previous, committed, snapshot, stored)
       }
