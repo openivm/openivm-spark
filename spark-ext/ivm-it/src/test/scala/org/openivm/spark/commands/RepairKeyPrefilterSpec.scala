@@ -9,6 +9,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   * history does, and returns exactly the rows of those keys.
   */
 class RepairKeyPrefilterSpec extends IvmParitySpecBase("repair-key-prefilter") with CdfMode {
+  // A test history is small: filter any input, as a production history of at least 1 GiB is.
+  override protected def extraSparkConf: Map[String, String] = Map(UnionRepairKeys.PrefilterInputBytesKey -> "1")
 
   private def history: DataFrame = spark.sql(
     """WITH ranked AS (
@@ -46,6 +48,10 @@ class RepairKeyPrefilterSpec extends IvmParitySpecBase("repair-key-prefilter") w
       prefiltered(restricted.queryExecution.optimizedPlan) shouldBe true
       restricted.exceptAll(expected).count() shouldBe 0
       expected.exceptAll(restricted).count() shouldBe 0
+      // A history smaller than the session's threshold sorts as quickly as the filter is built.
+      spark.conf.set(UnionRepairKeys.PrefilterInputBytesKey, (1L << 30).toString)
+      try prefiltered(UnionRepairKeys.restrict(history, keys).queryExecution.optimizedPlan) shouldBe false
+      finally spark.conf.set(UnionRepairKeys.PrefilterInputBytesKey, "1")
     } finally keys.unpersist(blocking = true)
     // Keys that are not held in memory could be a query of their own: leave the plan as it is.
     prefiltered(UnionRepairKeys.restrict(history, keys).queryExecution.optimizedPlan) shouldBe false

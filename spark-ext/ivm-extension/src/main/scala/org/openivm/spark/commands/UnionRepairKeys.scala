@@ -981,6 +981,17 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
   /** The changed keys a Bloom filter holds at most, at a byte each. With more, most keys have changed: keep the plan. */
   private val MaxPrefilteredKeys = 4000000L
 
+  /** The bytes a restricted plan must read before a Bloom filter of its keys pays off: 1 GiB unless the session sets
+    * another. A smaller input sorts as quickly as the keys are counted and the filter is built.
+    */
+  val PrefilterInputBytesKey = "spark.openivm.refresh.keyPrefilterInputBytes"
+
+  private def prefilterInputBytes(spark: SparkSession): Long =
+    spark.conf
+      .getOption(PrefilterInputBytesKey)
+      .flatMap(v => scala.util.Try(v.trim.toLong).toOption)
+      .getOrElse(1L << 30)
+
   /** Whether equal keys of `dataType` always hash equally. Signed zeros and NaN payloads compare equal with different
     * bits, and a collated string can equal another with different bytes.
     */
@@ -1006,7 +1017,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
   ): LogicalPlan =
     if (
       keys.storageLevel == StorageLevel.NONE ||
-      !pairs.forall { case (output, key) => output.dataType == key.dataType && hashesEqualKeys(key.dataType) }
+      !pairs.forall { case (output, key) => output.dataType == key.dataType && hashesEqualKeys(key.dataType) } ||
+      ShuffleSizing.inputBytes(plan) < prefilterInputBytes(keys.sparkSession)
     ) plan
     else {
       val count = keys.count()
