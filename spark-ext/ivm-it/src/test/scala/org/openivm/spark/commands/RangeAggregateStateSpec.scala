@@ -199,7 +199,7 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
     sql("CREATE TABLE ras800_feed USING DELTA AS SELECT 'a' AS k,1 AS a,3 AS b")
     sql("CREATE TABLE ras800_entries USING DELTA AS SELECT 'a' AS k")
     sql(
-      "CREATE MATERIALIZED VIEW ras800_publisher TBLPROPERTIES ('openivm.publish.table'='ras800_segments') " +
+      "CREATE MATERIALIZED VIEW ras800_publisher TBLPROPERTIES ('openivm.publish.table'='ras800_segments','openivm.publish.replace'='true') " +
         "REFRESH POLICY INCREMENTAL STRICT AS SELECT k,a,b FROM ras800_feed"
     )
     sql("ALTER TABLE ras800_segments SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")

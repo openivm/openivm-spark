@@ -13274,11 +13274,14 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
 
+      lazy val recordedColumns = SourceReadColumns.recorded(meta)
+      lazy val recordedOrders  = recordedColumns.map(_.order).getOrElse(Map.empty[String, Seq[String]])
       // A later metadata-only commit can remove a takeover receipt without undoing its column reorder.
       if (
         noWriteOutcome.nonEmpty && cdfChangeBatches.forall { batch =>
           feedEnds.get(batch.baseTable).exists { end =>
-            batch.hasBaseline && !SourceFingerprint.publicationInCut(end, batch.startVersionExclusive)
+            batch.hasBaseline && !SourceFingerprint
+              .publicationInCut(end, batch.startVersionExclusive, recordedOrders.get(batch.baseTable))
           }
         }
       ) return skipUnchanged()
@@ -13515,7 +13518,7 @@ case class RefreshMaterializedViewCommand(
       // Resolve current source schemas and check for schema drift. Include
       // upstream MV identity hashes so a DROP + recreate-with-same-schema
       // upstream is also caught.
-      lazy val recordedRead = SourceReadColumns.recorded(meta).map(_.read)
+      lazy val recordedRead = recordedColumns.map(_.read)
       val (freshSchemas, currentSourceRelations, freshIdentities) =
         profile.timeStep("metadata_pre_sql", "phase=schema_resolve") {
           RefreshPerf.timePhase(refreshId, viewLabel, "schema_resolve") {
@@ -13607,7 +13610,15 @@ case class RefreshMaterializedViewCommand(
           )
         case widened: SourceFingerprint.Widened => throw widenedSchema(widened)
         case SourceFingerprint.Current(freshFingerprint, properties, read) =>
-          if (!recomputesSources) SourceFingerprint.requirePublicationOrder(spark, meta, acknowledgedCursors, feedEnds)
+          if (!recomputesSources)
+            SourceFingerprint.requirePublicationOrder(
+              spark,
+              meta,
+              freshSchemas,
+              acknowledgedCursors,
+              feedEnds,
+              recordedOrders
+            )
           if (freshFingerprint != meta.sourceSchemaFingerprint || properties.nonEmpty)
             recordFingerprint(meta.name, meta.sourceSchemaFingerprint, freshFingerprint, properties)
           read

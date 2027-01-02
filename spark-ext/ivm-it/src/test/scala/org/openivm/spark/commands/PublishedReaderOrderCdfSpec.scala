@@ -118,6 +118,29 @@ class PublishedReaderOrderCdfSpec extends IvmParitySpecBase("published-reader-or
     assertMvCorrect(named, s"SELECT k FROM $out")
   }
 
+  it("keeps named CTE and UNION readers incremental when a publication adds a middle column") {
+    sql("CREATE TABLE pro_add_src USING DELTA AS SELECT 1 AS k,7 AS extra,9 AS v")
+    sql(
+      "CREATE TABLE pro_add_out USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS SELECT k,v FROM pro_add_src"
+    )
+    val readers = Seq(
+      "pro_add_cte"   -> "WITH q AS (SELECT * FROM pro_add_out) SELECT k,v FROM q",
+      "pro_add_union" -> "SELECT k,v FROM pro_add_out UNION ALL SELECT k,v FROM pro_add_out WHERE v > 5"
+    )
+    readers.foreach { case (reader, query) =>
+      sql(s"""CREATE MATERIALIZED VIEW $reader TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')
+             |REFRESH POLICY INCREMENTAL STRICT AS $query""".stripMargin)
+    }
+    sql("INSERT INTO pro_add_src VALUES (2,8,10)")
+    publish("pro_add", "k,extra,v")
+    readers.foreach { case (reader, query) =>
+      withClue(reader) {
+        refresh(reader) shouldBe "incremental_executed"
+        assertMvCorrect(reader, query)
+      }
+    }
+  }
+
   it("keeps a named CTE incremental after an ordinary source gains an unread leading column") {
     sql("CREATE TABLE pro_ordinary USING DELTA AS SELECT 1 AS k,9 AS v")
     val body = "WITH q AS (SELECT k FROM pro_ordinary) SELECT k FROM q"
