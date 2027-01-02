@@ -5377,7 +5377,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       // The stored rows of the owners hold their keys' values, so a view ordered by a key column reads only the files
       // that can hold them.
-      val held = (if (traced.isEmpty || !PublishedTable.orderedBacking(meta)) Nil else planner.keyBounds)
+      val candidates = (if (traced.isEmpty || !PublishedTable.orderedBacking(meta)) Nil else planner.keyBounds)
         .map(b => b.sql(DistinctPresence.quote(b.column)))
         .reduceOption((a, b) => s"$a AND $b")
         .fold(stored)(p => LocatedReplace.read(spark, meta.location, head, Some(p)))
@@ -5401,7 +5401,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           if (owners <= limit && planner.uniqueOwners(keys)) {
             profile.appendStep(s"${kind}_affected_count_bound", s"rows_at_most=$owners", 0L)
             false
-          } else profile.timeStep(s"${kind}_affected_count")(UnionRepairKeys.restrict(held, keys).count()) > limit
+          } else profile.timeStep(s"${kind}_affected_count")(UnionRepairKeys.restrict(candidates, keys).count()) > limit
         }
       if (most && writeWhole("owners")) return
       val optimized = ranged(scoped)
@@ -5432,6 +5432,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           conf.getConf(DeltaSQLConf.DELTA_COLLECT_STATS) &&
           fresh.bytes.exists(_ < keyBudget(conf)) &&
           head.checksumOpt.fold(head.sizeInBytes)(_.tableSizeBytes) <= keyBudget(conf)
+      // Deletion vectors remove a projection's located rows by position, so a repair of any size reads the view once
+      // rather than again in both scans of a MERGE.
+      val vectored = meta.refreshType == RefreshTypeCode.SimpleProjection && LocatedReplace.useVectors(head, spark)
       // Read the stored rows of the owners once, with their positions: their comparison and their removal both use them.
       val located =
         if (
@@ -5441,12 +5444,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         else
           LocatedReplace
             .locate(
-              held,
+              candidates,
               head,
               fresh.size,
-              allowDistributed = compactRepair,
+              allowDistributed = compactRepair || vectored,
               wholeKeys = true,
-              compactCopy = compactRepair && copyOnWrite
+              compactCopy = compactRepair && copyOnWrite,
+              anySize = vectored
             )
             .map(rows =>
               planner.stage(
@@ -5464,7 +5468,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           val staged = planner.stage(numbered, "window_ordinal_suffix", forWrite = true)
           profile.appendStep("window_ordinal_suffix", s"prefix=$offset;rows=${staged.size}", 0L)
           staged -> tail
-        case None => fresh -> located.fold(ofOwners(held))(s => LocatedReplace.rows(s.rows))
+        case None => fresh -> located.fold(ofOwners(candidates))(s => LocatedReplace.rows(s.rows))
       }
       // A fixed UNION member may share the leading key, but never the positive rank.
       val fields = ordinal.filter(_.hasConstant).fold(writeFields)(o => Seq(o.rank))
