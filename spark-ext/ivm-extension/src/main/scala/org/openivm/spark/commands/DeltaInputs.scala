@@ -2034,7 +2034,8 @@ private[commands] object DeltaInputs extends Logging {
       policies: Map[String, MaintainedReads.Policy] = Map.empty,
       preserveTarget: Boolean = false,
       projectionOverwrite: Boolean = false,
-      retracting: Set[String] = Set.empty
+      retracting: Set[String] = Set.empty,
+      appendFiles: Option[Map[String, DeltaSourceChanges.Plan]] = None
   )
 
   /** How a refresh read an input that a table replacement reset: as `feed`, the signed difference between the rows its
@@ -3670,6 +3671,12 @@ private[commands] object DeltaInputs extends Logging {
       recoveryReason = if (resume) Some(DeltaInputRefresh.Resumed) else None,
       replaced = replaced,
       retracting = retracting,
+      appendFiles =
+        if (
+          recomputes && !resume && !sampleFull && !rewriteProjection &&
+          changes.values.forall(_.onlyNewFiles)
+        ) Some(changes)
+        else None,
       policies = old.map { case (name, p) =>
         name -> new MaintainedReads.Policy(
           p.rule.policy.mode,

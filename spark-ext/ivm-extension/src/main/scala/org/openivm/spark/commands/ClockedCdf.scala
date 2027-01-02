@@ -113,7 +113,9 @@ private[commands] object ClockedCdf {
       // Whether the view's table holds rows its CREATE loaded or a refresh of this build wrote, so that each stored
       // row outside such a region is already the definition's (#597).
       rowsProven: Boolean = false,
-      calendarFeedTarget: Option[Snapshot] = None
+      calendarFeedTarget: Option[Snapshot] = None,
+      // Some only for a verified subscription cut without rewrites, metadata drift or skipped mutations.
+      appendFiles: Option[Map[String, DeltaSourceChanges.Plan]] = None
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
