@@ -80,12 +80,15 @@ class DeltaInputScopeCoverageSpec extends IvmParitySpecBase("delta-input-scope-c
     }
   }
 
-  it("runs a view over an undeclared input through explain, approve, CREATE and REFRESH") {
+  it("keeps an approved CREATE and REFRESH on the submitting session when the MV needs a different writer") {
     sql("CREATE TABLE dscv_flow (k INT, v INT) USING DELTA")
     spark.sql("INSERT INTO dscv_flow VALUES (1, 10), (2, 20)")
     val create =
       "CREATE MATERIALIZED VIEW dscv_flow_v REFRESH POLICY INCREMENTAL AS SELECT k, v FROM dscv_flow WHERE v > 5"
-    scoped {
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map(require -> "true", "spark.sql.parquet.outputTimestampType" -> "TIMESTAMP_MILLIS")
+    ) {
       val plan   = explained(create)
       val source = plan.get("sources").get(0)
       source.get("name").asText() should endWith("dscv_flow")

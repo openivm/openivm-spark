@@ -54,6 +54,40 @@ class CalendarParameterJoinCdfSpec extends IvmParitySpecBase("calendar-parameter
     s"INSERT INTO $fact VALUES (1, 'b', 3), (6, 'a', 2)"
   )
 
+  it("replaces the old lookup row at its full timestamp when the caller writes milliseconds") {
+    val timestamp = "spark.sql.parquet.outputTimestampType"
+    val view      = "cpj_precision_mv"
+    val query =
+      """SELECT f.ts, CAST(f.ts AS DATE) AS d, COALESCE(h.label,'?') AS label
+        |FROM cpj_precision_fact f LEFT JOIN cpj_precision_hist h ON f.k=h.k AND h.lo<f.ts+INTERVAL 1 DAY
+        |AND (h.hi>=f.ts+INTERVAL 1 DAY OR h.hi IS NULL)
+        |WHERE f.ts<CAST(CURRENT_DATE() AS TIMESTAMP) OR f.ts IS NULL""".stripMargin
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map("spark.sql.session.timeZone" -> "UTC", timestamp -> "TIMESTAMP_MICROS")
+    ) {
+      sql("CREATE TABLE cpj_precision_fact(k INT, ts TIMESTAMP) USING DELTA")
+      sql("CREATE TABLE cpj_precision_hist(k INT, lo TIMESTAMP, hi TIMESTAMP, label STRING) USING DELTA")
+      sql("INSERT INTO cpj_precision_fact VALUES (1,TIMESTAMP'2001-01-02 00:00:00.123456')")
+      sql("INSERT INTO cpj_precision_hist VALUES (1,TIMESTAMP'2001-01-01',NULL,'old')")
+      def millis[A](f: => A): A = MvCommandHelper.withSessionConf(spark, Map(timestamp -> "TIMESTAMP_MILLIS"))(f)
+      millis {
+        sql(
+          s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') " +
+            s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+        )
+        spark.conf.get(timestamp) shouldBe "TIMESTAMP_MILLIS"
+        assertMvCorrect(view, query)
+      }
+      sql("UPDATE cpj_precision_hist SET label='new' WHERE k=1")
+      millis {
+        refresh(view).getAs[String]("outcome") shouldBe "incremental_executed"
+        spark.conf.get(timestamp) shouldBe "TIMESTAMP_MILLIS"
+        assertMvCorrect(view, query)
+      }
+    }
+  }
+
   it("repairs every owner when one-row bounds crossed above a left or inner join move") {
     sql("CREATE TABLE cpj_a_fact (k INT, d STRING, v INT) USING DELTA")
     sql("INSERT INTO cpj_a_fact VALUES (1, 'a', 1), (1, 'b', 2), (2, 'b', 5), (3, 'c', 4)")

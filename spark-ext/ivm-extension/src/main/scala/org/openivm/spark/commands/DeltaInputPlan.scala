@@ -383,7 +383,8 @@ object DeltaInputPlan {
       )
     }
     val clockPlan = if (registered.isEmpty) query else DeltaInputs.expanded(query)
-    val settings  = ClockedCdf.settings(spark, sql, clockPlan, query, registered)
+    val settings =
+      MvCommandHelper.withPreciseTimestampWrites(spark)(ClockedCdf.settings(_, sql, clockPlan, query, registered))
     registered.foreach(settings.previous)
     // A prepared CREATE may have a per-view directory but no published metadata. Adoption binds its original
     // generation; rebuilding an unpublished reservation is a fresh CREATE with no approved target ID.
@@ -830,7 +831,7 @@ object DeltaInputPlan {
         read = columns.get(s.name)
       )
     }
-    val settings = ClockedCdf.settings(spark, sql, query, query, None)
+    val settings = MvCommandHelper.withPreciseTimestampWrites(spark)(ClockedCdf.settings(_, sql, query, query, None))
     val targetId = DeltaInputs
       .lifecycleRegistration(spark, name)
       .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
