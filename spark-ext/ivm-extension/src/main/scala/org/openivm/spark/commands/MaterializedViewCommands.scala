@@ -9309,10 +9309,16 @@ case class RefreshMaterializedViewCommand(
     // ALTER tries an ordinary refresh before its rebuild. Both attempts require retained input history.
     explicitResume: Boolean = false,
     declaration: Option[CreateMaterializedViewCommand] = None,
-    onCompleted: Option[MaterializedViewCommandResult => Unit] = None
+    onCompleted: Option[MaterializedViewCommandResult => Unit] = None,
+    private[commands] val ownedInputCut: Option[CdfCreateSnapshots.Captured] = None
 ) extends LeafRunnableCommand {
 
   require(expectedTableId.isEmpty || expectedQueryHash.isDefined, "A table ID pin requires an expected query hash")
+  require(
+    ownedInputCut.isEmpty || (!full && !resumeInputs && !explicitResume && policyChange.isEmpty &&
+      sourceVersionAdvance.isEmpty && reconciled.isEmpty),
+    "A supplied input cut requires an ordinary STRICT Delta subscription refresh"
+  )
 
   // How long a rebuild waits for its journal to be published, behind other commands' state writes, before it fails
   // without writing (#494).
@@ -10655,6 +10661,13 @@ case class RefreshMaterializedViewCommand(
             Map("relationName" -> sqlIdent(name))
           )
         }
+      ownedInputCut.foreach { _ =>
+        require(
+          loadedMeta.properties.contains(DeltaSourcePolicy.Property) &&
+            loadedMeta.refreshPolicy == RefreshPolicy.IncrementalStrict,
+          "A supplied input cut requires an ordinary STRICT Delta subscription refresh"
+        )
+      }
       val foreignParents =
         StreamingDependencyWitness.storedSources(loadedMeta).toSeq.flatten.filter(_.ownerHome.isDefined)
       if (foreignParents.nonEmpty) {
@@ -10927,7 +10940,9 @@ case class RefreshMaterializedViewCommand(
         sourceVersionAdvance.isEmpty && loadedMeta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         !loadedMeta.properties.contains(DeltaSourcePolicy.Property) && (interceptReplay || recoverableCdf &&
           loadedMeta.properties.contains(ClockedCdf.Property) && loadedMeta.sourceTables.size > 1)
-      var reviewedCut = Option.empty[DeltaInputRefresh.ReviewedCut]
+      var reviewedCut = ownedInputCut.flatMap { cut =>
+        DeltaInputRefresh.beforeRestore(spark, loadedMeta, profile, approval, resumeInputs, Some(cut))
+      }
       def recoverTarget(collected: Seq[ChangeBatch] = Seq.empty, from: MvMetadata = loadedMeta): MvMetadata =
         restoreUnacknowledgedRefresh(
           spark,
@@ -10935,7 +10950,8 @@ case class RefreshMaterializedViewCommand(
           commitBinding,
           acknowledgedCursors,
           profile,
-          () => reviewedCut = DeltaInputRefresh.beforeRestore(spark, from, profile, approval, resumeInputs),
+          () =>
+            reviewedCut = DeltaInputRefresh.beforeRestore(spark, from, profile, approval, resumeInputs, ownedInputCut),
           interceptCut.filter(_ => interceptReplay).map(InterceptRefreshInput.Replay(_, collected))
         )
       // An acknowledged target has no suffix to restore. Share only the immediate admission read;

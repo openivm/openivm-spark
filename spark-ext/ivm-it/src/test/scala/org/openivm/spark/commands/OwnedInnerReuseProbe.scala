@@ -55,7 +55,17 @@ class OwnedInnerReuseProbe extends IvmParitySpecBase("owned-inner-reuse-probe") 
       split.createChild(spark, child, cut.withInput(split.source.name, () => spark.table("oir_plan_src")))
     }
     spark.sessionState.catalog.tableExists(child) shouldBe false
-    val meta = split.createChild(spark, child, cut)
+    val owner = OwnedInnerView.Owner(
+      MvCatalog.qualifiedName(spark, TableIdentifier("oir_plan")),
+      java.util.UUID.randomUUID().toString
+    )
+    val meta = split.createChild(spark, child, cut, Some(owner))
+    OwnedInnerView.owner(meta) shouldBe Some(owner)
+    val physical = org.apache.spark.sql.delta.DeltaLog
+      .forTable(spark, new org.apache.hadoop.fs.Path(meta.location))
+      .update()
+    physical.metadata.configuration.get(OwnedInnerView.OwnerProperty) shouldBe
+      meta.properties.get(OwnedInnerView.OwnerProperty)
     meta.changeWatermarks shouldBe Map(split.source.name -> ChangeWatermark.DeltaVersion(split.source.version))
     val childRows = spark.read.format("delta").option("versionAsOf", meta.lastVersion).load(meta.location)
     val rebound   = cut.initialRows(spark, split.bind(spark, childRows).queryExecution.analyzed)
@@ -123,12 +133,24 @@ class OwnedInnerReuseProbe extends IvmParitySpecBase("owned-inner-reuse-probe") 
     val captured = cut.initialRows(spark, analyzed)
     initial.exceptAll(captured).count() shouldBe 0L
     captured.exceptAll(initial).count() shouldBe 0L
-    refreshMv(name.table)
+    val end = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, analyzed)
+    sql("INSERT INTO oir_cut_raw VALUES (2, 13)")
+    refreshMv("oir_cut_source")
+    RefreshMaterializedViewCommand(name, ownedInputCut = Some(end)).run(spark)
     val refreshed = MvCatalog.lookup(spark, name).get
-    val actual    = spark.read.format("delta").option("versionAsOf", refreshed.lastVersion).load(meta.location)
-    val expected  = spark.sql(text)
+    refreshed.changeWatermarks shouldBe end.versions.map { case (source, version) =>
+      source -> ChangeWatermark.DeltaVersion(version)
+    }
+    val actual   = spark.read.format("delta").option("versionAsOf", refreshed.lastVersion).load(meta.location)
+    val expected = end.initialRows(spark, analyzed)
     actual.select("k", "lo", "hi").exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(actual.select("k", "lo", "hi")).count() shouldBe 0L
     refreshed.lastVersion should be > meta.lastVersion
+    refreshMv(name.table)
+    val finalMeta = MvCatalog.lookup(spark, name).get
+    val finalRows = spark.read.format("delta").option("versionAsOf", finalMeta.lastVersion).load(meta.location)
+    val latest    = spark.sql(text)
+    finalRows.select("k", "lo", "hi").exceptAll(latest).count() shouldBe 0L
+    latest.exceptAll(finalRows.select("k", "lo", "hi")).count() shouldBe 0L
   }
 }

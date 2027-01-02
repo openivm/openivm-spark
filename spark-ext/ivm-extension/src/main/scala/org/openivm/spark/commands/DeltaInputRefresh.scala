@@ -955,19 +955,31 @@ private[commands] object DeltaInputRefresh extends Logging {
       meta: MvMetadata,
       profile: RefreshProfile,
       expectedScope: Option[String],
-      resume: Boolean
+      resume: Boolean,
+      captured: Option[CdfCreateSnapshots.Captured] = None
   ): Option[ReviewedCut] = {
     // A renamed input must stop even an unguarded replay before it restores the target.
     val query = analyzed(spark, meta)
     if (
-      spark.conf.getOption(FeatureGate.SkipOnResetKey).isEmpty &&
+      captured.isEmpty && spark.conf.getOption(FeatureGate.SkipOnResetKey).isEmpty &&
       spark.conf.getOption(FeatureGate.SkipAcceptResetKey).isEmpty
     ) return None
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
     if (sources != meta.sourceTables) InputViews.otherInputs(spark, meta, query).foreach(throw _)
     require(sources == meta.sourceTables, "Delta input lineage changed")
     val program = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
-    val pinned  = aligned(CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen))
+    val pinned = captured.getOrElse {
+      aligned(CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen))
+    }
+    captured.foreach { cut =>
+      require(
+        cut.readsOnlySnapshots && !cut.hasLogicalInputs && cut.versions.keySet == sources.toSet &&
+          cut.sources.forall(source => source.tracked && schemas.get(source.name).contains(source.schema)) &&
+          !skipsChangeCommits(meta),
+        "Supplied refresh cut does not match the exact Delta input subscription"
+      )
+      cut.verify(spark)
+    }
     DeltaInputPlan.validate(spark, expectedScope, Some(DeltaInputs.currentScope(spark, meta, query, pinned)))
     val positions = meta.changeWatermarks.collect { case (name, ChangeWatermark.DeltaVersion(v)) => name -> v }
     SourceHistory.requireMarked(spark, meta, pinned)
