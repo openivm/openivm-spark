@@ -247,8 +247,16 @@ private[spark] object SqlSettingsDigestInput {
     "lateralColumnAlias.enableImplicitResolution"
   ).map("spark.sql." + _)
 
-  // Recorded only when turned off: digests of this format were taken before it counted.
-  private val SecondOffsets = "spark.sql.files.supportSecondOffsetFormat"
+  // Recorded only when they differ from Spark's default: digests of this format were taken before they counted. The
+  // optimizer flags are the ones that change a query's rows, not only its plan or whether it runs.
+  private val CountedWhenChanged = Map(
+    "files.supportSecondOffsetFormat"                                         -> "true",
+    "optimizer.decorrelateExistsSubqueryLegacyIncorrectCountHandling.enabled" -> "false",
+    "optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled"       -> "false",
+    "optimizer.decorrelateSubqueryPreventConstantHoldingForCountBug.enabled"  -> "true",
+    "optimizer.decorrelateUnionOrSetOpUnderLimit.enabled"                     -> "true",
+    "optimizer.metadataOnly"                                                  -> "false"
+  ).map { case (key, default) => s"spark.sql.$key" -> default }
 
   /** The exact Spark version, for `plans` that read it: a patch release changes their rows. Spark 3.5 evaluates VALUES
     * as it analyzes them, which leaves only the version's text.
@@ -268,9 +276,10 @@ private[spark] object SqlSettingsDigestInput {
 
   /** Named semantic keys use effective values; catalog options remain scoped to the query's inputs. */
   def semantic(spark: SparkSession, ignored: Set[String] = Set.empty): Map[String, String] = {
-    def include(key: String): Boolean = SemanticDefaults(key) || key == SecondOffsets || key.startsWith(CatalogPrefix)
+    def include(key: String): Boolean =
+      SemanticDefaults(key) || CountedWhenChanged.contains(key) || key.startsWith(CatalogPrefix)
     val input = effective(spark, ignored, Some(include))
-      .filter { case (key, value) => include(key) && (key != SecondOffsets || value != "true") }
+      .filter { case (key, value) => include(key) && !CountedWhenChanged.get(key).contains(value) }
       .map {
         // Both encodings preserve microseconds; TIMESTAMP_MILLIS truncates persisted Delta values.
         case (key @ "spark.sql.parquet.outputTimestampType", "INT96" | "TIMESTAMP_MICROS") =>

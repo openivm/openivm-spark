@@ -255,7 +255,9 @@ class StagingCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matchers
       MvCatalog.upsert(session, meta)
       implicit val executionContext: ExecutionContext = ExecutionContext.global
       val start                                       = new CyclicBarrier(2)
+      // A thread of the shared pool can hold the stopped session of an earlier spec.
       val consume = Future {
+        SparkSession.setActiveSession(session)
         start.await()
         try StagingCatalog.markConsumed(session, viewName, Seq(d.stagingPath))
         catch {
@@ -263,6 +265,7 @@ class StagingCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matchers
         }
       }
       val remove = Future {
+        SparkSession.setActiveSession(session)
         start.await()
         MvCatalog.remove(session, name)
       }
