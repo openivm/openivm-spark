@@ -473,12 +473,10 @@ private[commands] object PublishedTable {
       .getOrElse(throw new IllegalStateException(s"Missing publisher registration for $name"))
     if (FeatureGate.stateSyncAsyncEnabled(spark)) OpenIvmStateSync.backupNow(spark)
     RefreshMutex.withLocks(mvLockKeys(spark, name, Some(found))) {
-      StatementSnapshots.planning()
       var meta = MvCatalog
         .lookupForRelation(spark, name)
         .filter(_ == found)
         .getOrElse(throw new IllegalStateException(s"Publisher $name was replaced"))
-      RefreshLookups.publishing(spark, name, meta)
       val enabling = declaration.exists(cmd => cmd.ifNotExists && enablesReplacement(meta, cmd.properties))
       declaration.filter(_.ifNotExists).foreach { cmd =>
         val original = if (enabling) cmd.copy(properties = cmd.properties - ReplaceRows) else cmd
@@ -664,7 +662,6 @@ private[commands] object PublishedTable {
           else if (!attached || rebuild) replace(txn, rows)
           else PublishedChanges.actions(spark, meta, source, previous, txn, schema, rows)
         OpenIvmStateSync.checkWriter(spark)
-        StatementSnapshots.looksAgain()
         if (!fresh)
           validateCatalogRegistration(
             spark,

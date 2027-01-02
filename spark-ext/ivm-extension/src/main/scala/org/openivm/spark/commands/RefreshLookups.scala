@@ -46,19 +46,6 @@ private[commands] object RefreshLookups {
     )
   }
 
-  /** Under the view's locks again, before its publication: its own and the published entry, and the latest commit of
-    * both tables.
-    */
-  def publishing(spark: SparkSession, name: TableIdentifier, view: MvMetadata): Unit = ahead {
-    val tables = Seq(MvCatalog.qualifiedName(spark, name), PublishedTable.sibling(spark, view))
-    StatementRelations.lookAhead(
-      spark,
-      names = tables.map(sqlIdent),
-      entries = tables.filter(_.catalog.forall(_.equalsIgnoreCase("spark_catalog"))),
-      logs = (view.location +: view.properties.get(PublishedTable.Location).toSeq).distinct.map(new Path(_))
-    )
-  }
-
   /** Before planning: a query of each relation a refresh in session `spark` reads, which asks for the user's rights to
     * it as every refresh does, and, for each source, a listing of its commits since the version the view last read.
     */
