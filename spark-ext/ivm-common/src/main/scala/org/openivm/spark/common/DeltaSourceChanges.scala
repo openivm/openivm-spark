@@ -3,7 +3,7 @@ package org.openivm.spark.common
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
 import org.apache.hadoop.security.UserGroupInformation
-import org.apache.spark.sql.{Column, DataFrame, Row, SparkSession}
+import org.apache.spark.sql.{Column, DataFrame, Dataset, Encoders, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaLog, NoMapping, RowId, Snapshot}
 import org.apache.spark.sql.delta.actions.{
@@ -18,7 +18,7 @@ import org.apache.spark.sql.delta.actions.{
   RemoveFile,
   SetTransaction
 }
-import org.apache.spark.sql.functions.{col, lit, raise_error, when}
+import org.apache.spark.sql.functions.{broadcast, col, lit, raise_error, when}
 import org.apache.spark.sql.types.{StructField, StructType}
 
 import java.net.URI
@@ -532,6 +532,18 @@ object DeltaSourceChanges {
   ): DataFrame =
     plan(log, tableId, version - 1L, version, "log", skip = false, managed = false).changeFeed(spark, admit)
 
+  private[spark] def filesAtPaths(files: Dataset[AddFile], paths: Seq[String]): Dataset[AddFile] = {
+    if (paths.isEmpty) return files.limit(0)
+    val spark = files.sparkSession
+    // RDD slices carry a bounded batch of paths per task; a local relation can be folded into one task payload.
+    val partitions = (paths.size - 1) / 1024 + 1
+    val keys = spark
+      .createDataset(spark.sparkContext.parallelize(paths, partitions))(Encoders.STRING)
+      .toDF("path")
+    files.join(if (partitions == 1) broadcast(keys) else keys, Seq("path"), "left_semi")
+      .as(Encoders.product[AddFile])
+  }
+
   def plan(
       log: DeltaLog,
       tableId: String,
@@ -659,7 +671,7 @@ object DeltaSourceChanges {
     } else base
     if (start >= 0 && needsOldFiles && !missingSkipBaseline) {
       val paths = actions.collect { case f: RemoveFile => f.path; case f: AddFile => f.path }.distinct
-      base.allFiles.filter(col("path").isin(paths: _*)).collect().foreach { file =>
+      filesAtPaths(base.allFiles, paths).collect().foreach { file =>
         require(active.put(file.path, file).isEmpty, s"Ambiguous active Delta file ${file.path}")
       }
     }
