@@ -120,15 +120,26 @@ private[commands] object NetProjection {
       !fields.forall(f => f.dataType.isInstanceOf[StringType] || CdfNetChangeGrouping.supports(f.dataType))
     ) rows
     else {
-      val net = Iterator
+      def unused(prefix: String): String = Iterator
         .from(0)
-        .map(i => s"openivm_image_net_$i")
+        .map(i => s"${prefix}_$i")
         .find(n => !rows.columns.exists(_.equalsIgnoreCase(n)))
         .get
+      val net = unused("openivm_image_net")
       val rebuilt = fields.collect {
         case f if f.dataType.isInstanceOf[StringType] =>
           coalesce(instr(col(quote(f.name)).cast(StringType), Replacement) > 0, lit(false))
       }
+      // A filter that names every text column is one constraint, and a projection above that renames n of the columns
+      // makes Spark keep a copy of it for each of their 2^n subsets. The filter names a flag per few columns instead,
+      // computed below the window so that no optimizer rule moves the filter back onto the columns.
+      val flags = rebuilt
+        .grouped(4)
+        .zipWithIndex
+        .map { case (terms, i) =>
+          unused(s"openivm_image_rebuilt_$i") -> terms.reduce(_ || _)
+        }
+        .toSeq
       // Collation equality may erase a spelling change the view projects.
       val keys = fields.map { f =>
         if (f.dataType.isInstanceOf[StringType] && f.dataType != StringType) col(quote(f.name)).cast(BinaryType)
@@ -140,7 +151,11 @@ private[commands] object NetProjection {
       val input = pack
         .filter(_ => rows.sparkSession.sparkContext.isLocal)
         .fold(rows)(observe => CompactCdfWrite.forGrouping(rows, observe))
-      input.withColumn(net, balance).where(rebuilt.foldLeft(col(net) =!= 0)(_ || _)).drop(net)
+      input
+        .withColumns(flags.toMap)
+        .withColumn(net, balance)
+        .where(flags.foldLeft(col(net) =!= 0)((kept, flag) => kept || col(flag._1)))
+        .drop(net +: flags.map(_._1): _*)
     }
   }
 

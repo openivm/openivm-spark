@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.catalyst.expressions.ExpressionSet
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -362,5 +363,24 @@ class NetProjectionTerminalCdfSpec extends IvmParitySpecBase("terminal-projectio
     refreshMv("counts")
     folds shouldBe before
     assertMvCorrect("counts", child)
+  }
+
+  it("plans the changes of many renamed text columns without multiplying their constraints") {
+    def constraints(n: Int): Int = {
+      val texts = (0 until n).map(i => s"c$i")
+      val rows = spark
+        .range(1)
+        .selectExpr(("'insert' AS _change_type" +: texts.map(c => s"CAST(id AS STRING) AS $c")) :+ "id AS k": _*)
+        .localCheckpoint()
+      val renamed = NetProjection
+        .withoutCancelledImages(rows, "k" +: texts)
+        .selectExpr(("k" +: texts).map(c => s"$c AS new_$c"): _*)
+      // What a node derives before it drops the constraints on columns it does not return.
+      renamed.queryExecution.optimizedPlan.collect { case node =>
+        node.getClass.getMethod("validConstraints").invoke(node).asInstanceOf[ExpressionSet].size
+      }.sum
+    }
+    val (few, many) = (constraints(6), constraints(12))
+    withClue(s"$few constraints for 6 columns, $many for 12: ")(many should be < few * 4)
   }
 }
