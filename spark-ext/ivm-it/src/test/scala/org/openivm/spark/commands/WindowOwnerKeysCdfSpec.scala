@@ -201,11 +201,11 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     }
   }
 
-  it("refreshes shared winners whose tied zeros the view can't tell apart, and refuses one it shows (#570, #589)") {
+  it("keeps one zero sign for a completed lookup and refuses ambiguous legacy winners (#570, #589)") {
     sql("CREATE TABLE bit_bids(owner STRING, ref INT, score INT) USING DELTA")
     sql("INSERT INTO bit_bids VALUES ('east',1,7),('clean',3,8)")
     sql("CREATE TABLE bit_labels(ref INT, v DOUBLE, rev INT) USING DELTA")
-    sql("INSERT INTO bit_labels VALUES (1,CAST('-0.0' AS DOUBLE),1),(1,CAST('0.0' AS DOUBLE),1),(3,NULL,1)")
+    sql("INSERT INTO bit_labels VALUES (1,CAST('0.0' AS DOUBLE),1),(1,CAST('-0.0' AS DOUBLE),1),(3,NULL,1)")
     def query(lookup: String, label: String) = s"""WITH bids AS (
       | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(owner) ORDER BY score DESC,struct(*)) rn FROM bit_bids
       |), labels AS ($lookup)
@@ -221,25 +221,29 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
       "bit_max"    -> query("SELECT ref,MAX(v) AS v FROM bit_labels GROUP BY ref", "l.v + 0.0"),
       "bit_ranked" -> query(ranked("rev DESC,struct(*)"), "l.v + 0.0")
     )
-    // The cast alone shows which zero MAX_BY kept, and a rank-one row ordered by rev alone can keep either of two rows
-    // that differ anywhere. CREATE refuses both, and a view an older engine created can't replay their tie either.
-    val shown = Seq(
-      ("bit_shown", "MAX_BY", "NONDETERMINISTIC_AGGREGATE_ORDER", query(winner, "l.entry.v")),
-      ("bit_open", "ROW_NUMBER", "NONDETERMINISTIC_WINDOW_ORDER", query(ranked("rev DESC"), "l.v"))
-    )
-    shown.foreach { case (view, _, code, q) =>
-      intercept[AnalysisException](sql(s"CREATE MATERIALIZED VIEW $view $policy AS $q")).getMessage should include(code)
+    val grouped     = query(winner, "l.entry.v")
+    val rankedQuery = query(ranked("rev DESC"), "l.v")
+    intercept[AnalysisException](sql(s"CREATE MATERIALIZED VIEW bit_shown $policy AS $grouped")).getMessage should
+      include("NONDETERMINISTIC_AGGREGATE_ORDER")
+    val fresh = "bit_completed"
+    sql(s"CREATE MATERIALIZED VIEW $fresh $policy AS $rankedQuery")
+    val initial = "('east','-0.0'),('clean',CAST(NULL AS STRING))"
+    assertMvCorrect(fresh, s"SELECT * FROM VALUES $initial AS e(owner,label)")
+    val legacy = Seq(("bit_shown", "MAX_BY", grouped), ("bit_open", "ROW_NUMBER", rankedQuery))
+    legacy.foreach { case (view, _, q) =>
       Incrementalization.asOlderEngine(sql(s"CREATE MATERIALIZED VIEW $view $policy AS $q"))
     }
     views.foreach { case (view, q) => sql(s"CREATE MATERIALIZED VIEW $view $policy AS $q") }
     // West shares east's lookup row. A refresh replays its tie for both owners, which only the older views can tell.
     sql("INSERT INTO bit_bids VALUES ('west',1,9)")
     views.foreach { case (view, q) => check(view, q) }
-    shown.foreach { case (view, operator, _, _) => rejectWithoutProgress(view, operator) }
+    check(fresh, s"SELECT * FROM VALUES $initial,('west','-0.0') AS e(owner,label)")
+    legacy.foreach { case (view, operator, _) => rejectWithoutProgress(view, operator) }
     // A later winner settles the tie for the older views too, and changes every view's label, so each refresh commits.
     sql("INSERT INTO bit_labels VALUES (1,CAST('2.5' AS DOUBLE),2),(1,CAST('2.5' AS DOUBLE),2)")
     views.foreach { case (view, q) => check(view, q) }
-    shown.foreach { case (view, _, _, q) => check(view, q) }
+    check(fresh, rankedQuery)
+    legacy.foreach { case (view, _, q) => check(view, q) }
   }
 
   it("does not split a floating reduction across owners while retaining exact shared sums") {
