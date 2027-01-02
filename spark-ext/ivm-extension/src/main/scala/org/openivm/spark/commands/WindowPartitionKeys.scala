@@ -4852,11 +4852,29 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       .fold(frame)(bytes => sized(frame, Statistics(bytes)))
   }
 
-  def requireWindowBaseline(meta: MvMetadata): String =
-    meta.properties.getOrElse(
-      WindowSettingsKey,
-      throw new Unproven("Missing window SQL settings; recreate the view or rebuild with FULL then INCREMENTAL STRICT")
+  val MissingSettings = "sql_settings_missing"
+
+  /** Whether an older build created this INCREMENTAL STRICT view without recording its SQL settings, so that every
+    * incremental refresh refuses it until it is rebuilt once. A view with a Delta subscription is not rebuilt for that.
+    */
+  def lacksSettings(meta: MvMetadata): Boolean =
+    meta.refreshPolicy == RefreshPolicy.IncrementalStrict && !meta.properties.contains(ClockedCdf.Property) &&
+      !meta.properties.contains(DeltaSourcePolicy.Property) && (meta.refreshType match {
+        case RefreshTypeCode.FullRefresh | RefreshTypeCode.Static | RefreshTypeCode.ClockWindowRecompute => false
+        case RefreshTypeCode.WindowPartition => !meta.properties.contains(WindowSettingsKey)
+        case _                               => !SettingsKeys.exists(meta.properties.contains)
+      })
+
+  private def missingSettings(meta: MvMetadata, kind: String): Nothing = {
+    val view = MvCommandHelper.sqlIdent(meta.name)
+    throw new Unproven(
+      s"Missing $kind SQL settings, because an older build created $view. Rebuild it once: run REFRESH MATERIALIZED " +
+        s"VIEW $view FULL, or repeat its CREATE MATERIALIZED VIEW IF NOT EXISTS, which does the same"
     )
+  }
+
+  def requireWindowBaseline(meta: MvMetadata): String =
+    meta.properties.getOrElse(WindowSettingsKey, missingSettings(meta, "window"))
 
   def requireSettings(spark: SparkSession, meta: MvMetadata, analyzed: => LogicalPlan): Unit = {
     // Preimages must reproduce the stored keys. A session can change the
@@ -4872,7 +4890,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               "aggregate"
             case _ => "incremental"
           }
-          throw new Unproven(s"Missing $kind SQL settings; recreate the view")
+          missingSettings(meta, kind)
         }
     prove(
       baseline.startsWith(s"${SparkRelease(spark.version)}:semantic:") || baseline.startsWith(spark.version + ":"),

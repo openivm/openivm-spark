@@ -153,7 +153,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
         renewed.allFiles.collect().toSet shouldBe actual.allFiles.collect().toSet
         renewed.deltaLog.checkpoint(renewed)
         val fs = renewed.deltaLog.logPath.getFileSystem(spark.sparkContext.hadoopConfiguration)
-        (0L until renewed.version).foreach { version =>
+        (0L until actual.version).foreach { version =>
           fs.delete(new Path(renewed.deltaLog.logPath, f"$version%020d.json"), false) shouldBe true
         }
         DeltaLog.clearCache()
@@ -1487,6 +1487,82 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
       reader.join(TimeUnit.SECONDS.toMillis(10))
       stopSpark()
       startSpark(extraSparkConf)
+    }
+  }
+
+  Seq("current", "changed", "stopped", "unproven", "absent", "partitioned").foreach { kind =>
+    it(s"#834 publishes a view that an older build registered without its publication ($kind)") {
+      val (src, out, view) = (s"pub834_${kind}_src", s"pub834_${kind}_out", s"pub834_${kind}_mv")
+      val query            = s"SELECT k, SUM(v) AS total FROM $src GROUP BY k"
+      val hash             = "0123456789abcdef0123456789abcdef"
+      val ddl = publish(
+        view,
+        out,
+        query,
+        s",'openivm.publish.replace'='true','${MaterializedViewLifecycle.QueryHashKey}'='$hash'"
+      ).replace("VIEW ", "VIEW IF NOT EXISTS ")
+        .replace(
+          " REFRESH POLICY ",
+          if (kind == "partitioned") " PARTITIONED BY (k) REFRESH POLICY " else " REFRESH POLICY "
+        )
+      sql(s"CREATE TABLE $src(k INT,v INT) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1,10),(2,20)")
+      if (kind != "absent" && kind != "partitioned") {
+        sql(s"CREATE TABLE $out USING DELTA AS SELECT * FROM VALUES (1,10L),(9,90L) AS t(k,total)")
+        sql(s"CREATE MATERIALIZED VIEW ${view}_reader REFRESH POLICY INCREMENTAL STRICT AS SELECT k,total FROM $out")
+      }
+      val existing = DeltaTableVersion.registeredDeltaLogOption(spark, out).map(_.update().metadata.id)
+      // An older build stores both properties and publishes nothing.
+      val declared = "'openivm.publish.[a-z]+'='[^']+',".r
+      sql(declared.replaceAllIn(ddl, ""))
+      val old = meta(view)
+      if (kind == "partitioned")
+        DeltaTableVersion.requireSnapshot(spark, old.location).metadata.partitionColumns shouldBe Seq("k")
+      // The oldest builds recorded no SQL settings either.
+      val settings = if (kind == "stopped" || kind == "unproven") Nil else WindowPartitionKeys.SettingsKeys
+      def declare(): Unit = MvCatalog.updateProperties(
+        spark,
+        old.name,
+        meta(view).properties -- settings ++ Map("openivm.publish.table" -> out, "openivm.publish.replace" -> "true")
+      )
+      if (Set("changed", "stopped", "unproven")(kind)) sql(s"INSERT INTO $src VALUES (2,5),(3,30)")
+      if (kind != "unproven") declare()
+      if (kind == "stopped" || kind == "unproven")
+        intercept[RuntimeException](
+          CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("stop"))(
+            RefreshMaterializedViewCommand(old.name, onCompleted = Some(_ => ())).run(spark)
+          )
+        ).getMessage should include("stop")
+      if (kind == "unproven") declare()
+
+      val probe = s"SHOW OPENIVM REFRESH ELIGIBILITY $view EXPECT QUERY HASH '$hash'"
+      sql(probe).head().getAs[String]("reason") shouldBe "public_relation_missing"
+      val stored = DeltaTableVersion.requireSnapshot(spark, old.location).version
+      intercept[IllegalArgumentException](refreshMv(view)).getMessage should include(
+        "repeat its original CREATE MATERIALIZED VIEW IF NOT EXISTS"
+      )
+      DeltaTableVersion.requireSnapshot(spark, old.location).version shouldBe stored
+      if (kind == "unproven") {
+        intercept[IllegalStateException](sql(ddl)).getMessage should include("SET REFRESH POLICY FULL")
+        Seq("FULL", "INCREMENTAL STRICT").foreach(p => sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY $p"))
+      }
+      sql(ddl)
+      existing.foreach(head(out).metadata.id shouldBe _)
+      if (kind == "partitioned") head(out).metadata.partitionColumns shouldBe Seq("k")
+      assertMvCorrect(out, query)
+      if (kind == "partitioned")
+        sql(s"CREATE MATERIALIZED VIEW ${view}_reader REFRESH POLICY INCREMENTAL STRICT AS SELECT k,total FROM $out")
+
+      sql(probe).head().getAs[String]("status") shouldBe "eligible"
+      sql(s"INSERT INTO $src VALUES (1,1),(4,40)")
+      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS")
+        .head()
+        .getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect(out, query)
+      if (kind != "absent") {
+        refreshMv(s"${view}_reader")
+        assertMvCorrect(s"${view}_reader", query)
+      }
     }
   }
 

@@ -934,6 +934,7 @@ object DeltaSourceChanges {
   private val WriteOnlyFeatures = Set("allowColumnDefaults", "checkConstraints")
   private val ReadNeutralFeatures = Set(
     "columnMapping",
+    "clustering",
     "deletionVectors",
     "v2Checkpoint",
     "rowTracking",
@@ -1233,11 +1234,21 @@ object DeltaSourceChanges {
   }
 
   private val RowTrackingDomain = RowId.RowTrackingMetadataDomain(0L).toDomainMetadata.domain
+  private val ClusteringDomain  = "delta.clustering"
+
+  private[spark] def clusteringOnly(actions: Seq[Action]): Boolean =
+    actions.size == 2 && actions.exists {
+      case info: CommitInfo => info.operation == "CLUSTER BY"
+      case _                => false
+    } && actions.exists {
+      case d: DomainMetadata => d.domain == ClusteringDomain && !d.removed
+      case _                 => false
+    }
 
   /** Whether one commit after metadata `base` keeps the same row bag: a `dataChange=false` OPTIMIZE or REORG PURGE
-    * whose metadata differs only in read-neutral properties, VACUUM START or END, a refresh's seal, or (with
-    * `allowProperties`) a property-only SET or UNSET TBLPROPERTIES that keeps the read contract and the openivm
-    * bindings. A clock may use newer files for the same row bag, never a new table or a changed reader contract.
+    * whose metadata differs only in read-neutral properties, a clustering-key update, VACUUM START or END, a
+    * refresh's seal, or (with `allowProperties`) a property-only SET or UNSET TBLPROPERTIES that keeps the read
+    * contract and the openivm bindings. A clock may use newer files for the same bag, never a different reader contract.
     * A reader of only the `read` columns also keeps its bag when another column is added, renamed or dropped.
     */
   private[spark] def preservesSnapshot(
@@ -1263,8 +1274,9 @@ object DeltaSourceChanges {
           case _                 => false
         }
     actions.collect { case info: CommitInfo => info.operation } match {
-      case Seq("OPTIMIZE") => rewrite
-      case Seq("REORG")    => DeltaCommitClassifier.isPurge(actions) && rewrite
+      case Seq("OPTIMIZE")   => rewrite
+      case Seq("REORG")      => DeltaCommitClassifier.isPurge(actions) && rewrite
+      case Seq("CLUSTER BY") => clusteringOnly(actions)
       // Fabric commits its V-Order compaction as OPTIMIZE_VORDER_FAST_REWRITE.
       case Seq(op) if DeltaCommitClassifier.isOptimize(op) && rewrite => true
       case Seq("VACUUM START" | "VACUUM END")                         => actions.size == 1
@@ -1343,6 +1355,7 @@ object DeltaSourceChanges {
       require(preservesSnapshot(previous, actions), s"Unverified Delta OPTIMIZE at $version")
       return
     }
+    if (clusteringOnly(actions)) return
     if (replacement) requireFits(log, previous, version, actions, readColumns)
     else {
       val changes = contractChangesFor(log, cdf, protocol, previous, actions, readColumns, version)
@@ -1352,6 +1365,10 @@ object DeltaSourceChanges {
       case _: Metadata | _: Protocol | _: AddFile | _: RemoveFile | _: AddCDCFile | _: SetTransaction | _: CommitInfo =>
         ()
       case domain: DomainMetadata if domain.domain == RowTrackingDomain =>
+        ()
+      case domain: DomainMetadata
+          if domain.domain == ClusteringDomain && !domain.removed &&
+            actions.exists { case info: CommitInfo => info.operation == "CLUSTER BY"; case _ => false } =>
         ()
       case _ => throw new IllegalStateException(s"Unsupported Delta log action at $version")
     }

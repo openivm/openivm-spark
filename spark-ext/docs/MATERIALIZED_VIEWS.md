@@ -159,6 +159,9 @@ This also applies to an unowned destination with a matching schema and
 `openivm.publish.replace=true`: only CREATE can apply its declared Delta properties.
 If publication stopped after the destination commit, an idle REFRESH invalidates
 cached readers without creating another Delta version.
+The same answer and repair apply to a view that an older build created without
+publishing it, because it didn't know `openivm.publish.table`. Until then REFRESH
+refuses and names that statement.
 For a new destination reserved while empty, this retry can commit version zero
 without reading or deleting staged Parquet files or Delta's version-zero
 rename temporaries. A temporary file is never treated as a committed version.
@@ -438,6 +441,7 @@ evidence:
 | Reason | Cause |
 | --- | --- |
 | `projection_changed` | An earlier build recorded another projection for the view's rows (see below). |
+| `sql_settings_missing` | An older build created the view without recording its SQL settings. |
 | `source_schema_changed` | A column the view reads changed type or nullability while every column it read is still there, as after type widening, a source rewritten with `overwriteSchema`, or a column dropped and added back with another type. |
 | `cdf_rebaseline` | In Delta CDF mode, a source lost change rows the view has not read, is no longer the table the view recorded, or was overwritten. The rebuild's refresh profile names each such source with its code in a `cdf_rebaseline` step, as a refresh that finds them does (see [Opt-in STRICT correctness repair](#opt-in-strict-correctness-repair)). |
 
@@ -1704,6 +1708,10 @@ text record a byte-exact scan proof that older engines refuse to open.
 When replay needs older Delta file metadata, changed paths travel as a
 distributed key set rather than as literals in Spark's filter. The replay
 still uses the file metadata from the recorded source version.
+
+Changing the clustering keys of an already clustered input or backing table
+does not interrupt incremental refresh when the Delta commit only records the
+new keys. This does not cover a commit that also upgrades the Delta protocol.
 
 For a deterministic projection over one non-skipping, unmanaged Delta input,
 refresh can replace the view in one commit when changed-file actions retire

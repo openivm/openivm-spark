@@ -199,10 +199,12 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
     sql("CREATE TABLE ras800_feed USING DELTA AS SELECT 'a' AS k,1 AS a,3 AS b")
     sql("CREATE TABLE ras800_entries USING DELTA AS SELECT 'a' AS k")
     sql(
-      "CREATE MATERIALIZED VIEW ras800_publisher TBLPROPERTIES ('openivm.publish.table'='ras800_segments','openivm.publish.replace'='true') " +
+      "CREATE MATERIALIZED VIEW ras800_publisher TBLPROPERTIES (" +
+        "'openivm.publish.table'='ras800_segments','openivm.publish.replace'='true'," +
+        "'delta.enableChangeDataFeed'='true') " +
         "REFRESH POLICY INCREMENTAL STRICT AS SELECT k,a,b FROM ras800_feed"
     )
-    sql("ALTER TABLE ras800_segments SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("ALTER TABLE ras800_segments SET TBLPROPERTIES ('delta.checkpointInterval'='1')")
     val ranges = query.replace("segments", "ras800_segments").replace("entries", "ras800_entries")
     val body =
       s"SELECT pos,SUM(n) AS listed,SUM(active) AS live,CURRENT_TIMESTAMP() AS as_of FROM ($ranges) r GROUP BY pos"
@@ -212,9 +214,13 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
       sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
     }
     val log    = org.openivm.spark.common.DeltaTableVersion.deltaLogOption(spark, "ras800_segments").get
-    val before = log.update().version
+    val before = log.update()
+    log.checkpoint(before)
     refreshMv("ras800_publisher")
-    log.update().version shouldBe before + 1
+    val renewed = log.update()
+    renewed.version shouldBe before.version + 1
+    renewed.metadata.configuration("openivm.publication.commit") shouldBe renewed.version.toString
+    renewed.allFiles.collect().toSet shouldBe before.allFiles.collect().toSet
     sql("UPDATE ras800_feed SET b=5 WHERE k='a'")
     refreshMv("ras800_publisher")
     EvaluationClock.withFixedClock(at) { refreshMv(view) }
