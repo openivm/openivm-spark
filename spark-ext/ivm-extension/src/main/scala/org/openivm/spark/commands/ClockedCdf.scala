@@ -320,7 +320,7 @@ private[commands] object ClockedCdf {
       any.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
       "Cannot prove a clocked baseline from cached rows"
     )
-    any.collect().nonEmpty
+    WideConstraints.planning(any)(any.collect()).nonEmpty
   }
 
   // A settings match proves which options were used, not whether every file was actually read.

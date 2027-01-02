@@ -121,7 +121,7 @@ private[commands] object NetProjection {
         .grouped(4)
         .zipWithIndex
         .map { case (terms, i) =>
-          unused(s"openivm_image_rebuilt_$i") -> terms.reduce(_ || _)
+          unusedName(rows, s"openivm_image_rebuilt_$i") -> terms.reduce(_ || _)
         }
         .toSeq
       val balance = sum(weight).over(Window.partitionBy(fields.map(CdfNetChangeGrouping.key): _*))
@@ -197,11 +197,12 @@ private[commands] object NetProjection {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
     if (conf.contains(CachedPlanPartitioningKey) || conf.getConfString(CachedPlanPartitioningKey) == "true")
-      rows.persist()
+      WideConstraints.planning(rows)(rows.persist())
     else {
       SparkSessionAccess.withIsolatedSession(spark) { isolated =>
         isolated.conf.set(CachedPlanPartitioningKey, "true")
-        StreamingDatasetAccess.ofRows(isolated, rows.queryExecution.analyzed).persist()
+        val shared = StreamingDatasetAccess.ofRows(isolated, rows.queryExecution.analyzed)
+        WideConstraints.planning(shared)(shared.persist())
       }
       rows
     }
