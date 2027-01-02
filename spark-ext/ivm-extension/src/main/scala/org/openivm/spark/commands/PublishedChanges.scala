@@ -171,114 +171,114 @@ private[commands] object PublishedChanges {
       if (explicitCdf) body else RefreshProfile.timeObservedActiveStep(step)(body)
     def write(data: DataFrame): Seq[Action] =
       if (explicitCdf) txn.writeFiles(data) else PublishedTable.write(txn, data)
-    val budget       = math.max(0L, spark.sessionState.conf.autoBroadcastJoinThreshold)
-    var readComplete = false
+    val budget          = math.max(0L, spark.sessionState.conf.autoBroadcastJoinThreshold)
+    var readComplete    = false
     lazy val inputBytes = ShuffleSizing.inputBytes(signed.queryExecution.analyzed)
     def staged: Seq[Action] =
       WindowRankOne.withStagedChanges(NetProjection.consolidated(signed), budget, Some(inputBytes)) { net =>
-      val sign = col(SignColumn)
-      val stats = observed("publish_read") {
-        ShuffleSizing.withSized(spark, inputBytes) {
-          net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
-        }
-      }
-      readComplete = true
-      if (stats.isNullAt(0)) Nil
-      else if (stats.getLong(0) > 0) write(NetProjection.expand(net))
-      else {
-        DeltaLog.assertRemovable(head)
-        val canVectorize =
-          spark.sessionState.conf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&
-            spark.sessionState.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
-            DeletionVectorUtils.deletionVectorsWritable(txn.protocol, txn.metadata)
-        // filterFiles drops the row counts required to distinguish partial from complete file retirement.
-        val files = observed("publish_read") {
-          if (canVectorize) {
-            val tracked = head.allFiles.collect().toSeq
-            txn.trackFilesRead(tracked)
-            tracked
-          } else txn.filterFiles()
-        }
-        val vectors = canVectorize && (explicitCdf || files.forall(_.numPhysicalRecords.nonEmpty))
-        if (
-          vectors && !explicitCdf && !exactFeed && currentRows.nonEmpty &&
-          CDCReader.isCDCEnabledOnTable(txn.metadata, spark) &&
-          files.forall(_.numLogicalRecords.exists(_ >= 0L))
-        ) {
-          val total   = files.foldLeft(BigInt(0))((count, file) => count + file.numLogicalRecords.get)
-          val deleted = BigInt(stats.getLong(1))
-          // With more than half the rows removed, copying the result writes fewer rows than data plus explicit CDF.
-          if (deleted <= total && deleted * 2 > total)
-            return observed("publish_replace")(PublishedTable.replace(txn, currentRows.get()))
-        }
-        val key      = struct(schema.fields.toSeq.map(CdfNetChangeGrouping.key): _*)
-        val negative = net.filter(col(SignColumn) < 0)
-        val removed  = negative.select(key.as("removedKey"), (-col(SignColumn)).as("copies"))
-        val filter = observed("publish_read") {
-          if (explicitCdf) None else RemovalScanBounds.predicate(negative, head)
-        }
-        val located = stored(filter).select(
-          key.as("storedKey"),
-          col("_metadata.file_path").as(File),
-          (if (vectors) col("_metadata.row_index") else lit(0L)).as(Position)
-        )
-        val rank = Window.partitionBy(col("storedKey")).orderBy(col(File), col(Position))
-        val selected = located
-          .join(removed, col("storedKey") <=> col("removedKey"))
-          .withColumn("ordinal", row_number().over(rank))
-          .filter(col("ordinal") <= col("copies"))
-        def dataActions: Seq[Action] = {
-          val (retired, replacement) = if (vectors) {
-            val (actions, deleted, _) = observed("publish_write") {
-              ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(selected.queryExecution.analyzed)) {
-                LocatedReplace.retire(spark, head.deltaLog, txn, files, selected)
-              }
-            }
-            if (deleted != stats.getLong(1)) throw new MissingPublishedCopies
-            actions -> NetProjection.expand(net.filter(col(SignColumn) > 0))
-          } else {
-            // Without deletion vectors, rewrite only files holding the requested copies, not the whole table.
-            val counts = observed("publish_read") {
-              ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(selected.queryExecution.analyzed)) {
-                selected.groupBy(col(File)).count().collect()
-              }
-            }
-            if (counts.iterator.map(_.getLong(1)).sum != stats.getLong(1)) throw new MissingPublishedCopies
-            val paths = counts.iterator.map(r => new Path(java.net.URI.create(r.getString(0))).toUri.getPath).toSet
-            val touched = files.filter(f =>
-              paths(new Path(head.deltaLog.dataPath, new Path(java.net.URI.create(f.path))).toUri.getPath)
-            )
-            require(paths.nonEmpty && paths.size == touched.size, "Cannot locate published rows")
-            val existing = head.deltaLog.createDataFrame(head, touched, isStreaming = false)
-            touched.map(_.remove) -> NetProjection.replacement(padStored(txn, existing), net)
+        val sign = col(SignColumn)
+        val stats = observed("publish_read") {
+          ShuffleSizing.withSized(spark, inputBytes) {
+            net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
           }
-          val written =
-            if (!explicitCdf && (vectors || exactFeed) && CDCReader.isCDCEnabledOnTable(txn.metadata, spark)) {
-              // The change feed describes the signed copies, not the files re-added with a new deletion vector.
-              val data   = replacement.withColumn(CDCReader.CDC_TYPE_COLUMN_NAME, lit(null).cast("string"))
-              val output = data.unionByName(NetProjection.images(net))
-              val sized =
-                if (vectors)
-                  WriteSizing.sized(output, output.queryExecution.optimizedPlan.stats.sizeInBytes, computed = true)
-                else output
-              val actions = write(sized)
-              require(actions.exists(_.isInstanceOf[AddCDCFile]), "Missing publication change files")
-              actions
-            } else write(replacement)
-          retired ++ written
         }
-        if (!explicitCdf) dataActions
+        readComplete = true
+        if (stats.isNullAt(0)) Nil
+        else if (stats.getLong(0) > 0) write(NetProjection.expand(net))
         else {
-          val inserts = NetProjection.expand(net.filter(sign > 0)).withColumn("_change_type", lit("insert"))
-          val deletes = NetProjection
-            .expand(net.filter(sign < 0).withColumn(SignColumn, -sign))
-            .withColumn("_change_type", lit("delete"))
-          WindowChangeFiles.withImages(head.metadata.id, head.version, inserts.unionByName(deletes)) {
-            WindowChangeFiles.forCommit(txn, dataActions)
+          DeltaLog.assertRemovable(head)
+          val canVectorize =
+            spark.sessionState.conf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&
+              spark.sessionState.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
+              DeletionVectorUtils.deletionVectorsWritable(txn.protocol, txn.metadata)
+          // filterFiles drops the row counts required to distinguish partial from complete file retirement.
+          val files = observed("publish_read") {
+            if (canVectorize) {
+              val tracked = head.allFiles.collect().toSeq
+              txn.trackFilesRead(tracked)
+              tracked
+            } else txn.filterFiles()
+          }
+          val vectors = canVectorize && (explicitCdf || files.forall(_.numPhysicalRecords.nonEmpty))
+          if (
+            vectors && !explicitCdf && !exactFeed && currentRows.nonEmpty &&
+            CDCReader.isCDCEnabledOnTable(txn.metadata, spark) &&
+            files.forall(_.numLogicalRecords.exists(_ >= 0L))
+          ) {
+            val total   = files.foldLeft(BigInt(0))((count, file) => count + file.numLogicalRecords.get)
+            val deleted = BigInt(stats.getLong(1))
+            // With more than half the rows removed, copying the result writes fewer rows than data plus explicit CDF.
+            if (deleted <= total && deleted * 2 > total)
+              return observed("publish_replace")(PublishedTable.replace(txn, currentRows.get()))
+          }
+          val key      = struct(schema.fields.toSeq.map(CdfNetChangeGrouping.key): _*)
+          val negative = net.filter(col(SignColumn) < 0)
+          val removed  = negative.select(key.as("removedKey"), (-col(SignColumn)).as("copies"))
+          val filter = observed("publish_read") {
+            if (explicitCdf) None else RemovalScanBounds.predicate(negative, head)
+          }
+          val located = stored(filter).select(
+            key.as("storedKey"),
+            col("_metadata.file_path").as(File),
+            (if (vectors) col("_metadata.row_index") else lit(0L)).as(Position)
+          )
+          val rank = Window.partitionBy(col("storedKey")).orderBy(col(File), col(Position))
+          val selected = located
+            .join(removed, col("storedKey") <=> col("removedKey"))
+            .withColumn("ordinal", row_number().over(rank))
+            .filter(col("ordinal") <= col("copies"))
+          def dataActions: Seq[Action] = {
+            val (retired, replacement) = if (vectors) {
+              val (actions, deleted, _) = observed("publish_write") {
+                ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(selected.queryExecution.analyzed)) {
+                  LocatedReplace.retire(spark, head.deltaLog, txn, files, selected)
+                }
+              }
+              if (deleted != stats.getLong(1)) throw new MissingPublishedCopies
+              actions -> NetProjection.expand(net.filter(col(SignColumn) > 0))
+            } else {
+              // Without deletion vectors, rewrite only files holding the requested copies, not the whole table.
+              val counts = observed("publish_read") {
+                ShuffleSizing.withSized(spark, ShuffleSizing.inputBytes(selected.queryExecution.analyzed)) {
+                  selected.groupBy(col(File)).count().collect()
+                }
+              }
+              if (counts.iterator.map(_.getLong(1)).sum != stats.getLong(1)) throw new MissingPublishedCopies
+              val paths = counts.iterator.map(r => new Path(java.net.URI.create(r.getString(0))).toUri.getPath).toSet
+              val touched = files.filter(f =>
+                paths(new Path(head.deltaLog.dataPath, new Path(java.net.URI.create(f.path))).toUri.getPath)
+              )
+              require(paths.nonEmpty && paths.size == touched.size, "Cannot locate published rows")
+              val existing = head.deltaLog.createDataFrame(head, touched, isStreaming = false)
+              touched.map(_.remove) -> NetProjection.replacement(padStored(txn, existing), net)
+            }
+            val written =
+              if (!explicitCdf && (vectors || exactFeed) && CDCReader.isCDCEnabledOnTable(txn.metadata, spark)) {
+                // The change feed describes the signed copies, not the files re-added with a new deletion vector.
+                val data   = replacement.withColumn(CDCReader.CDC_TYPE_COLUMN_NAME, lit(null).cast("string"))
+                val output = data.unionByName(NetProjection.images(net))
+                val sized =
+                  if (vectors)
+                    WriteSizing.sized(output, output.queryExecution.optimizedPlan.stats.sizeInBytes, computed = true)
+                  else output
+                val actions = write(sized)
+                require(actions.exists(_.isInstanceOf[AddCDCFile]), "Missing publication change files")
+                actions
+              } else write(replacement)
+            retired ++ written
+          }
+          if (!explicitCdf) dataActions
+          else {
+            val inserts = NetProjection.expand(net.filter(sign > 0)).withColumn("_change_type", lit("insert"))
+            val deletes = NetProjection
+              .expand(net.filter(sign < 0).withColumn(SignColumn, -sign))
+              .withColumn("_change_type", lit("delete"))
+            WindowChangeFiles.withImages(head.metadata.id, head.version, inserts.unionByName(deletes)) {
+              WindowChangeFiles.forCommit(txn, dataActions)
+            }
           }
         }
       }
-    }
     try staged
     catch {
       case NonFatal(error) if !readComplete && retry.nonEmpty && CdfChangeAvailability.isChangeDataUnavailable(error) =>
