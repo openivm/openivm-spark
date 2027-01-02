@@ -120,8 +120,7 @@ class InputLogCleanupSpec extends IvmParitySpecBase("input-log-cleanup") with Cd
     }
 
   /** An AUTO view and its STRICT twin over the same inputs, refreshed after a month in which log cleanup removed
-    * unread commits of `aged`, or of no input. AUTO rebuilds from the current snapshots; STRICT refuses without
-    * changes, naming the view, the input and the recovery, which then rebuilds it.
+    * unread commits of `aged`, or of no input. Both twins rebuild once from pinned snapshots.
     */
   private def scenario(prefix: String, mode: String, aged: String, clocked: Boolean = false): Unit = {
     val (src, lkp)     = tables(prefix)
@@ -145,18 +144,9 @@ class InputLogCleanupSpec extends IvmParitySpecBase("input-log-cleanup") with Cd
     sql(s"INSERT INTO $src VALUES (6,'b',60,'x',TIMESTAMP '2024-01-06')")
     if (aged == "none") incremental(views, oracle, Seq(src, lkp))
     else {
-      val table = if (aged == "lookup") lkp else src
       refresh(auto) shouldBe ("correctness_repair_executed" -> "delta_input_history_rebuilt")
       assertMvCorrect(auto, oracle)
-      val before = progress(strict)
-      val error  = intercept[DeltaInputs.MissingDeltaInputHistoryException](refresh(strict))
-      SparkCommandCompat.errorCondition(error) shouldBe Some("OPENIVM_INPUT_REBASELINE_REQUIRED")
-      error.getSqlState shouldBe "55000"
-      val remedy = s"ALTER MATERIALIZED VIEW $strict RESUME INPUTS FROM CURRENT SNAPSHOT"
-      error.getMessage should (include("Delta input history is unavailable") and include(table) and include(remedy))
-      error.getMessage should not include "DELTA_MISSING_FILES_UNEXPECTED_VERSION"
-      progress(strict) shouldBe before
-      sql(remedy)
+      refresh(strict) shouldBe ("correctness_repair_executed" -> "delta_input_history_rebuilt")
       meta(strict).refreshPolicy shouldBe org.openivm.spark.common.RefreshPolicy.IncrementalStrict
       assertMvCorrect(strict, oracle)
     }
@@ -165,19 +155,19 @@ class InputLogCleanupSpec extends IvmParitySpecBase("input-log-cleanup") with Cd
     incremental(views, oracle, Seq(src, lkp))
   }
 
-  it("rebuilds an AUTO cdf lookup and refuses its STRICT twin after log cleanup removed unread lookup commits") {
+  it("rebuilds AUTO and STRICT cdf lookup twins after log cleanup removed unread lookup commits") {
     scenario("ilc_cdf", "cdf", "lookup")
   }
 
-  it("rebuilds an AUTO log-mode lookup and refuses its STRICT twin after log cleanup on the lookup") {
+  it("rebuilds AUTO and STRICT log-mode lookup twins after log cleanup on the lookup") {
     scenario("ilc_log", "log", "lookup")
   }
 
-  it("rebuilds an AUTO cdf lookup and refuses its STRICT twin after log cleanup on the driving table") {
+  it("rebuilds AUTO and STRICT cdf lookup twins after log cleanup on the driving table") {
     scenario("ilc_src", "cdf", "source")
   }
 
-  it("rebuilds an AUTO clocked lookup and refuses its STRICT twin after log cleanup on the lookup") {
+  it("rebuilds AUTO and STRICT clocked lookup twins after log cleanup on the lookup") {
     scenario("ilc_clock", "cdf", "lookup", clocked = true)
   }
 
@@ -236,11 +226,8 @@ class InputLogCleanupSpec extends IvmParitySpecBase("input-log-cleanup") with Cd
     assertMvCorrect(ordinary, query(""))
     refresh(local) shouldBe ("correctness_repair_executed" -> "delta_input_history_rebuilt")
     assertMvCorrect(local, query(""))
-    val before = progress(strict)
-    val error  = intercept[DeltaInputs.MissingDeltaInputHistoryException](refresh(strict))
-    SparkCommandCompat.errorCondition(error) shouldBe Some("OPENIVM_INPUT_REBASELINE_REQUIRED")
-    error.getMessage should include("RESUME INPUTS FROM CURRENT SNAPSHOT")
-    progress(strict) shouldBe before
+    refresh(strict) shouldBe ("correctness_repair_executed" -> "delta_input_history_rebuilt")
+    assertMvCorrect(strict, query(""))
   }
 
   it("keeps a named STRICT CTE incremental when only the consumed snapshot expired") {

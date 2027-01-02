@@ -179,6 +179,31 @@ abstract class RetainedProjectionHistoryBase(slug: String) extends IvmParitySpec
 }
 
 class RetainedProjectionHistorySpec extends RetainedProjectionHistoryBase("retainedprojectionhistoryspec") {
+  it("recovers ordinary strict CDF inputs from missing change files with exact downstream differences") {
+    val name  = "rph_ordinary_cdf_src"
+    val mv    = "rph_ordinary_cdf_mv"
+    val child = "rph_ordinary_cdf_child"
+    source(name)
+    sql(s"ALTER TABLE $name SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    create(mv, s"SELECT id,payload,ymd FROM $name")
+    metadata(mv).properties should not contain DeltaSourcePolicy.Property
+    create(child, s"SELECT id,payload,ymd FROM $mv")
+    val prior = rows(mv)
+    val start = mvDataVersion(mv)
+    append(name, "(4,NULL,'20260108'),(4,NULL,'20260108')")
+    sql(s"OPTIMIZE $name")
+    vacuum(name)
+    refresh(mv, "2026-01-11").getAs[String]("reason") shouldBe "cdf_rebaseline"
+    assertMvCorrect(mv, s"SELECT id,payload,ymd FROM $name")
+    checkCdf(mv, prior, start)
+    refresh(child, "2026-01-11").getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect(child, s"SELECT id,payload,ymd FROM $name")
+    append(name, "(5,NULL,'20260111')")
+    refresh(mv, "2026-01-11").getAs[String]("outcome") shouldBe "incremental_executed"
+    refresh(child, "2026-01-11").getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect(child, s"SELECT id,payload,ymd FROM $name")
+  }
+
   it("recovers strict ordinary inputs from compacted unread appends once") {
     val name = "rph_ordinary_src"
     val mv   = "rph_ordinary_mv"
