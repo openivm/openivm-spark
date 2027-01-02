@@ -703,8 +703,10 @@ reason `window_repair_refused`, `group_repair_refused` or `left_join_repair_refu
 The profile's `repair_limit` step names why as `repair_refused`. Later refreshes
 compute the view without trying the repair until its definition, the engine or an
 SQL setting changes. They also write floating-point sums that differ only in their
-rounding, since no repair could leave those rows alone. A view larger than 64 GB, one whose rows a tie can decide and
-one that loads faster than the minimum still refuse the refresh.
+rounding, since no repair could leave those rows alone. If a joined group stores hidden
+aggregate columns, this fallback requires the recorded CREATE load to reproduce the
+whole backing schema at the collected source versions. A view larger than 64 GB, one
+whose rows a tie can decide and one that loads faster than the minimum still refuse the refresh.
 
 A view that was computed without a recorded repair tries the repair in its next
 refresh, which `decision=trial` reports with both times. From then on the cheaper of
