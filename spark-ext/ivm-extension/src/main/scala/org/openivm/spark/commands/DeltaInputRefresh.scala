@@ -571,6 +571,9 @@ private[commands] object DeltaInputRefresh extends Logging {
   private def before(meta: MvMetadata): String =
     RewriteLineage.sha256Utf8(meta.properties(Property) + "\n" + meta.properties(ClockedCdf.Property))
 
+  private def normalizedClock(clock: String, signature: String): String =
+    s"${clock.takeWhile(_ != '|')}|$signature"
+
   // Whether an input of `meta` skips change commits, so that its accepted rows keep what those commits removed.
   private def skipsChangeCommits(meta: MvMetadata): Boolean =
     sourceEntries(meta).exists(_.path("skip_change_commits").asBoolean(false))
@@ -892,7 +895,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         scope.replaced ++ SourceHistory.record(spark, cut) ++ SourceHistory.recordTarget(spark, meta, version)
     val published = scope.normalizedClockAndScope.fold(props) { case (signature, portable) =>
       props
-        .updated(ClockedCdf.Property, s"${clock.takeWhile(_ != '|')}|$signature")
+        .updated(ClockedCdf.Property, normalizedClock(clock, signature))
         .updated(DeltaInputPlan.PortableProperty, portable)
     }
     Result(meta.copy(lastVersion = version, properties = published), cut, intervals, outcome, reason)
@@ -1301,7 +1304,7 @@ private[commands] object DeltaInputRefresh extends Logging {
       separate && pending.path("table").asText() == tableId && pending.path("cut").asText() == meta.properties(
         Property
       ) &&
-      pending.path("clock").asText() == meta.properties(ClockedCdf.Property)
+      pending.path("published_clock").asText(pending.path("clock").asText()) == meta.properties(ClockedCdf.Property)
     }
     val recovering      = lag.nonEmpty || (published.isEmpty && staged.exists(_._2.path("base").asLong(-1L) != base))
     lazy val maintained = continuous(target, meta.lastVersion, snapshot)
@@ -1913,6 +1916,9 @@ private[commands] object DeltaInputRefresh extends Logging {
           .put("cut", cut.encoded)
           .put("clock", clock)
           .put("reason", update.step)
+        scope.normalizedClockAndScope.foreach { case (signature, _) =>
+          node.put("published_clock", normalizedClock(clock, signature))
+        }
         next.foreach(m => node.put("txn", m.version))
         cut.recoveryReason.foreach(node.put(Recovery, _))
         val intent = json.writeValueAsString(node)
