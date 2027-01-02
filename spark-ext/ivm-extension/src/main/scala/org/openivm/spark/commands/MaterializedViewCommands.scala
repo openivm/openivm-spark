@@ -13433,6 +13433,11 @@ case class RefreshMaterializedViewCommand(
         freshSchemas.get(source).exists(schema => columns.forall(c => schema.fieldNames.exists(_.equalsIgnoreCase(c))))
       })
       var sourcesRetyped = false
+      // Log cleanup may have moved a consumed version across maintenance to an equivalent readable snapshot.
+      lazy val publicationCursors = acknowledgedCursors ++ cdfChangeBatches
+        .filter(_.hasBaseline)
+        .groupBy(_.baseTable)
+        .map { case (source, batches) => source -> batches.map(_.startVersionExclusive).min }
       val sourceRead = SourceFingerprint.verify(
         spark,
         meta,
@@ -13448,7 +13453,7 @@ case class RefreshMaterializedViewCommand(
                 freshSchemas,
                 freshIdentities,
                 read,
-                acknowledgedCursors,
+                publicationCursors,
                 feedEnds
               )
             ) =>
@@ -13488,12 +13493,12 @@ case class RefreshMaterializedViewCommand(
           )
         case widened: SourceFingerprint.Widened => throw widenedSchema(widened)
         case SourceFingerprint.Current(freshFingerprint, properties, read) =>
-          if (!recomputesSources)
+          if (!recomputesSources && cdfRebaselineReasons.isEmpty)
             SourceFingerprint.requirePublicationOrder(
               spark,
               meta,
               freshSchemas,
-              acknowledgedCursors,
+              publicationCursors,
               feedEnds,
               recordedOrders
             )

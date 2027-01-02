@@ -173,11 +173,13 @@ private[commands] object SourceFingerprint {
           val gained = schemas.exists { case (source, schema) =>
             !schema.fieldNames.toSet.subsetOf(columns.columns.getOrElse(source, Set.empty))
           }
-          if (!gained) Current(fingerprint, Map.empty, read)
-          else
-            widening(columns, now).getOrElse(
-              Current(fingerprint, SourceReadColumns.properties(columns.read, schemas), read)
-            )
+          val widened = if (gained) widening(columns, now) else None
+          widened.getOrElse {
+            val properties =
+              if (gained || columns.order.keySet != read.keySet) SourceReadColumns.properties(read, schemas)
+              else Map.empty[String, String]
+            Current(fingerprint, properties, read)
+          }
       }
   }
 
@@ -327,11 +329,11 @@ private[commands] object SourceFingerprint {
       val order  = orders.get(source)
       if (
         !order.exists(_.sameElements(end.schema.fieldNames)) &&
-        cursor.fold(end.metadata.configuration.contains(PublishedTable.Receipt))(start =>
+        cursor.fold(order.nonEmpty && end.metadata.configuration.contains(PublishedTable.Receipt))(start =>
           start < end.version && publicationInCut(end, start, order)
         )
       ) {
-        val was = cursor.map(start => StatementSnapshots.at(end.deltaLog, start).schema)
+        val was = cursor.flatMap(start => DeltaCommitClassifier.stateAt(end.deltaLog, start, end)).map(_.schema)
         if (!was.exists(_.fieldNames.sameElements(end.schema.fieldNames))) Some(source -> was) else None
       } else None
     }
