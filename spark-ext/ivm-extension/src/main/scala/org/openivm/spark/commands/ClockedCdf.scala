@@ -546,7 +546,7 @@ private[commands] object ClockedCdf {
       }
       // Rebind only the before-image files. The signed feed and the published
       // watermark still describe the entire interval collected by the caller.
-      val agedNames = aged.keysIterator.map(_.baseTable).toSet
+      val agedNames         = aged.keysIterator.map(_.baseTable).toSet
       lazy val baselineRows = pinned.before(before).withCollectedHistory(spark, agedNames)
       val snapshots =
         if (before == batches && agedNames.isEmpty) pinned
