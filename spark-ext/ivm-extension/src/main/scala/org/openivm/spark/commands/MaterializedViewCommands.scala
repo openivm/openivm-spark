@@ -7446,7 +7446,9 @@ case class CreateMaterializedViewCommand(
       authoredDigest.map(MaterializedViewReplacement.AuthoredQueryKey -> _).toMap ++ Map(
         CreateCommitReceipt.TokenKey -> createWriteToken
       ) ++ wrapperGeneration ++ proofRequired ++
-        FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++
+        FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)).filterNot { case (key, _) =>
+          key != "delta.enableChangeDataFeed" && namedProps.contains(key.toLowerCase(java.util.Locale.ROOT))
+        } ++
         FeatureGate.mvStatsTblProperties(spark).filterNot { case (key, _) =>
           namedProps.contains(key.toLowerCase(java.util.Locale.ROOT))
         } ++
