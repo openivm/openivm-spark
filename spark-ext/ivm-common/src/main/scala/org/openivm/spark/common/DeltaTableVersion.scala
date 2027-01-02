@@ -307,7 +307,7 @@ object DeltaTableVersion {
   /** The session catalog's entries for `ids`, one call for each database that has `atLeast` of them. A database that
     * refuses the call has none.
     */
-  private[common] def registrations(
+  private[spark] def registrations(
       spark: SparkSession,
       ids: Seq[TableIdentifier],
       atLeast: Int = 1
