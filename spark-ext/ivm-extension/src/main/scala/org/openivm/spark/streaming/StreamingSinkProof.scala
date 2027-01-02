@@ -5,7 +5,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, RemoveFile, SetTransaction}
 import org.apache.spark.sql.delta.sources.DeltaSink
-import org.apache.spark.sql.functions.col
+import org.openivm.spark.common.DeltaSourceChanges
 
 import java.nio.charset.StandardCharsets
 import scala.io.Source
@@ -237,8 +237,7 @@ private[streaming] object StreamingSinkProof {
   /** The receipt's data files that the snapshot no longer holds with their recorded size. */
   def missingFiles(snapshot: Snapshot, receipt: Receipt): Seq[String] = {
     val expected = receipt.files.flatMap(fileEntry).toMap
-    val present = snapshot.allFiles
-      .where(col("path").isin(expected.keys.toSeq: _*))
+    val present = DeltaSourceChanges.filesAtPaths(snapshot.allFiles, expected.keys.toSeq)
       .select("path", "size")
       .collect()
       .map(row => row.getString(0) -> row.getLong(1))
