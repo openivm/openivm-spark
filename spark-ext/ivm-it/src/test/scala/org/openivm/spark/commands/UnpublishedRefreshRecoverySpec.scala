@@ -45,6 +45,7 @@ private[commands] object UnpublishedRefreshDriver {
     *                  counts, rather than a join
     * @param limited   how the cost of repairing the upstream window view ends them: `search` once the search for its keys
     *                  took too long, `first` before it starts, or not at all
+    * @param bulk      whether the upstream view is so large that its refresh locates the rows it replaces
     */
   final case class Case(
       prefix: String,
@@ -59,10 +60,11 @@ private[commands] object UnpublishedRefreshDriver {
       lease: Boolean = true,
       full: Boolean = false,
       aggregate: Boolean = false,
-      limited: String = ""
+      limited: String = "",
+      bulk: Boolean = false
   ) {
     def args: Seq[String] =
-      Seq[Any](prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate, limited)
+      Seq[Any](prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate, limited, bulk)
         .map(_.toString)
   }
 
@@ -82,7 +84,8 @@ private[commands] object UnpublishedRefreshDriver {
       args(11).toBoolean,
       args(12).toBoolean,
       args(13).toBoolean,
-      args.lift(14).getOrElse("")
+      args.lift(14).getOrElse(""),
+      args.lift(15).exists(_.toBoolean)
     )
     val result = root.resolve(s"$phase.result")
     try {
@@ -123,7 +126,7 @@ private[commands] object UnpublishedRefreshDriver {
       .config(FeatureGate.StateSyncWriterLeaseTtlKey, StateSyncWriterLeaseSpec.CrashTtl)
       .config(FeatureGate.StateSyncWriterLeaseEnabledKey, (phase == "crash" || c.lease).toString)
       .config(RefreshCommitEvidence.SealOnlyKey, c.seal.toString)
-      .config(FeatureGate.ProfileRefreshKey, c.limited.nonEmpty.toString)
+      .config(FeatureGate.ProfileRefreshKey, (c.limited.nonEmpty || c.bulk).toString)
       .config(FeatureGate.RepairLimitMinMsKey, if (c.limited.nonEmpty) "0" else Long.MaxValue.toString)
       // A window stopped between two writes needs the native delete and insert, which change feed mode otherwise
       // replaces with one overwrite.
@@ -155,7 +158,11 @@ private[commands] object UnpublishedRefreshDriver {
     private val parent = s"${c.prefix}_parent"
     private val child  = s"${c.prefix}_child"
     private val body =
-      if (c.window) s"SELECT id, label, ROW_NUMBER() OVER (ORDER BY id, label) AS pos FROM $labels"
+      if (c.bulk && c.limited.isEmpty)
+        // One group of more rows than a refresh compares by position, so it replaces the group by its key.
+        "SELECT id, label, a, b, COUNT(*) OVER (PARTITION BY a, b) AS n FROM (SELECT id, label, " +
+          s"CASE WHEN id < 0 THEN 1 ELSE 0 END AS a, CASE WHEN label = '' THEN 1 ELSE 0 END AS b FROM $labels) AS g"
+      else if (c.window) s"SELECT id, label, ROW_NUMBER() OVER (ORDER BY id, label) AS pos FROM $labels"
       else if (c.aggregate)
         s"SELECT label AS g, COUNT(*) AS n, SUM(id) AS s, AVG(CAST(id AS DECIMAL(12,2))) AS m FROM $labels " +
           "GROUP BY label"
@@ -168,7 +175,8 @@ private[commands] object UnpublishedRefreshDriver {
           s"AS total FROM (SELECT id, 'item' AS label FROM $items UNION ALL SELECT id, label FROM $labels) AS members)"
       else s"SELECT f.id, d.label FROM $items f LEFT JOIN $labels d ON f.id = d.id"
     private val columns =
-      if (c.window) "id, label, pos"
+      if (c.bulk && c.limited.isEmpty) "id, label, a, b, n"
+      else if (c.window) "id, label, pos"
       else if (c.aggregate) "g, n, s, m"
       else if (c.limited == "search") "id, label, n, total"
       else if (c.limited == "first") "id, label, n"
@@ -264,6 +272,11 @@ private[commands] object UnpublishedRefreshDriver {
       sql(s"CREATE TABLE $items (id INT) USING DELTA$cdf")
       sql(s"CREATE TABLE $labels (id INT, label STRING) USING DELTA$cdf")
       sql(s"INSERT INTO $items VALUES (1), (1), (2)")
+      if (c.bulk) {
+        if (c.limited.nonEmpty) sql(s"INSERT INTO $items SELECT id FROM range(10, 300000)")
+        val (bits, end) = if (c.limited.nonEmpty) (512, 300000) else (256, 1100000)
+        sql(s"INSERT INTO $labels SELECT id, sha2(CAST(id AS STRING), $bits) FROM range(10, $end)")
+      }
       // A window that starts with rows deletes them before it inserts their new positions.
       if (c.window || c.aggregate) sql(s"INSERT INTO $labels VALUES (5, 'z')")
       create(parent, body)
@@ -530,6 +543,11 @@ private[commands] object UnpublishedRefreshDriver {
       )
       require(!outcomes.exists(o => o.contains("full_refresh") || o.contains("repair")), s"Full refresh: $outcomes")
       require(head(parent) > start.parentHead, "The parent did not advance")
+      if (c.bulk) {
+        val steps = RefreshProfileCatalog.scanAll(spark).map(_.stepName)
+        val write = if (c.limited.isEmpty) "window_slice_merge" else "recompute_diff_merge"
+        require(Seq("located_mixed_write", write).forall(steps.contains), s"Not replaced: ${steps.distinct}")
+      }
       if (c.limited.nonEmpty) {
         val decision = if (c.limited == "first") "compute_first" else "recompute"
         val steps    = RefreshProfileCatalog.scanAll(spark).map(s => s.stepName -> s.detail)
@@ -562,10 +580,11 @@ abstract class UnpublishedRefreshCrashBase extends AnyFunSpec with Matchers {
       lease: Boolean = true,
       full: Boolean = false,
       aggregate: Boolean = false,
-      limited: String = ""
+      limited: String = "",
+      bulk: Boolean = false
   ): Unit = {
     val c = UnpublishedRefreshDriver
-      .Case(prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate, limited)
+      .Case(prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate, limited, bulk)
     val root = Paths.get("target").toAbsolutePath.resolve(s"$prefix-${UUID.randomUUID().toString.take(8)}")
     Files.createDirectories(root)
     for ((phase, exit) <- Seq("crash" -> 73, "recover" -> 0)) {
@@ -636,6 +655,12 @@ class UnpublishedRefreshCdfRecoverySpec extends UnpublishedRefreshCrashBase {
 
   it("publishes a small view that was computed first and stopped after its commit") {
     crashAndRecover("cdf", "k1", "strict", sync = true, "retry", limited = "first")
+  }
+
+  it("publishes a large view whose changed rows were replaced by position, and doesn't replace them again") {
+    Seq("", "first").foreach(limited =>
+      crashAndRecover("cdf", "k1", "strict", sync = false, "retry", limited = limited, bulk = true)
+    )
   }
 }
 
