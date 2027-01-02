@@ -1,13 +1,12 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.AnalysisException
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A lookup keyed by a value computed from both sides of a LEFT JOIN that ranks rows on each side, such as an owner
   * that falls back when a ranked rule is missing. No key of that lookup reads the join's preserved side alone, so the
   * refresh reads the ranked join whole and restricts its rows by the keys. Its windows rank every row in the order STRICT
-  * proved total, so the refresh stays exact. A ranked side whose order can tie is refused at CREATE.
+  * proved total, so the refresh stays exact. CREATE completes a tied lookup order before choosing an owner.
   */
 class ComputedLookupKeyWindowCdfSpec extends IvmParitySpecBase("computed-lookup-key-window") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
@@ -71,10 +70,16 @@ class ComputedLookupKeyWindowCdfSpec extends IvmParitySpecBase("computed-lookup-
     }
   }
 
-  it("refuses at CREATE a ranked side whose order can tie, which a whole read could rank differently") {
+  it("completes a tied ranked lookup so a whole read chooses the same owner as incremental repair") {
     tables("clk_b")
-    val error = intercept[AnalysisException](create("clk_b_owners", owners("clk_b", "ver DESC")))
-    error.getMessage should include("NONDETERMINISTIC_WINDOW_ORDER")
-    spark.catalog.tableExists("clk_b_owners") shouldBe false
+    val written = owners("clk_b", "ver DESC")
+    val manual  = owners("clk_b", "ver DESC, STRUCT(*)")
+    TieOrder.findings(spark, sql(written).queryExecution.analyzed).map(_.code) shouldBe Seq(TieOrder.WindowCode)
+    create("clk_b_owners", written)
+    sql("INSERT INTO clk_b_rules VALUES (1, 'o1', 2)")
+    sql(s"REFRESH MATERIALIZED VIEW clk_b_owners EXPECT QUERY HASH '$hash' IF EXISTS")
+      .head()
+      .getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect("clk_b_owners", manual)
   }
 }
