@@ -285,6 +285,10 @@ object DeltaTableVersion {
     }
     val others  = names.distinct.filterNot(analyzed.contains)
     val entries = catalogTables(spark, others)
+    // Opening a log lists it and reads its checkpoint.
+    val opened = LookupCache
+      .each(spark, entries.toSeq) { case (name, table) => name -> registeredLog(spark, table) }
+      .toMap
     analyzed ++ others.flatMap { name =>
       val log = entries.get(name) match {
         case Some(view) if view.tableType == CatalogTableType.VIEW =>
@@ -292,8 +296,7 @@ object DeltaTableVersion {
             try candidate.tableExists
             catch { case NonFatal(_) => false }
           }
-        case Some(table) => registeredLog(spark, table).orElse(deltaLogOption(spark, name))
-        case None        => deltaLogOption(spark, name)
+        case _ => opened.get(name).flatten.orElse(deltaLogOption(spark, name))
       }
       log.map(name -> _)
     }
@@ -323,7 +326,8 @@ object DeltaTableVersion {
   }
 
   /** The session catalog's entries for `ids`, one call for each database that has `atLeast` of them. A database that
-    * refuses the call has none.
+    * refuses the call has none. With the [[LookupCache]] it is several calls at the same time: a managed catalog reads
+    * the entries of one call one after the other, each from remote storage.
     */
   private[spark] def registrations(
       spark: SparkSession,
@@ -333,11 +337,13 @@ object DeltaTableVersion {
     ids.groupBy(_.database).values.toSeq.filter(_.size >= atLeast).flatMap { batch =>
       val known = batch.flatMap(id => StatementSnapshots.knownEntry(spark, id).map(id -> _)).toMap
       val asked = batch.filterNot(known.contains)
-      val read =
-        if (asked.isEmpty) Nil
-        else
-          try spark.sessionState.catalog.getTablesByName(asked)
+      val calls = if (StatementSnapshots.remembers) FeatureGate.LookupCacheThreads else 1
+      val read = LookupCache
+        .each(spark, asked.grouped(math.max(1, (asked.size + calls - 1) / calls)).toSeq) { ids =>
+          try spark.sessionState.catalog.getTablesByName(ids)
           catch { case NonFatal(_) => Nil }
+        }
+        .flatten
       read.foreach(table => StatementSnapshots.rememberEntry(spark, table.identifier, table))
       known.values ++ read
     }
