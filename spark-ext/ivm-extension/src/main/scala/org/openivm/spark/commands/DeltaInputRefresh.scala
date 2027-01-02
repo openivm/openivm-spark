@@ -1306,7 +1306,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         exactText
       ) {
         require(committed.versions == positions, "Delta input cursor differs from the committed cut")
-        val cut = new ExactTextCdf.Cut(meta, pinned)
+        val cut = new ExactTextCdf.Cut(meta, pinned, snapshot)
         try {
           cut.verify(spark, query, stored, positions)
           Some(cut)

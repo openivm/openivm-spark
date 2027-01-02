@@ -122,6 +122,33 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       }
     }
 
+    it("skips a publication of net changes but restarts at one that replaced every row or doesn't say so") {
+      val table  = create("publication_skip")
+      val source = log(table)
+      spark.sql(s"INSERT INTO $table VALUES (1,'a')")
+      def publish(tag: Option[String], retired: Int): DeltaSourceChanges.Plan = {
+        val txn     = source.startTransaction(None, None)
+        val version = txn.snapshot.version + 1L
+        val receipt = Map("generation" -> "g", "version" -> "1", "commit" -> version.toString, "refreshId" -> "r")
+          .map { case (key, value) => s"openivm.publication.$key" -> value }
+        txn.updateMetadata(txn.metadata.copy(configuration = txn.metadata.configuration ++ receipt))
+        val removed   = txn.filterFiles().take(retired).map(_.remove)
+        val operation = DeltaOperations.Write(org.apache.spark.sql.SaveMode.Overwrite, Some(Nil), userMetadata = tag)
+        txn.commit(removed ++ txn.writeFiles(spark.sql("SELECT 3 AS id, 'c' AS v")), operation)
+        plan(table, version - 1L, version, skip = true)
+      }
+      publish(Some(DeltaSourceChanges.NetPublication + ";more"), 1).overwrites shouldBe empty
+      for (tag <- Seq(Some(DeltaSourceChanges.WholePublication), None)) {
+        val whole = publish(tag, 1)
+        whole.overwrites should have size 1
+        whole.skipped shouldBe empty
+      }
+      spark.sql(s"INSERT INTO $table VALUES (4,'d')")
+      val partial = publish(None, 1)
+      partial.overwrites shouldBe empty
+      partial.skipped should have size 1
+    }
+
     it("skips a mixed MERGE atomically but keeps duplicate appends and business tombstones in both modes") {
       val table = create("mixed", cdf = true)
       spark.sql(s"INSERT INTO $table VALUES (1,'old'),(2,'copy'),(2,'copy')")

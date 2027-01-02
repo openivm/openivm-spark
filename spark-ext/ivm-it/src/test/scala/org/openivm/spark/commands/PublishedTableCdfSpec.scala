@@ -195,6 +195,10 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
       )(sql(reclaim))
     }.getMessage should include("stop reclaim")
     refusesSecondPublisher("pubclaim_second", out, next)
+    // An unrelated view that an earlier build registered without its table's ID doesn't keep others from publishing.
+    sql("CREATE MATERIALIZED VIEW pubclaim_legacy AS SELECT k FROM pubclaim_src")
+    val legacy = meta("pubclaim_legacy")
+    MvCatalog.upsert(spark, legacy.copy(properties = legacy.properties - MvMetadata.TargetDeltaTableIdKey))
     sql(reclaim)
     assertMvCorrect(out, next)
   }
@@ -576,6 +580,48 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     consume(s"$seed,$added")
     refreshMv(writer)
     consume(s"$seed,$added")
+  }
+
+  Seq("full", "array", "handoff", "net").foreach { kind =>
+    it(s"restarts a skip-listed reader only at a publication that wrote every row again ($kind)") {
+      val (src, out, view) = (s"pubskip_${kind}_src", s"pubskip_${kind}_out", s"pubskip_${kind}_mv")
+      val column           = if (kind == "array") "array(k) AS a" else "k AS a"
+      sql(s"CREATE TABLE $src USING DELTA AS SELECT k, $column FROM VALUES (1),(2),(3) AS t(k)")
+      def query(filter: String) = s"SELECT k, a FROM $src WHERE $filter"
+      sql(publish(view, out, query("k<>3")))
+      val files = head(out).numOfFiles
+      sql(
+        s"CREATE MATERIALIZED VIEW pubskip_${kind}_reader REFRESH POLICY INCREMENTAL STRICT AS " +
+          s"SELECT k FROM $out WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+      )
+      def reads(rows: String): Unit = {
+        refreshMv(s"pubskip_${kind}_reader")
+        assertMvCorrect(s"pubskip_${kind}_reader", s"SELECT * FROM VALUES $rows AS t(k)")
+      }
+      kind match {
+        case "full" =>
+          sql(s"INSERT INTO $src VALUES (4,4)")
+          sql(s"REFRESH MATERIALIZED VIEW $view FULL")
+          reads("(1),(2),(4)")
+        case "array" =>
+          sql(s"INSERT INTO $src VALUES (4,array(4))")
+          refreshMv(view)
+          reads("(1),(2),(4)")
+        case "handoff" =>
+          val owner = head(out).metadata.configuration("openivm.publication.generation")
+          sql(publish(s"${view}_next", out, query("k>1"), s",'openivm.publish.previous'='$owner@${guard(out)}'"))
+          reads("(2),(3)")
+        case _ =>
+          files shouldBe 1L
+          sql(s"UPDATE $src SET k=9 WHERE k=2")
+          refreshMv(view)
+          assertMvCorrect(out, query("k<>3"))
+          reads("(1),(2)")
+          sql(s"INSERT INTO $src VALUES (4,4)")
+          refreshMv(view)
+          reads("(1),(2),(4)")
+      }
+    }
   }
 
   it("#177 fences an independent writer before advancing the publisher") {

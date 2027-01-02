@@ -9,6 +9,7 @@ import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, OptimisticTransact
 import org.apache.spark.sql.delta.actions.{Action, Metadata}
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.common.{
+  DeltaSourceChanges,
   DeltaSourcePolicy,
   DeltaTableVersion,
   FeatureGate,
@@ -127,7 +128,7 @@ private[commands] object PublishedTable {
     val released = meta.properties.contains(Previous)
     require(
       MvCatalog.noneRegistered(spark) { other =>
-        def is(id: String) = MvCatalog.generation(other) == id
+        def is(id: String) = other.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(id)
         def waits          = owner.forall(id => Seq(Prior, RetiredOwner).exists(other.properties.get(_).contains(id)))
         !is(own) && (if (owner.exists(is)) !released else intendsDestination(other, path) && waits)
       },
@@ -462,8 +463,13 @@ private[commands] object PublishedTable {
           }
           replaceable(spark, meta, head, retired)
         }
-        val version =
-          txn.commit(actions, DeltaOperations.Write(SaveMode.Overwrite, Some(txn.metadata.partitionColumns)))
+        val net = first || fresh || PublishedChanges.comparable(schema) && (retake || attached && !rebuild)
+        val operation = DeltaOperations.Write(
+          SaveMode.Overwrite,
+          Some(txn.metadata.partitionColumns),
+          userMetadata = Some(if (net) DeltaSourceChanges.NetPublication else DeltaSourceChanges.WholePublication)
+        )
+        val version = txn.commit(actions, operation)
         CommandConcurrencyInjection.publicationCommit(committed = true)
         require(version == head.version + 1L, "Publication version changed during commit")
         spark.catalog.refreshByPath(path)

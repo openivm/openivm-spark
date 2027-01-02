@@ -131,7 +131,14 @@ Exact log/CDF readers also replay partial publications when joined to skip-liste
 inputs, preserving those inputs' accepted rows. This requires the publication's
 own commit receipt; inherited or stale receipt metadata is not proof.
 When the published table itself is skip-listed, the reader accepts insert-only
-publications and skips publications that change or remove existing rows.
+publications and skips publications that change or remove existing rows. It
+restarts the input, as at any replacement of the whole table, at a publication
+that writes every row again: a `REFRESH ... FULL` of a publisher without
+`openivm.publish.replace`, a handoff with `openivm.publish.previous`, and every
+change to a table with an ARRAY, MAP or STRUCT column. With
+`spark.openivm.deltaInputs.skipChangeCommits.onReset=fail` it refuses instead.
+The publication's commit says which of the two it wrote. One from a build that
+didn't say so restarts the input if it rewrote every file.
 When publication uses deletion vectors with CDF enabled, the same commit records
 the net deleted and inserted copies in the feed. Unchanged rows in a partially
 retired file no longer appear as matching deletes and inserts.
