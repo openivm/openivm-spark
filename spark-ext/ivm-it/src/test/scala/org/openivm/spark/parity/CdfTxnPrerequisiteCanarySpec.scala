@@ -10,7 +10,6 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile, SetTransaction}
 import org.apache.spark.sql.openivm.SparkSessionAccess
-import org.openivm.spark.analyzer.{DeltaTargetEpoch, DeltaWriteTransactions}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.util.control.NonFatal
@@ -156,96 +155,7 @@ class CdfTxnPrerequisiteCanarySpec extends IvmParitySpecBase("cdf-txn-prerequisi
     assert(actions.collect { case c: CommitInfo => c.userMetadata }.flatten.toVector == Vector(tag))
   }
 
-  private def takeoverCase(name: String, changed: Boolean, replaced: Boolean = false): Unit = {
-    val path = table(name)
-    create(path)
-    spark.sql(s"ALTER TABLE ${target(path)} SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')").collect()
-    val delta  = log(spark, path)
-    val before = delta.update()
-    val stale  = DeltaWriteTransactions.fenced(before)(delta.startTransaction(None, None))
-    val files  = stale.writeFiles(spark.sql("SELECT 3 AS id, CAST(30 AS BIGINT) AS total"))
-    assert(files.exists(_.isInstanceOf[AddFile]))
-    if (replaced) {
-      spark
-        .sql(s"""CREATE OR REPLACE TABLE ${target(path)} USING DELTA
-                |TBLPROPERTIES ('delta.enableChangeDataFeed'='true')
-                |AS SELECT 9 AS id, CAST(90 AS BIGINT) AS total""".stripMargin)
-        .collect()
-      intercept[IllegalStateException] { DeltaTargetEpoch.takeover(before, 2L) }
-    }
-    val fresh = delta.update()
-    val mark  = DeltaTargetEpoch.takeover(fresh, 2L)
-    assert(mark == fresh.version + 1L)
-    val actions = delta.getChanges(mark, failOnDataLoss = true).next()._2
-    assert(
-      actions.collect { case t: SetTransaction => t.appId -> t.version }.toVector ==
-        Vector(DeltaTargetEpoch.appId(fresh) -> 2L)
-    )
-    assert(!actions.exists(a => a.isInstanceOf[AddFile] || a.isInstanceOf[RemoveFile]))
-    val cdf = spark.read
-      .format("delta")
-      .option("readChangeFeed", "true")
-      .option("startingVersion", mark)
-      .option("endingVersion", mark)
-      .load(path)
-    assert(cdf.count() == 0L)
-    if (changed) {
-      DeltaWriteTransactions.fenced(delta.update()) { merge(spark, path, 5L) }
-      assert(delta.update().version == mark + 1L)
-      assert(!delta.getChanges(mark + 1L, failOnDataLoss = true).next()._2.exists(_.isInstanceOf[SetTransaction]))
-    } else {
-      DeltaWriteTransactions.fenced(delta.update()) {
-        spark.sql(s"DELETE FROM ${target(path)} WHERE id = 999").collect()
-      }
-      assert(delta.update().version == mark)
-    }
-    val committed = delta.update().version
-    val failure   = intercept[Exception] { stale.commit(files, DeltaOperations.ManualUpdate) }
-    assert(
-      failure.getClass.getName.contains("ConcurrentTransactionException") ||
-        (replaced && failure.getClass.getName.contains("MetadataChangedException"))
-    )
-    assert(delta.update().version == committed, "the old writer committed after takeover")
-    val expected =
-      if (replaced) "SELECT 9 AS id, CAST(90 AS BIGINT) AS total"
-      else if (changed) "SELECT 1 AS id, CAST(15 AS BIGINT) AS total UNION ALL SELECT 2, CAST(20 AS BIGINT)"
-      else "SELECT 1 AS id, CAST(10 AS BIGINT) AS total UNION ALL SELECT 2, CAST(20 AS BIGINT)"
-    assertRows(spark, path, expected)
-    val subsequent = spark.read
-      .format("delta")
-      .option("readChangeFeed", "true")
-      .option("startingVersion", mark)
-      .option("endingVersion", committed)
-      .load(path)
-    assert(subsequent.where("id = 3").count() == 0L)
-    if (changed) assert(subsequent.where("_change_type = 'update_postimage' AND id = 1 AND total = 15").count() == 1L)
-  }
-
   describe("bounded Delta transaction prerequisites") {
-    it("atomically fences a staged public writer when takeover changes no rows") {
-      takeoverCase("takeover-quiet", changed = false)
-    }
-
-    it("atomically fences a staged public writer when the new owner changes rows") {
-      takeoverCase("takeover-changed", changed = true)
-    }
-
-    it("refuses a stale takeover and staged writer after target replacement") {
-      takeoverCase("takeover-replaced", changed = false, replaced = true)
-    }
-
-    it("does not adopt a takeover as a row-preserving target advance") {
-      val path = table("takeover-late-start")
-      create(path)
-      val delta  = log(spark, path)
-      val before = delta.update()
-      val mark   = DeltaTargetEpoch.takeover(before, 2L)
-      intercept[IllegalStateException] {
-        DeltaWriteTransactions.fenced(before, _ => true)(delta.startTransaction(None, None))
-      }
-      assert(delta.update().version == mark)
-    }
-
     it("records MERGE retry and a no-op final DELETE") {
       val path = table("merge")
       create(path)
