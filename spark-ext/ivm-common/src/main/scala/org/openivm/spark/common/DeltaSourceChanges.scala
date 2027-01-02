@@ -1191,9 +1191,9 @@ object DeltaSourceChanges {
     contract(before) == contract(after)
   }
 
-  /** Whether one commit after metadata `base` keeps the same row bag: a `dataChange=false` OPTIMIZE whose metadata
-    * differs only in read-neutral properties, VACUUM START or END, a refresh's seal, or (with `allowProperties`) a
-    * property-only SET or UNSET TBLPROPERTIES that keeps the read contract and the openivm bindings. A clock may use
+  /** Whether one commit after metadata `base` keeps the same row bag: a `dataChange=false` OPTIMIZE or REORG PURGE
+    * whose metadata differs only in read-neutral properties, VACUUM START or END, a refresh's seal, or (with
+    * `allowProperties`) a property-only SET or UNSET TBLPROPERTIES that keeps the read contract and the openivm bindings. A clock may use
     * newer files for the same row bag, never a new table or a changed reader contract. A reader of only the `read`
     * columns also keeps its bag when another column is added, renamed or dropped.
     */
@@ -1220,6 +1220,7 @@ object DeltaSourceChanges {
         }
     actions.collect { case info: CommitInfo => info.operation } match {
       case Seq("OPTIMIZE") => rewrite
+      case Seq("REORG")    => DeltaCommitClassifier.isPurge(actions) && rewrite
       // Fabric commits its V-Order compaction as OPTIMIZE_VORDER_FAST_REWRITE.
       case Seq(op) if DeltaCommitClassifier.isOptimize(op) && rewrite => true
       case Seq("VACUUM START" | "VACUUM END")                         => actions.size == 1
