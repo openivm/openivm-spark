@@ -145,7 +145,7 @@ private[commands] object StrictWindowOrder {
       case Some(written) =>
         val byName = input.output.groupBy(name)
         val found  = written.flatMap(n => byName.get(n).collect { case Seq(a) => a })
-        if (found.size != written.size || found.isEmpty || (!legacy && !found.forall(a => live(a.exprId)))) return None
+        if (found.size != written.size || found.isEmpty) return None
         found
     }
     if (columns.isEmpty) return None
