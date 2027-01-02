@@ -6,7 +6,7 @@ import org.apache.spark.sql.catalyst.expressions.{Cast, ReplicateRows}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Generate, LogicalPlan}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{col, coalesce, count, first, instr, lit, max, min, raise_error, sum, when}
 import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
@@ -27,6 +27,9 @@ private[commands] object NetProjection {
       val value = col(quote(name))
       df.withColumn(name, when(org.apache.spark.sql.functions.octet_length(value) === 0, lit(null)).otherwise(value))
     }
+
+  def textPartitions(target: Snapshot): Set[String] =
+    target.metadata.partitionSchema.fields.collect { case f if f.dataType.isInstanceOf[StringType] => f.name }.toSet
 
   def changeWeight: org.apache.spark.sql.Column = {
     val kind = col("_change_type")

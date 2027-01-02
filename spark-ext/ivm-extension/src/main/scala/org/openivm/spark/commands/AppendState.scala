@@ -242,6 +242,7 @@ private[commands] object AppendState extends Logging {
             val keys =
               StreamingDatasetAccess.ofRows(spark, Distinct(if (reached.size == 1) reached.head else Union(reached)))
             val partitions = target.metadata.partitionColumns
+            val text       = NetProjection.textPartitions(target)
             val projection =
               if (
                 input.rowsProven && partitions.nonEmpty &&
@@ -256,9 +257,13 @@ private[commands] object AppendState extends Logging {
                   MaintainedReads.storedAggregate(input, s.summaries, aggregate, cut)
                 )
                 predicate <- WindowActiveKeys.literalPredicate(
-                  UnionRepairKeys
-                    .restrict(StreamingDatasetAccess.ofRows(spark, Project(columns, stored)), keys)
-                    .select(partitions.map(name => col(DistinctPresence.quote(name))): _*)
+                  NetProjection
+                    .storedPartitions(
+                      UnionRepairKeys
+                        .restrict(StreamingDatasetAccess.ofRows(spark, Project(columns, stored)), keys)
+                        .select(partitions.map(name => col(DistinctPresence.quote(name))): _*),
+                      text
+                    )
                     .distinct(),
                   partitions,
                   maxRows = 1024,
