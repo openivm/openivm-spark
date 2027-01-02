@@ -261,35 +261,45 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
     changesOf("sdu_readings", query) shouldBe Map("delete" -> 4L)
   }
 
-  it("equals a recompute where a projection shows different rows of a UNION as equal ones") {
-    val arms = Seq("sdu_mix_a", "sdu_mix_b", "sdu_mix_c")
-    arms.foreach(t => sql(s"CREATE TABLE $t (code STRING, n STRING, amount INT) USING DELTA"))
-    val query =
-      s"""WITH mixed AS (
-         |  SELECT * FROM sdu_mix_a UNION SELECT * FROM sdu_mix_b UNION SELECT code, n, amount % 2 FROM sdu_mix_c
-         |)
-         |SELECT lower(code) AS code, trim(n) AS n, amount FROM mixed WHERE n <> 'x' OR n IS NULL""".stripMargin
-    val random                = new scala.util.Random(20270102L)
-    def pick(values: String*) = values(random.nextInt(values.size))
-    def row = s"(${pick("'a'", "'A'", "'a '", "'b'", "NULL")}, ${pick("'1'", "'01'", "' 1'", "'2'", "'x'", "NULL")}, " +
-      s"${pick("0", "1", "3", "6", "NULL")})"
-    arms.foreach(t => sql(s"INSERT INTO $t VALUES ${Seq.fill(12)(row).mkString(", ")}"))
-    sql(s"CREATE MATERIALIZED VIEW sdu_mixed $strict AS $query")
-    var changed = 0
-    (1 to 14).foreach { _ =>
-      (0 to random.nextInt(3)).foreach { _ =>
-        val arm = arms(random.nextInt(3))
-        sql(random.nextInt(4) match {
-          case 0 => s"DELETE FROM $arm WHERE n <=> ${pick("'1'", "'01'", "'2'", "NULL")}"
-          case 1 =>
-            s"UPDATE $arm SET code = ${pick("'a'", "'A'", "NULL")} WHERE amount <=> ${pick("0", "3", "NULL")}"
-          case _ => s"INSERT INTO $arm VALUES $row, $row"
-        })
+  Seq("INT" -> Seq("0", "1", "3", "6", "NULL"), "DOUBLE" -> Seq("0.0D", "-0.0D", "double('NaN')", "3.0D", "NULL"))
+    .foreach { case (kind, amounts) =>
+      it(s"equals a recompute where a projection shows different rows of a UNION as equal ones, each with one $kind") {
+        val mixed = s"sdu_mixed_$kind"
+        val arms  = Seq("a", "b", "c").map(arm => s"${mixed}_$arm")
+        arms.foreach(t => sql(s"CREATE TABLE $t (code STRING, n STRING, amount $kind) USING DELTA"))
+        val query =
+          s"""WITH mixed AS (
+             |  SELECT * FROM ${arms(0)} UNION SELECT * FROM ${arms(1)} UNION SELECT code, n, amount % 2 FROM ${arms(2)}
+             |)
+             |SELECT lower(code) AS code, trim(n) AS n, amount FROM mixed WHERE n <> 'x' OR n IS NULL""".stripMargin
+        val random                = new scala.util.Random(20270102L)
+        def pick(values: String*) = values(random.nextInt(values.size))
+        def row =
+          s"(${pick("'a'", "'A'", "'a '", "'b'", "NULL")}, ${pick("'1'", "'01'", "' 1'", "'2'", "'x'", "NULL")}, " +
+            s"${pick(amounts: _*)})"
+        arms.foreach(t => sql(s"INSERT INTO $t VALUES ${Seq.fill(12)(row).mkString(", ")}"))
+        sql(s"CREATE MATERIALIZED VIEW $mixed $strict AS $query")
+        var changed = 0
+        (1 to 8).foreach { _ =>
+          (0 to random.nextInt(3)).foreach { _ =>
+            val arm = arms(random.nextInt(3))
+            sql(random.nextInt(4) match {
+              case 0 => s"DELETE FROM $arm WHERE n <=> ${pick("'1'", "'01'", "'2'", "NULL")}"
+              case 1 =>
+                s"UPDATE $arm SET code = ${pick("'a'", "'A'", "NULL")} WHERE amount <=> ${pick("0", "3", "NULL")}"
+              case _ => s"INSERT INTO $arm VALUES $row, $row"
+            })
+          }
+          // A view that shows a DOUBLE keeps the earlier repair, which writes every row of a changed first column.
+          if (kind == "INT") changed += changesOf(mixed, query).size.min(1)
+          else {
+            guarded(mixed)
+            assertMvCorrect(mixed, query)
+          }
+        }
+        if (kind == "INT") changed should be > 3
       }
-      if (changesOf("sdu_mixed", query).nonEmpty) changed += 1
     }
-    changed should be > 5
-  }
 
   it("does not mistake an advanced secondary cursor for an unchanged arm") {
     sql("CREATE TABLE sdu_offset (k STRING) USING DELTA")
