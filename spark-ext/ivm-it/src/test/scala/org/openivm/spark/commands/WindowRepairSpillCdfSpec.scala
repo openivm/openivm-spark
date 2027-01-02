@@ -6,8 +6,10 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
+import org.apache.spark.sql.delta.actions.AddCDCFile
+import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.execution.window.{RepairWindowExec, WindowExec, WindowRepairPlanning}
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{CollectedChangeFeed, DeltaTableVersion, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class WindowRepairSpillCdfSpec extends IvmParitySpecBase("window-repair-spill") with CdfMode {
@@ -60,6 +62,66 @@ class WindowRepairSpillCdfSpec extends IvmParitySpecBase("window-repair-spill") 
       .load(mvDataLocation("wrs_mv"))
       .where("k=2")
       .count() shouldBe 0L
+  }
+
+  it("overwrites a costly dense ordered history with a complete inferred change feed") {
+    val name = "wrs_dense_mv"
+    val id   = spark.sessionState.sqlParser.parseTableIdentifier(name)
+    sql("CREATE TABLE wrs_dense_events(k BIGINT,t BIGINT,v STRING) USING DELTA")
+    sql("CREATE TABLE wrs_dense_keys(k BIGINT,p BIGINT) USING DELTA")
+    sql("INSERT INTO wrs_dense_events VALUES (1,0,'a'),(1,2,'b'),(1,2,'b'),(2,0,'c')")
+    sql("INSERT INTO wrs_dense_keys VALUES (1,4),(2,5)")
+    val query =
+      """WITH ranked AS (SELECT *,row_number() OVER (PARTITION BY k,t ORDER BY v,struct(*)) n FROM wrs_dense_events),
+        | changes AS (SELECT *,lag(v) OVER (PARTITION BY k ORDER BY t) prev,
+        | max(t) OVER (PARTITION BY k ORDER BY t ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) seen
+        | FROM ranked WHERE n=1),
+        | bounds AS (SELECT *,lead(t) OVER (PARTITION BY k ORDER BY t) hi FROM changes WHERE NOT (v <=> prev))
+        | SELECT b.k,b.t,b.v,b.seen,b.hi,d.p FROM bounds b LEFT JOIN wrs_dense_keys d ON b.k=d.k""".stripMargin
+    sql(
+      s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES('dbt.fabricspark.materialized_view.query_hash'='$hash') " +
+        s"PARTITIONED BY (p) REFRESH POLICY INCREMENTAL STRICT AS $query"
+    )
+    def recordCosts(): Unit = {
+      val meta    = MvCatalog.lookup(spark, id).get
+      val cluster = RepairLimit.cluster(spark)
+      MvCatalog.updateProperties(
+        spark,
+        id,
+        meta.properties ++ Map(
+          RepairLimit.RepairMsProperty  -> s"90000;$cluster",
+          RepairLimit.ComputeMsProperty -> s"1000;$cluster"
+        )
+      )
+    }
+    def refresh(): String =
+      MvCommandHelper.withSessionConf(spark, Map(FeatureGate.RepairLimitMinMsKey -> "10000")) {
+        sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("reason")
+      }
+
+    recordCosts()
+    sql("UPDATE wrs_dense_events SET v='other' WHERE k=2")
+    refresh() shouldBe "ordered_partition_repair"
+    assertMvCorrect(name, query)
+
+    val path = mvDataLocation(name)
+    val from = mvDataVersion(name)
+    val old =
+      spark.read.format("delta").option("versionAsOf", from).load(path).withColumn("_change_type", lit("delete"))
+    recordCosts()
+    sql("INSERT INTO wrs_dense_events VALUES (1,1,'late'),(1,3,'new')")
+    refresh() shouldBe CalendarKeyed.OrderedOverwriteStep
+    assertMvCorrect(name, query)
+    val end = DeltaTableVersion.requireSnapshot(spark, path)
+    end.version shouldBe from + 1L
+    val actions = end.deltaLog.getChanges(end.version, failOnDataLoss = true).next()._2
+    actions.exists(_.isInstanceOf[AddCDCFile]) shouldBe false
+    val columns  = old.columns.toSeq
+    val actual   = CollectedChangeFeed.read(spark, path, end.version, end, byteExact = true).selectExpr(columns: _*)
+    val fresh    = sql(query).withColumn("_change_type", lit("insert"))
+    val expected = old.unionByName(fresh)
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
   }
 
   it("bounds replay for a null owner across simultaneous nullable frames, only inside a repair") {

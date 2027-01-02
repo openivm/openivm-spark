@@ -174,6 +174,9 @@ private[commands] object RepairLimit {
     /** Whether computing the view costs no more than proving its stored rows, which computes it as well. */
     def replacesProof: Boolean = compute.exists(_ >= minMs)
 
+    // A dense overwrite carries even the unchanged rows and must leave room for the coverage probe.
+    def denseOverwriteCostsLess: Boolean =
+      enabled && compute.exists(c => c > 0L && repair.exists(r => r >= minMs && r - c > c))
     def detail: String = {
       def text(ms: Option[Long]) = ms.fold("none")(_.toString)
       // The estimate reads every input's log, so it is only made where the decision needs it.
