@@ -174,6 +174,22 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
     session(directory, 1) { spark =>
       spark.conf.set(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey, skipDb)
       sameBag(spark.table(skipView), spark.sql(skipQuery))
+      val head  = DeltaTableVersion.requireSnapshot(spark, skipLocation(spark))
+      val token = head.metadata.configuration(CreateCommitReceipt.TokenKey)
+      val root  = new HadoopPath(LakehouseRoots.workRoot(spark), "_ivm/create-reservations")
+      val fs    = root.getFileSystem(spark.sessionState.newHadoopConf()).asInstanceOf[CreateProofPublicationLocalFs]
+      val files = fs.globStatus(new HadoopPath(root, s"*/$token"))
+      files.length shouldBe 1
+      val intent = fs.pathToFile(files.head.getPath).toPath
+      val seal   = Files.readAllBytes(intent)
+      val other  = seal.updated(0, (seal.head ^ 1).toByte)
+      Files.write(intent, other)
+      try {
+        intercept[IllegalArgumentException](
+          spark.sql(s"DROP MATERIALIZED VIEW $skipView").collect()
+        ).getMessage should include("reservation changed before DROP")
+        Files.readAllBytes(intent).toSeq shouldBe other.toSeq
+      } finally Files.write(intent, seal)
       spark.sql(s"DROP MATERIALIZED VIEW $skipView").collect()
       val corrected = skipQuery.replace("WHERE ok", "WHERE NOT ok")
       spark.sql(skipDdl.replace(skipQuery, corrected)).collect()

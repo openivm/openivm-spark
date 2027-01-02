@@ -22,6 +22,7 @@ import org.openivm.spark.common.{
   FeatureGate,
   LakehouseRoots,
   MvCatalog,
+  MvMetadata,
   MvProjectionSource,
   OpenIvmCreateNotAdoptedException,
   OpenIvmCreateProofConflictException,
@@ -447,13 +448,13 @@ private[commands] object CreateRecoveryProof {
     new Path(LakehouseRoots.workRoot(spark), s"_ivm/create-proofs/$target")
   }
 
-  def retire(spark: SparkSession, location: String, targetId: String, publishedDrop: Boolean = false): Unit = {
+  def retire(spark: SparkSession, location: String, targetId: String, published: Option[MvMetadata] = None): Unit = {
     val target = DeltaLog.forTable(spark, new Path(location)).update()
     require(
       target.version >= 0 && target.metadata.id == targetId,
       s"CREATE proof retirement target changed at $location"
     )
-    if (publishedDrop) ReservedCreate.retirePublished(spark, location, target)
+    published.foreach(ReservedCreate.retirePublished(spark, _, target))
     val finals = Seq(false, true).map(backed => finalPath(location, backed) -> false)
     val staged = target.metadata.configuration
       .get(CreateCommitReceipt.TokenKey)

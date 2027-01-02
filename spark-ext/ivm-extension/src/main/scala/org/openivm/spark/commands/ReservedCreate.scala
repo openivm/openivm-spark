@@ -21,7 +21,7 @@ import org.apache.spark.sql.delta.commands.WriteIntoDelta
 import org.apache.spark.sql.delta.skipping.clustering.ClusteredTableUtils
 import org.apache.spark.sql.delta.skipping.clustering.temp.ClusterBySpec
 import org.apache.spark.sql.types.StructType
-import org.openivm.spark.common.{FeatureGate, LakehouseRoots, RewriteLineage}
+import org.openivm.spark.common.{FeatureGate, LakehouseRoots, MvCatalog, MvMetadata, RewriteLineage}
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableMetadata}
 
@@ -352,8 +352,9 @@ private[commands] object ReservedCreate {
     retire(spark, path, token)
   }
 
-  def retirePublished(spark: SparkSession, path: String, head: Snapshot): Unit =
+  def retirePublished(spark: SparkSession, meta: MvMetadata, head: Snapshot): Unit =
     head.metadata.configuration.get(CreateCommitReceipt.TokenKey).foreach { token =>
+      val path   = meta.location
       val marker = pending(spark, path)
       val intent = receipt(spark, path, token)
       val files  = filesPath(intent)
@@ -372,8 +373,24 @@ private[commands] object ReservedCreate {
           Key,
           throw new IllegalStateException("Missing original registered CREATE binding; keeping its reservation")
         )
+        val transactions = first.head._2.collect { case info: CommitInfo => info.txnId }.flatten
+        require(transactions.size == 1, "Missing original registered CREATE transaction; keeping its reservation")
+        val witness = metadata.head.configuration.get(StreamingDependencyWitness.CreateKey).map { nonce =>
+          val declaration = MvCommandHelper.materializedCreateBinding(
+            meta.name,
+            meta.querySql,
+            MvCatalog.mvIdentity(meta),
+            meta.properties(StreamingDependencyWitness.SourcesKey)
+          )
+          RewriteLineage.sha256Utf8(s"$declaration\n$nonce")
+        }
         require(
-          (!fs.exists(marker) || matches(spark, marker, binding.getBytes(UTF_8))) &&
+          (!fs.exists(intent) || matches(
+            spark,
+            intent,
+            seal(spark, binding, head.metadata.id, token, transactions.head, witness)
+          )) &&
+            (!fs.exists(marker) || matches(spark, marker, binding.getBytes(UTF_8))) &&
             (!fs.exists(files) || matches(spark, files, filesDigest(first.head._2))),
           "Registered CREATE reservation changed before DROP"
         )
