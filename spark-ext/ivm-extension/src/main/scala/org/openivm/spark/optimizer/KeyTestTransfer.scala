@@ -2,21 +2,29 @@ package org.openivm.spark.optimizer
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{
+  Add,
   Alias,
   And,
+  Ascii,
   Attribute,
   AttributeSet,
+  BitwiseGet,
+  Cast,
+  Coalesce,
   EqualNullSafe,
   EqualTo,
   Expression,
   ExpressionSet,
   In,
   InSet,
+  IntegralDivide,
   Literal,
   NamedExpression,
   Not,
+  Pmod,
   PredicateHelper,
-  SubqueryExpression,
+  Remainder,
+  Substring,
   XxHash64
 }
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
@@ -49,8 +57,10 @@ import scala.collection.mutable
   * of the join to the column of the other input: that input then computes every key. This carries a key test across an
   * equality of two columns of one type whose equal values are the same bytes, onto an input whose rows failing it
   * could only have matched rows that fail it too, which the test already removed: either input of an inner join, the
-  * optional input of an outer, semi, anti or existence join. A test reaches an input at most once, so this reaches a
-  * fixed point. With constraint propagation on, Spark carries the tests itself.
+  * optional input of an outer, semi, anti or existence join. The other input can hold values no row of the first holds,
+  * so only a test that cannot fail moves: the hash of the bare column against literals, as a slice write writes it. A
+  * cast inside the hash or any expression around it stays on the rows it was written for. A test reaches an input at
+  * most once, so this reaches a fixed point. With constraint propagation on, Spark carries the tests itself.
   */
 final class KeyTestTransfer(session: SparkSession) extends Rule[LogicalPlan] with PredicateHelper {
   import KeyTestTransfer._
@@ -120,25 +130,125 @@ final class KeyTestTransfer(session: SparkSession) extends Rule[LogicalPlan] wit
 private[optimizer] object KeyTestTransfer extends PredicateHelper {
 
   /** Whether `e` tests one column by its hash, as a slice write tests each of its key columns. */
-  def isKeyTest(e: Expression): Boolean =
-    e.deterministic && !SubqueryExpression.hasSubquery(e) && e.references.size == 1 && e.exists {
-      case h: XxHash64 => h.references == e.references
-      case _           => false
-    }
+  def isKeyTest(e: Expression): Boolean = payload(e).isDefined
 
-  /** The hashes a key test holds, its literal set or its literal map of bits, and whether it rejects them. Spark tests
-    * a set of one hash by equality.
+  /** The hashes a key test holds, its literal set or its map of bits, and whether it rejects them. Spark tests a set of
+    * one hash by equality, and drops the coalesce of a test that cannot be NULL.
     */
-  def payload(e: Expression): Option[Any] =
-    if (!isKeyTest(e)) None
-    else
-      e.collectFirst[Any] {
-        case In(_, list) if list.nonEmpty && list.forall(_.foldable) => list.map(_.eval()).toSet
-        case InSet(_, set)                                           => set
-        case EqualTo(_: XxHash64, hash: Literal)                     => Set(hash.value)
-        case EqualTo(hash: Literal, _: XxHash64)                     => Set(hash.value)
-        case Literal(bytes: Array[Byte], BinaryType)                 => bytes.toSeq
-      }.map(hashes => (e.isInstanceOf[Not], hashes))
+  def payload(e: Expression): Option[Any] = e match {
+    case Not(Coalesce(Seq(test, Literal(false, BooleanType)))) => hashes(test).map(true -> _)
+    case Not(test)                                             => hashes(test).map(true -> _)
+    case test                                                  => hashes(test).map(false -> _)
+  }
+
+  private def hashes(e: Expression): Option[Any] = e match {
+    case In(Hashed(_), list) if list.nonEmpty && list.forall(_.isInstanceOf[Literal]) =>
+      Some(list.map(_.asInstanceOf[Literal].value).toSet)
+    case InSet(Hashed(_), set)             => Some(set)
+    case EqualTo(Hashed(_), hash: Literal) => Some(Set(hash.value))
+    case EqualTo(hash: Literal, Hashed(_)) => Some(Set(hash.value))
+    case Bits(bytes)                       => Some(bytes.toSeq)
+    case _                                 => None
+  }
+
+  // The hash of a column as it is.
+  private object Hashed {
+    def unapply(e: Expression): Option[Attribute] = e match {
+      case XxHash64(Seq(a: Attribute), _) => Some(a)
+      case _                              => None
+    }
+  }
+
+  /** The map of bits a slice write tests more hashes than a literal list holds by: bit `slot % 7` of byte `slot DIV 7`
+    * of the map, where `slot` is the column's hash modulo the map's seven bits per byte. Then the slot fits an INT, the
+    * byte the map and the bit the word, so the test evaluates without error for every value of the column.
+    */
+  private object Bits {
+    def unapply(e: Expression): Option[Array[Byte]] = e match {
+      case EqualTo(Widened(get: BitwiseGet), Whole(1)) =>
+        (get.left, get.right) match {
+          case (Ascii(Text(Substring(Literal(bytes: Array[Byte], BinaryType), Offset(a, m), Whole(1)))), Bit(b, n))
+              if a.semanticEquals(b) && m == n && m == 7L * bytes.length =>
+            Some(bytes)
+          case _ => None
+        }
+      case _ => None
+    }
+  }
+
+  // The one-based byte `slot DIV 7` of the map.
+  private object Offset {
+    def unapply(e: Expression): Option[(Attribute, Long)] = e match {
+      case add: Add =>
+        (add.left, add.right) match {
+          case (AsInt(byte: IntegralDivide), Whole(1)) =>
+            (byte.left, byte.right) match {
+              case (Widened(Slot(a, m)), Whole(7)) => Some(a -> m)
+              case _                               => None
+            }
+          case _ => None
+        }
+      case _ => None
+    }
+  }
+
+  // The bit `slot % 7` of the byte.
+  private object Bit {
+    def unapply(e: Expression): Option[(Attribute, Long)] = e match {
+      case bit: Remainder =>
+        (bit.left, bit.right) match {
+          case (Widened(Slot(a, m)), Whole(7)) => Some(a -> m)
+          case _                               => None
+        }
+      case _ => None
+    }
+  }
+
+  // The hash of a column modulo a positive INT, which fits an INT.
+  private object Slot {
+    def unapply(e: Expression): Option[(Attribute, Long)] = e match {
+      case AsInt(slot: Pmod) =>
+        (slot.left, slot.right) match {
+          case (Hashed(a), Whole(m)) if m > 0 && m <= Int.MaxValue => Some(a -> m)
+          case _                                                   => None
+        }
+      case _ => None
+    }
+  }
+
+  private object AsInt {
+    def unapply(e: Expression): Option[Expression] = e match {
+      case c: Cast if c.dataType == IntegerType => Some(c.child)
+      case _                                    => None
+    }
+  }
+
+  private object Text {
+    def unapply(e: Expression): Option[Expression] = e match {
+      case c: Cast if c.dataType.isInstanceOf[StringType] && c.child.dataType == BinaryType => Some(c.child)
+      case _                                                                                => None
+    }
+  }
+
+  // An integral value without the casts that only widen it, which cannot fail.
+  private object Widened {
+    private val integral          = Seq[DataType](ByteType, ShortType, IntegerType, LongType)
+    private def rank(t: DataType) = integral.indexOf(t)
+    def unapply(e: Expression): Some[Expression] = e match {
+      case c: Cast if rank(c.child.dataType) >= 0 && rank(c.child.dataType) <= rank(c.dataType) => unapply(c.child)
+      case _                                                                                    => Some(e)
+    }
+  }
+
+  private object Whole {
+    def unapply(e: Expression): Option[Long] = e match {
+      case Literal(v: Byte, ByteType)   => Some(v.toLong)
+      case Literal(v: Short, ShortType) => Some(v.toLong)
+      case Literal(v: Int, IntegerType) => Some(v.toLong)
+      case Literal(v: Long, LongType)   => Some(v)
+      case _                            => None
+    }
+  }
 
   /** The key tests every row of `plan` passes, over its output. */
   def derive(plan: LogicalPlan, tests: LogicalPlan => Seq[Expression]): Seq[Expression] =

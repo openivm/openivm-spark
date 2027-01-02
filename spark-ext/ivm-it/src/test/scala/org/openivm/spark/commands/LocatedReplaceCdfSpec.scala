@@ -112,7 +112,7 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
   }
 
   it("repairs just two late ranking dates when four lookups only change unread timestamps") {
-    import org.apache.spark.sql.catalyst.expressions.{Attribute, In, Literal, XxHash64}
+    import org.apache.spark.sql.catalyst.expressions.{And, Attribute, Expression, In, Literal, XxHash64}
     import org.apache.spark.sql.catalyst.plans.logical.Filter
     import scala.jdk.CollectionConverters._
 
@@ -156,22 +156,32 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
       |FROM range(2)""".stripMargin)
     sql("INSERT INTO rd_quota SELECT 1,2,4,DATE'2026-01-01'+CAST(id AS INT),901,TIMESTAMP'2026-06-30' FROM range(2)")
     cases.foreach { case (view, extra, expectedDates) =>
-      // Read the literal key predicate applied by the clocked slice, not the smaller set of rows its CDF writes.
+      // Read the literal key predicate applied by the clocked slice, not the smaller set of rows its CDF writes. It
+      // tests the whole key and, alongside, each column alone: the rows it selects pass every test it joins by AND.
       val filters = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
       val listener = new QueryExecutionListener {
         override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
-        override def onSuccess(name: String, qe: QueryExecution, nanos: Long): Unit =
-          qe.analyzed
-            .collectWithSubqueries { case f: Filter => f.condition }
-            .foreach(_.foreach {
-              case In(h: XxHash64, vs)
-                  if h.children.forall(_.isInstanceOf[Attribute]) && vs.forall(_.isInstanceOf[Literal]) =>
-                val fields = h.children.collect { case a: Attribute => a.name }
-                if (fields.nonEmpty && fields.forall(Set("sub", "reg", "dt"))) {
-                  filters.add(s"xxhash64(${fields.mkString(",")}) IN (${vs.map(_.sql).mkString(",")})")
-                }
-              case _ => ()
-            })
+        override def onSuccess(name: String, qe: QueryExecution, nanos: Long): Unit = {
+          def conjuncts(e: Expression): Seq[Expression] = e match {
+            case And(left, right) => conjuncts(left) ++ conjuncts(right)
+            case other            => Seq(other)
+          }
+          def keyTest(e: Expression): Option[String] = e match {
+            case In(h: XxHash64, vs)
+                if h.children.forall(_.isInstanceOf[Attribute]) && vs.forall(_.isInstanceOf[Literal]) =>
+              val fields = h.children.collect { case a: Attribute => a.name }
+              if (fields.nonEmpty && fields.forall(Set("sub", "reg", "dt")))
+                Some(s"xxhash64(${fields.mkString(",")}) IN (${vs.map(_.sql).mkString(",")})")
+              else None
+            case _ => None
+          }
+          def record(e: Expression): Unit = {
+            val (tests, others) = conjuncts(e).partition(keyTest(_).isDefined)
+            if (tests.nonEmpty) filters.add(tests.flatMap(keyTest).mkString(" AND "))
+            others.foreach(_.children.foreach(record))
+          }
+          qe.analyzed.collectWithSubqueries { case f: Filter => f.condition }.foreach(record)
+        }
       }
       OpenIvmCostCountBus.drain(spark.sparkContext)
       spark.listenerManager.register(listener)
