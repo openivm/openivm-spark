@@ -169,6 +169,22 @@ class DeltaLogListingSpec extends IvmParitySpecBase("delta-log-listing") with Cd
     } shouldBe Seq.fill(Tables.size)(1)
   }
 
+  it("lists each log once more with the lookup cache, to check before it writes that it read the same tables") {
+    seeded
+    create("dll_cached")
+    Inputs.foreach { input =>
+      sql(s"INSERT INTO dll_landing.$input VALUES ('d', '2026-03-05 11:00:00', TIMESTAMP '2026-03-05 11:06:00')")
+    }
+    val later = T0.plusSeconds(3600L)
+    spark.conf.set(FeatureGate.LookupCacheEnabledKey, "true")
+    try
+      listings {
+        EvaluationClock.withFixedClock(later)(sql("REFRESH MATERIALIZED VIEW dll_cached").collect())
+      } shouldBe Seq.fill(Inputs.size)(3) :+ 2
+    finally spark.conf.unset(FeatureGate.LookupCacheEnabledKey)
+    assertMvCorrect("dll_cached", frozen(later))
+  }
+
   it("lists each input's log once per refresh of a view the compiler maintains, and then reads its new commits") {
     seeded
     val feeds = (0 until 4).map(i => s"dll_feed$i")
