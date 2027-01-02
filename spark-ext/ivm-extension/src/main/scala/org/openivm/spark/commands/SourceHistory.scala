@@ -109,6 +109,17 @@ private[commands] object SourceHistory {
       }
       .toMap
 
+  /** The content hash of the commit each input of `cut` was read at, whatever table ID a later replacement gave it. */
+  def commits(spark: SparkSession, cut: CdfCreateSnapshots.Captured): Map[String, String] =
+    cut.sources.iterator
+      .filter(_.tracked)
+      .flatMap { source =>
+        fingerprint(snapshot(spark, source), source.version).map(w =>
+          source.name -> w.substring(w.lastIndexOf(':') + 1)
+        )
+      }
+      .toMap
+
   def requireMarked(spark: SparkSession, meta: MvMetadata, cut: CdfCreateSnapshots.Captured): Unit =
     cut.sources
       .find { source =>

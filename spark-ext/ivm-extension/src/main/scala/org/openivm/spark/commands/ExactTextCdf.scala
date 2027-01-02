@@ -19,7 +19,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.functions.{col, count, lit}
-import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.delta.{DeltaColumnMapping, Snapshot}
+import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.types.{
   ArrayType,
   BooleanType,
@@ -132,6 +133,9 @@ private[commands] object ExactTextCdf {
       build: Option[String] = None
   )
   private val verified = ConcurrentHashMap.newKeySet[Key]()
+
+  private def identified(sources: Seq[CdfCreateSnapshots.Source]): Seq[CdfCreateSnapshots.Source] =
+    sources.map(s => ReplacedTableIds.earlier(s.dataPath, s.tableId, s.version).fold(s)(id => s.copy(tableId = id)))
 
   /** The rows a view stores at `version` are not the rows its definition gives at the input versions its last
     * refresh recorded, such as rows an earlier build derived differently (#363), or are not `comparable` with them
@@ -261,9 +265,35 @@ private[commands] object ExactTextCdf {
   }
 
   def preservesCreateRows(spark: SparkSession, target: Snapshot): Boolean =
-    !target.metadata.partitionSchema.fields.exists(_.dataType.isInstanceOf[StringType]) &&
-      (spark.sessionState.conf.parquetOutputTimestampType.toString != "TIMESTAMP_MILLIS" ||
-        !containsTimestamp(target.schema))
+    textPartitions(target).isEmpty && preservesTimestamps(spark, target)
+
+  private def preservesTimestamps(spark: SparkSession, target: Snapshot): Boolean =
+    spark.sessionState.conf.parquetOutputTimestampType.toString != "TIMESTAMP_MILLIS" ||
+      !containsTimestamp(target.schema)
+
+  private def textPartitions(target: Snapshot): Seq[String] =
+    target.metadata.partitionSchema.fields.toSeq.filter(_.dataType.isInstanceOf[StringType]).map { field =>
+      DeltaColumnMapping.getPhysicalName(field)
+    }
+
+  /** Whether `target` holds the rows written since `recorded` as they were computed. A file with a NULL text partition
+    * key may hold an empty one, so its rows are left for the next driver to compare.
+    */
+  private def preservesWrites(spark: SparkSession, target: Snapshot, recorded: Long): Boolean =
+    preservesTimestamps(spark, target) && {
+      val keys = textPartitions(target)
+      keys.isEmpty || Try(
+        target.deltaLog
+          .getChanges(recorded + 1L, failOnDataLoss = true)
+          .takeWhile(_._1 <= target.version)
+          .forall { case (_, actions) =>
+            actions.forall {
+              case add: AddFile => keys.forall(key => add.partitionValues.get(key).exists(_ != null))
+              case _            => true
+            }
+          }
+      ).getOrElse(false)
+    }
 
   /** The property in which CREATE and each refresh of a clock-window view record that a version of its table holds the
     * rows its definition gives at the instant its clocked state records, as `<table id>@<version>:<digest>` (#597). The
@@ -367,7 +397,7 @@ private[commands] object ExactTextCdf {
       meta.location,
       meta.properties(MvMetadata.TargetDeltaTableIdKey),
       meta.lastVersion,
-      inputs.sources,
+      identified(inputs.sources),
       meta.querySql,
       Some(clock),
       subscription.map(RewriteLineage.sha256Utf8),
@@ -376,11 +406,10 @@ private[commands] object ExactTextCdf {
     def known: Boolean                = key.build.nonEmpty && verified.contains(key)
     def remember(version: Long): Unit = if (key.build.nonEmpty) record(key.copy(version = version))
 
-    private lazy val groupedSources = inputs.sources.sortBy(_.name)
+    private lazy val groupedSources = key.sources.sortBy(_.name)
 
     def supportsGroupedEvidence: Boolean =
-      durableGroups && subscription.isEmpty && inputs.readsOnlySnapshots && inputs.emptySources.isEmpty &&
-        !inputs.hasLogicalInputs && groupedSources.nonEmpty &&
+      durableGroups && inputs.readsOnlySnapshots && !inputs.hasLogicalInputs && groupedSources.nonEmpty &&
         groupedSources.map(_.name) == meta.sourceTables.distinct.sorted && groupedSources.forall(_.tracked)
 
     def warmKnown: Boolean = !supportsGroupedEvidence && known
@@ -393,11 +422,12 @@ private[commands] object ExactTextCdf {
       for {
         build  <- key.build
         target <- SourceHistory.recordTarget(head, version).values.headOption
-        history = SourceHistory.record(spark, inputs)
+        history = SourceHistory.commits(spark, inputs)
         if history.size == groupedSources.size
         views <- definition.flatMap(RefreshEvidence.viewDefinitions)
       } yield MaintenanceBuild.sha256(
         Seq(origin + ClockedGroupRowsProperty, build, meta.location, key.id, meta.querySql, views, clock, target) ++
+          key.subscription ++
           groupedSources.flatMap(s =>
             Seq(
               s.name,
@@ -405,7 +435,7 @@ private[commands] object ExactTextCdf {
               s.tableId,
               s.version.toString,
               s.schema.json,
-              history(SourceHistory.Prefix + s.name)
+              history(s.name)
             )
           )
       )
@@ -414,6 +444,7 @@ private[commands] object ExactTextCdf {
     def groupedEvidence(head: Snapshot, fromCreate: Boolean = false): Option[(String, String)] = {
       val origin = if (fromCreate) CreateGroupOrigin else ""
       groupedDigest(head, head.version, origin)
+        .filter(_ => preservesWrites(spark, head, meta.lastVersion))
         .map(d => ClockedGroupRowsProperty -> s"$origin${key.id}@${head.version}:$d")
     }
 
@@ -445,15 +476,12 @@ private[commands] object ExactTextCdf {
         captured.sources.forall(_.tracked),
       "Incomplete CDF text input cut"
     )
-    // A source read before a replacement gave it its table ID is known by the ID it had there (#503).
     private def key(targetVersion: Long, cut: CdfCreateSnapshots.Captured): Key =
       Key(
         meta.location,
         targetId,
         targetVersion,
-        cut.sources.map(s =>
-          ReplacedTableIds.earlier(s.dataPath, s.tableId, s.version).fold(s)(id => s.copy(tableId = id))
-        ),
+        identified(cut.sources),
         meta.querySql
       )
 
@@ -461,7 +489,8 @@ private[commands] object ExactTextCdf {
 
     // The settings Spark evaluates the definition under, as other recorded state signs them. Read once, so that the
     // proof a refresh makes and the record it leaves agree.
-    private var settings = Option.empty[String]
+    private var settings    = Option.empty[String]
+    private var definitions = Option.empty[String]
     private def signed(spark: SparkSession): String = settings.getOrElse {
       val conf = spark.sessionState.conf
       val read = Seq(
@@ -477,12 +506,16 @@ private[commands] object ExactTextCdf {
 
     // Everything the rows of a version of the view's table at `cut` depend on, other than that version.
     private def digest(spark: SparkSession, cut: CdfCreateSnapshots.Captured): Option[String] =
-      MaintenanceBuild.fingerprint(spark).map { build =>
-        val sources = cut.sources.sortBy(_.name).flatMap { s =>
+      for {
+        build <- MaintenanceBuild.fingerprint(spark)
+        views <- definitions
+        if !spark.sessionState.conf.ignoreMissingFiles && !spark.sessionState.conf.ignoreCorruptFiles
+      } yield {
+        val sources = identified(cut.sources).sortBy(_.name).flatMap { s =>
           Seq(s.name, s.dataPath, s.tableId, s.version.toString, s.schema.json, s.tracked.toString)
         }
         MaintenanceBuild.sha256(
-          Seq("stored-rows-v1", build, signed(spark), meta.location, targetId, meta.querySql) ++
+          Seq("stored-rows-v2", build, signed(spark), meta.location, targetId, meta.querySql, views) ++
             Seq(meta.refreshType.toString) ++ sources
         )
       }
@@ -492,7 +525,12 @@ private[commands] object ExactTextCdf {
       * identified, which leaves the next driver to prove the rows.
       */
     def evidence(spark: SparkSession, targetVersion: Long): Option[(String, String)] =
-      digest(spark, captured).map(d => ProvenProperty -> s"$targetId@$targetVersion:$d")
+      digest(spark, captured)
+        .filter { _ =>
+          val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+          head.version == targetVersion && preservesWrites(spark, head, meta.lastVersion)
+        }
+        .map(d => ProvenProperty -> s"$targetId@$targetVersion:$d")
 
     def source(batch: CdfChangeBatch): CdfCreateSnapshots.Source = {
       require(
@@ -543,6 +581,7 @@ private[commands] object ExactTextCdf {
       */
     def verify(spark: SparkSession, query: LogicalPlan, targetVersion: Long, versions: Map[String, Long]): String = {
       signed(spark)
+      definitions = RefreshEvidence.viewDefinitions(query)
       require(
         versions.keySet == inputs.keySet && versions.forall { case (name, v) =>
           v >= 0L && v <= inputs(name).version

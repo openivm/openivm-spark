@@ -101,8 +101,11 @@ class FloatingSumProofCdfSpec extends IvmParitySpecBase("floating-sum-proof") wi
          |ON s.k=h.k AND s.hi>=h.d AND s.lo<=h.d GROUP BY s.k,s.hi)
          |SELECT k,hi,total FROM counts""".stripMargin
     val queries = Seq(
-      ("fsp_saved_text", s"SELECT k,sum(v) AS total FROM fsp_saved_src $options GROUP BY k",
-        "SELECT k,sum(v) AS total FROM fsp_saved_src GROUP BY k"),
+      (
+        "fsp_saved_text",
+        s"SELECT k,sum(v) AS total FROM fsp_saved_src $options GROUP BY k",
+        "SELECT k,sum(v) AS total FROM fsp_saved_src GROUP BY k"
+      ),
       ("fsp_saved_group", grouped(options), grouped(""))
     )
     queries.foreach { case (view, query, _) => create(view, query) }
