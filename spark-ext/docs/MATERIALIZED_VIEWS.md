@@ -4477,7 +4477,10 @@ With OpenIVM and Spark adaptive execution enabled, standard sort-merge and shuff
 `ExistenceJoin` operators can split skewed left shuffle partitions. This includes the
 `EXISTS` expressions used to resolve dimension keys without multiplying fact rows.
 Each split reads the complete matching right partition, preserving duplicate left rows,
-NULL-key results and the existence flag. Spark's skew thresholds and
+NULL-key results and the existence flag. When coalescing is enabled and not excluded,
+the small partitions are coalesced again within the split join, so splitting a hot
+partition does not recreate the original count of tiny reducers.
+Spark's skew thresholds and
 `spark.sql.adaptive.forceOptimizeSkewedJoin` policy still apply; AQE validates the
 surrounding and requested output distributions. There is no additional OpenIVM setting.
 Unrecognized physical operators, local shuffle reads and the execution-time shuffle
