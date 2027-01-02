@@ -532,7 +532,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         case Vector("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") => metadataOnly()
         case Vector("REORG")                                     => DeltaCommitClassifier.isPurge(actions) && rewrite
         case Vector("OPTIMIZE")                                  => rewrite
-        case Vector("CLUSTER BY")                               => clustering
+        case Vector("CLUSTER BY")                                => clustering
         // Fabric commits its V-Order compaction as OPTIMIZE_VORDER_FAST_REWRITE.
         case Vector(op) if DeltaCommitClassifier.isOptimize(op) && rewrite => true
         case Vector("VACUUM START") | Vector("VACUUM END")                 => actions.size == 1
