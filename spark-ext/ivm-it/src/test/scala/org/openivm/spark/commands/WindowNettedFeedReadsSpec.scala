@@ -132,6 +132,36 @@ package org.openivm.spark.commands {
       }
     }
 
+    it("shares a retracted edge feed across the different keys of a strict window repair") {
+      sql(
+        "CREATE TABLE wnfr_edges(src STRING, dst STRING) USING DELTA " +
+          "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+      )
+      sql("INSERT INTO wnfr_edges VALUES ('a','b'),('b','c'),('c','d'),('a','e'),('e','d'),('e','d'),(NULL,'b')")
+      val query = """WITH edges AS (SELECT DISTINCT src,dst FROM wnfr_edges),
+                    |one AS (SELECT dst AS k,src AS ancestor,1 AS depth FROM edges),
+                    |two AS (
+                    | SELECT DISTINCT p.k,e.src AS ancestor,2 AS depth FROM one p JOIN edges e ON p.ancestor=e.dst
+                    | WHERE e.src<>p.k
+                    |), three AS (
+                    | SELECT DISTINCT p.k,e.src AS ancestor,3 AS depth FROM two p JOIN edges e ON p.ancestor=e.dst
+                    | WHERE e.src<>p.k
+                    |), paths AS (SELECT * FROM one UNION ALL SELECT * FROM two UNION ALL SELECT * FROM three),
+                    |ranked AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY k,ancestor ORDER BY depth) pos FROM paths)
+                    |SELECT k,ancestor,depth FROM ranked WHERE pos=1""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW wnfr_paths REFRESH POLICY INCREMENTAL STRICT AS $query")
+      sql("UPDATE wnfr_edges SET dst='e' WHERE src='b' AND dst='c'")
+      RefreshProfileCatalog.removeAll(spark)
+      val read = feedRowsRead(refreshMv("wnfr_paths"))
+      assertMvCorrect("wnfr_paths", query)
+      steps("wnfr_paths").map(_._1) should contain("window_partition_keys")
+      withClue(s"change-feed rows read for one update preimage and postimage: $read") {
+        // The independent presence check may also read both images.
+        read should be >= 2L
+        read should be <= 4L
+      }
+    }
+
     it("nets a large change feed once when every changed row survives netting") {
       create("wnfr_t", "wnfr_w")
       replaceQuarter("wnfr_t", 2000L, "true")

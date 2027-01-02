@@ -953,7 +953,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       joinedOwner: Set[String] = Set.empty,
       dry: Boolean = false,
       equalPayloads: () => Boolean = () => false,
-      clustered: Seq[String] = Nil
+      clustered: Seq[String] = Nil,
+      nettedFeeds: Set[String] = Set.empty
   ) {
     val kind: String          = WindowPartitionKeys.kind(refreshType)
     private val groupedInput  = refreshType == RefreshTypeCode.GroupRecompute && cut.hasLogicalInputs
@@ -1818,11 +1819,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       .toSet
     private val keyFeeds = mutable.Map.empty[String, DataFrame]
     private val netted   = mutable.SortedSet.empty[String]
+    private lazy val repeatedNets = root
+      .collect { case n if sources.containsKey(n) && nettedFeeds(sources.get(n)) => sources.get(n) }
+      .groupBy(identity)
+      .collect { case (name, refs) if refs.size > 1 => name }
+      .toSet
     private def keyFeed(name: String): Option[DataFrame] = feed(name).map { feed =>
+      def sharedFeed = if (nettedFeeds(name) && repeatedNets(name)) stage(feed, s"${kind}_key_images").rows else feed
       keyFeeds.getOrElseUpdate(
         name,
         if (strictLookup || (refreshType == RefreshTypeCode.WindowPartition && defaulted(name)))
-          netInput(name).fold(feed) { case (changes, schema) =>
+          netInput(name).fold(sharedFeed) { case (changes, schema) =>
             netted += name
             val images = netUnionImages(changes, schema)
             images.queryExecution.analyzed match {
@@ -1831,7 +1838,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             }
             images
           }
-        else feed
+        else sharedFeed
       )
     }
 
@@ -5162,11 +5169,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     lazy val projected = ClockedCdf.projectedSchemas(spark, query, meta.sourceTables)
     // An update of only columns the query does not read leaves images that cancel, yet each would name a key to repair
     // (#544). The caller nets the feeds it passes; the images read here are netted here.
+    val nettedFeeds          = mutable.Set.empty[String]
     lazy val valueDetermined = CdfNetChangeGrouping.valueDetermined(query)
     def netted(source: CdfCreateSnapshots.Source, changes: DataFrame): DataFrame =
-      if (retracting(source.name) && valueDetermined)
-        NetProjection.withoutCancelledImages(changes, projected(source).fieldNames.toSeq)
-      else changes
+      if (retracting(source.name) && valueDetermined) {
+        val images = NetProjection.withoutCancelledImages(changes, projected(source).fieldNames.toSeq)
+        if (meta.refreshType == RefreshTypeCode.WindowPartition && (images ne changes)) nettedFeeds += source.name
+        images
+      } else changes
     // A string can determine a partition or a reverse lookup even if the
     // stored owner is numeric. Keep its bytes intact in both change images.
     // Record which feeds are the unmerged Delta change feed read here.
@@ -5206,7 +5216,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       joinedOwner =
         if (ordinal.isEmpty && meta.refreshType == RefreshTypeCode.WindowPartition) joinedOwner else Set.empty,
       equalPayloads = () => viewKeepsEqual(spark, meta, analyzed),
-      clustered = PublishedTable.backingClusterKeys(meta)
+      clustered = PublishedTable.backingClusterKeys(meta),
+      nettedFeeds = nettedFeeds.toSet
     )
     WindowRepairPlanning.scoped(spark, meta.refreshType == RefreshTypeCode.WindowPartition) {
       publish(
