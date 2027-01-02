@@ -529,6 +529,37 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
     }
   }
 
+  it("keeps the proof of a calendar view whose files truncate its timestamps to milliseconds") {
+    val stored = "spark.sql.parquet.outputTimestampType"
+    sql("CREATE TABLE lrm_offers (area TIMESTAMP, sku STRING, seen DATE) USING DELTA")
+    sql("CREATE TABLE lrm_names (sku STRING, label STRING) USING DELTA")
+    sql(
+      "INSERT INTO lrm_offers VALUES (TIMESTAMP'2026-02-01 01:00:00.123456', 'a', DATE'2026-02-01'), " +
+        "(TIMESTAMP'2026-02-01 01:00:00.123789', 'b', DATE'2026-02-01')"
+    )
+    sql("INSERT INTO lrm_names VALUES ('a', 'A'), ('b', 'B')")
+    val body =
+      """WITH grouped AS (SELECT o.area, o.sku, MAX(o.seen) AS seen, MAX(n.label) AS label
+        |FROM lrm_offers o LEFT JOIN lrm_names n ON o.sku = n.sku GROUP BY o.area, o.sku),
+        |flagged AS (SELECT *, COALESCE(DATEDIFF(CURRENT_DATE(), seen) > 2, TRUE) AS stale FROM grouped)
+        |SELECT *, ROW_NUMBER() OVER (PARTITION BY area ORDER BY stale, sku) AS pos FROM flagged""".stripMargin
+    withRepairLimit("0") {
+      val before = spark.conf.getOption(stored)
+      spark.conf.set(stored, "TIMESTAMP_MILLIS")
+      try {
+        val noon = java.time.Instant.parse("2026-02-01T12:00:00Z")
+        EvaluationClock.withFixedClock(noon)(sql(s"CREATE MATERIALIZED VIEW lrm_ranks $strict AS $body"))
+        val version = mvDataVersion("lrm_ranks")
+        ExactTextCdf.forgetProofsForTesting()
+        sql("UPDATE lrm_names SET label = 'renamed' WHERE sku = 'a'")
+        val refused = intercept[Exception](EvaluationClock.withFixedClock(noon)(refreshMv("lrm_ranks")))
+        Iterator.iterate[Throwable](refused)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString(" ") should
+          include("INCREMENTAL STRICT")
+        mvDataVersion("lrm_ranks") shouldBe version
+      } finally before.fold(spark.conf.unset(stored))(spark.conf.set(stored, _))
+    }
+  }
+
   it("leaves a view that writes no deletion vectors to the MERGE") {
     val (view, body) = ("lrp_status", joined("lrp"))
     tables("lrp")
