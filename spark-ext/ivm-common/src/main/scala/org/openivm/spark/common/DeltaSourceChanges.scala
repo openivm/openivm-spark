@@ -219,6 +219,9 @@ object DeltaSourceChanges {
       overwrites.isEmpty && metadataChanges.isEmpty && changes.forall(_.insertOnly) &&
         skippedChanges.forall(_.insertOnly)
 
+    private[spark] def onlyNewFiles: Boolean = provablyAppendOnly &&
+      changes.forall(c => c.removed.isEmpty && c.cdc.isEmpty && !c.restores && c.added.forall(_.deletionVector == null))
+
     private[spark] def hasSkippedRows: Boolean = skippedChanges.nonEmpty
 
     private def skippedFeed(

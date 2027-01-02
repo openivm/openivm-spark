@@ -1813,6 +1813,7 @@ private[commands] object DeltaInputRefresh extends Logging {
           reconcileOwners = cut.reconcileOwners,
           agedPrior = Option(staging).filter(_.sources.nonEmpty),
           policies = cut.policies,
+          appendFiles = cut.appendFiles,
           // A recovered or replaced cut reads its inputs anew, so only a whole recompute proves its rows.
           regional = cut.recoveryReason.isEmpty && cut.replaced.isEmpty
         )
