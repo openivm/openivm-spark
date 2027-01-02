@@ -646,9 +646,10 @@ New fingerprints use effective values of named semantic settings (time zone,
 ANSI, legacy, parser, datetime, decimal, collation, timestamp write precision
 and file-read policies), whether set or defaulted, plus the registrations and
 options of catalogs the
-query reads. Other settings, including unknown vendor settings,
-do not count, whether explicit or defaulted. Execution sizing, adaptive/optimizer
-tuning, UI retention and V-Order settings do not change these fingerprints.
+query reads. The optimizer settings that can change rows, not only the plan,
+count once they differ from Spark's default. Other settings, including unknown
+vendor settings, do not count, whether explicit or defaulted. Execution sizing,
+adaptive tuning, UI retention and V-Order settings do not change these fingerprints.
 For `spark.sql.parquet.outputTimestampType`, `INT96` and `TIMESTAMP_MICROS`
 are equivalent because both preserve microseconds; switching to or from
 `TIMESTAMP_MILLIS` changes the fingerprint because it truncates persisted values.
@@ -833,16 +834,14 @@ matches NaN, and only `<=>` matches NULL to NULL. The row comparison
 still checks the original floating-point bits, so a sign-only payload
 change is not lost.
 
-**Settings a view records.** OpenIVM reads `spark.sql.*` entries from the
-SQLConf registry through their typed getters and string converters. Unlike
-the display list this includes internal entries and resolves fallback values.
-An internal default is represented by absence, even after lazy registration
-or an explicit `SET` to that default. Explicit unregistered settings count
-too. This covers ANSI, parser, time policy, reader and new SQL options without
-a list of semantic switches. Older digests must still match their original
-representation on the same runtime.
+**Settings a view records.** OpenIVM reads the named settings above through
+their typed getters and string converters, so internal entries and fallback
+values resolve as Spark uses them. A setting outside that list does not count,
+even when a Spark extension or vendor build lets it change rows: recreate or
+rebuild the view after changing one. Older digests must still match their
+original representation on the same runtime.
 
-For ordinary incremental rows, the digest excludes execution tuning
+Execution tuning stays outside the list
 (`spark.sql.adaptive.*`, `spark.sql.autoBroadcastJoinThreshold`,
 `spark.sql.optimizer.runtime*`), `spark.sql.shuffle.partitions` and
 `spark.sql.files.{openCostInBytes,maxPartitionBytes,minPartitionNum,maxPartitionNum}`.
@@ -862,13 +861,11 @@ them, a second digest must match even the formerly excluded values.
 
 The shared settings input also leaves out
 `spark.sql.warehouse.dir`, which only places tables a statement creates, and
-the options `spark.sql.catalog.<name>.<option>` of a registered catalog whose
-tables and functions the view's query never uses. The registration
-`spark.sql.catalog.<name>` always counts, because it changes how names
-resolve. A view recorded before this rule keeps matching while those settings
-keep their values; after it is recreated or rebuilt they can change freely.
-The opt-in grouped window state still hashes every setting, so an earlier
-release can read it; after either kind changes, its view refreshes through the
+the registration `spark.sql.catalog.<name>` and options of a catalog whose
+tables and functions the view's query never uses. A view recorded before this
+rule keeps matching while those settings keep their values; after it is
+recreated or rebuilt they can change freely. The opt-in grouped window state
+records the same settings; after one changes, its view refreshes through the
 ordinary incremental window path.
 
 **Upgrading incremental views.**
@@ -4123,8 +4120,8 @@ Spark value is then used unchanged. It is applied only to the REFRESH's isolated
 session: CREATE, the calling session, sibling refreshes and ordinary SQL keep
 their own value. It tunes planning cost only, so it does not change refresh
 types or rows. Persisted-state fingerprints (the FULL no-op source snapshot and
-the grouped-state identity) are computed from the value the refresh inherited,
-so toggling the gate never invalidates existing state.
+the grouped-state identity) leave the setting out, and earlier ones are checked with
+the value the refresh inherited, so toggling the gate never invalidates existing state.
 
 Set `spark.openivm.profile.refresh` in the issuing session to override its startup default for subsequent commands.
 With `spark.openivm.profile.refresh=true`, `SHOW OPENIVM REFRESH PROFILE` records
