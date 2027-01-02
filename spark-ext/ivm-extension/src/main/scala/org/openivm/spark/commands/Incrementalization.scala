@@ -603,7 +603,8 @@ private[spark] object Incrementalization {
       !WindowPartitionKeys.partitioned(analyzed) || !scopedProgram(view, program)
     ) Nil
     else {
-      // A joined or unioned window can also be repaired from a keyed change feed, which picks its own owners.
+      // A joined or unioned window can also be repaired from a keyed change feed, which picks its own owners. One that
+      // no repair can follow is computed instead where its load takes long enough (see RepairLimit.Costs.computable).
       val fixedOwners = !analyzed.exists(n => n.isInstanceOf[Join] || n.isInstanceOf[Union])
       Try(
         WindowPartitionKeys.untraced(spark, analyzed, refreshType, sources, schemas, prefix, fixedOwners)

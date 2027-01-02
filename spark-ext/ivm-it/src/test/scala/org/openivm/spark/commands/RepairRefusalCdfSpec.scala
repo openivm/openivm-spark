@@ -1,0 +1,142 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+/** The first refresh computes a view that loads quickly. That the second, which tries the repair, cannot build it must
+  * not fail a STRICT refresh.
+  */
+class RepairRefusalCdfSpec extends IvmParitySpecBase("repair-refusal") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] =
+    Map(FeatureGate.ProfileRefreshKey -> "true", FeatureGate.RepairLimitMinMsKey -> "1")
+
+  // A filtered MAX_BY below a ranking: a change of its input names no owner the repair could follow.
+  private val hardware =
+    """WITH os_current AS (
+      |  SELECT last_known.* FROM (
+      |    SELECT MAX_BY(STRUCT(*), STRUCT(started, *)) FILTER (WHERE started IS NOT NULL) AS last_known
+      |    FROM rrf_os GROUP BY machine
+      |  ) AS latest
+      |), latest_infrastructure AS (
+      |  SELECT machine, provider, cores FROM (
+      |    SELECT i.machine, i.provider, i.cores, ROW_NUMBER() OVER (
+      |      PARTITION BY i.machine ORDER BY i.ingested DESC, i.started DESC, STRUCT(*)) AS rn
+      |    FROM rrf_infrastructure i
+      |  ) ranked WHERE rn = 1
+      |), latest_os AS (
+      |  SELECT machine, os FROM (
+      |    SELECT o.machine, o.os, ROW_NUMBER() OVER (
+      |      PARTITION BY o.machine ORDER BY o.ingested DESC, o.started DESC, STRUCT(*)) AS rn
+      |    FROM os_current o
+      |  ) ranked WHERE rn = 1
+      |), deduped AS (
+      |  SELECT i.machine, i.provider, i.cores, o.os
+      |  FROM latest_infrastructure i INNER JOIN latest_os o ON i.machine = o.machine
+      |), retained AS (
+      |  SELECT h.machine, h.provider, CAST(h.cores AS INT) AS cores, h.os, ROW_NUMBER() OVER (
+      |    PARTITION BY h.machine ORDER BY h.started DESC, STRUCT(*)) AS rn
+      |  FROM rrf_observed h LEFT ANTI JOIN deduped c ON h.machine = c.machine
+      |  WHERE NOT h.is_deleted
+      |)
+      |SELECT machine, provider, cores, os FROM deduped
+      |UNION ALL
+      |SELECT machine, provider, cores, os FROM retained WHERE rn = 1""".stripMargin
+
+  private def steps(view: String) = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
+
+  /** The attempts a refresh of `view` made, why its repair refused, and the step that wrote the view. */
+  private def refresh(view: String, body: String): (Int, Option[String], String) = {
+    val before = steps(view).map(_.refreshId).toSet
+    refreshMv(view)
+    assertMvCorrect(view, body)
+    val added  = steps(view).filterNot(step => before(step.refreshId))
+    val chosen = added.filter(s => s.stepName.endsWith("repair_limit") && s.detail.startsWith("decision=compute_first"))
+    val written = added.map(_.stepName).filter(s => s.endsWith("_recompute_diff") || s.endsWith("_repair_refused"))
+    withClue(s"$view: ${added.map(s => s.stepName -> s.detail)}") {
+      chosen.size shouldBe 1
+      written.size shouldBe 1
+    }
+    val why = chosen.head.detail.split("repair_refused=", 2).lift(1)
+    (added.map(_.refreshId).toSet.size, why, written.head)
+  }
+
+  private def identifier(view: String) = spark.sessionState.sqlParser.parseTableIdentifier(view)
+
+  it("computes a view whose repair refuses and tries the repair again only under another build") {
+    sql("CREATE TABLE rrf_os (machine STRING, started BIGINT, ingested BIGINT, os STRING) USING DELTA")
+    sql(
+      "CREATE TABLE rrf_infrastructure (machine STRING, started BIGINT, ingested BIGINT, provider STRING, cores INT) " +
+        "USING DELTA"
+    )
+    sql(
+      "CREATE TABLE rrf_observed (machine STRING, provider STRING, cores BIGINT, os STRING, started BIGINT, " +
+        "is_deleted BOOLEAN) USING DELTA"
+    )
+    sql("INSERT INTO rrf_os SELECT concat('m', id % 40), id, id, concat('os', id % 3) FROM range(80)")
+    sql("INSERT INTO rrf_infrastructure SELECT concat('m', id % 30), id, id, 'p', CAST(id % 5 AS INT) FROM range(60)")
+    sql("INSERT INTO rrf_observed SELECT concat('m', id % 50), 'q', id % 7, 'seen', id, id % 11 = 0 FROM range(100)")
+    val view = "rrf_hardware"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $hardware")
+
+    def change(n: Int): Unit = {
+      sql(s"INSERT INTO rrf_os VALUES ('m$n', ${1000 + n}, ${1000 + n}, 'new$n')")
+      sql(s"UPDATE rrf_infrastructure SET cores = ${20 + n} WHERE machine = 'm${n + 5}'")
+    }
+    val refused = Some("Cannot trace independent MIN_BY or MAX_BY owners")
+    change(1)
+    refresh(view, hardware) shouldBe ((1, None, "window_recompute_diff"))
+    // The attempt that refuses, then the one that computes.
+    change(2)
+    refresh(view, hardware) shouldBe ((2, refused, "window_repair_refused"))
+    Seq(3, 4).foreach { n =>
+      change(n)
+      refresh(view, hardware) shouldBe ((1, refused, "window_repair_refused"))
+    }
+    spark.conf.set(MaintenanceBuild.TestBuildKey, "next")
+    try {
+      change(5)
+      refresh(view, hardware) shouldBe ((2, refused, "window_repair_refused"))
+    } finally spark.conf.unset(MaintenanceBuild.TestBuildKey)
+
+    // A computation the rule or the view's ties do not allow leaves the refusal, and the view as it is.
+    change(6)
+    val version = MvCatalog.lookup(spark, identifier(view)).get.lastVersion
+    def refuses(): Unit = {
+      intercept[Exception](refreshMv(view)).getMessage should include("MIN_BY or MAX_BY")
+      MvCatalog.lookup(spark, identifier(view)).get.lastVersion shouldBe version
+    }
+    spark.conf.set(FeatureGate.RepairLimitMinMsKey, Long.MaxValue.toString)
+    try refuses()
+    finally spark.conf.set(FeatureGate.RepairLimitMinMsKey, "1")
+    val stored = MvCatalog.lookup(spark, identifier(view)).get
+    MvCatalog.upsert(spark, stored.copy(properties = stored.properties + (TieOrder.DependentKey -> "true")))
+    refuses()
+  }
+
+  it("computes a joined group view whose repair refuses") {
+    sql("CREATE TABLE rrg_os (machine STRING, started BIGINT, os STRING) USING DELTA")
+    sql("CREATE TABLE rrg_cores (machine STRING, cores INT) USING DELTA")
+    sql("INSERT INTO rrg_os SELECT concat('m', id % 40), id, concat('os', id % 3) FROM range(80)")
+    sql("INSERT INTO rrg_cores SELECT concat('m', id % 30), CAST(id % 5 AS INT) FROM range(60)")
+    val body =
+      """WITH os_current AS (
+        |  SELECT last_known.* FROM (
+        |    SELECT MAX_BY(STRUCT(*), STRUCT(started, *)) FILTER (WHERE started IS NOT NULL) AS last_known
+        |    FROM rrg_os GROUP BY machine
+        |  ) AS latest
+        |)
+        |SELECT o.os, COUNT(*) AS n, MAX(c.cores) AS cores
+        |FROM os_current o JOIN rrg_cores c ON o.machine = c.machine GROUP BY o.os""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW rrg_systems REFRESH POLICY INCREMENTAL STRICT AS $body")
+    val refused = Some("Cannot trace independent MIN_BY or MAX_BY owners")
+    (1 to 3).map { n =>
+      sql(s"INSERT INTO rrg_os VALUES ('m$n', ${1000 + n}, 'new$n')")
+      sql(s"DELETE FROM rrg_cores WHERE machine = 'm${n + 9}'")
+      refresh("rrg_systems", body)
+    } shouldBe Seq(
+      (1, None, "group_recompute_diff"),
+      (2, refused, "group_repair_refused"),
+      (1, refused, "group_repair_refused")
+    )
+  }
+}
