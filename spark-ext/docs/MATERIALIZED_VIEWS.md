@@ -697,6 +697,14 @@ they bound the refresh in three ways:
   computing the view takes. It then computes the view once and writes the rows that
   differ.
 
+If such a repair cannot be built, an `INCREMENTAL STRICT` refresh that has written
+nothing computes the view instead, under the same conditions as above, with the
+reason `window_repair_refused`, `group_repair_refused` or `left_join_repair_refused`.
+The profile's `repair_limit` step names why as `repair_refused`. Later refreshes
+compute the view without trying the repair until its definition, the engine or an
+SQL setting changes. A view larger than 64 GB, one whose rows a tie can decide and
+one that loads faster than the minimum still refuse the refresh.
+
 A view that was computed without a recorded repair tries the repair in its next
 refresh, which `decision=trial` reports with both times. From then on the cheaper of
 the two runs. Each computation takes 5% off the recorded repair, so the repair is

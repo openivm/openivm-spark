@@ -275,7 +275,9 @@ private[commands] object ClockedCdf {
       textWindow: Option[ExactTextCdf.ClockedWindow] = None,
       // Once `write` ran, the rows it rewrote outside the region it could not prove, removed and appended (#597).
       repaired: () => Option[(Long, Long)] = () => None,
-      keepsHistory: Boolean = false
+      keepsHistory: Boolean = false,
+      // Once `write` ran, why no repair could write the view.
+      refused: () => Option[String] = () => None
   ) extends Result
   final case class RangeUpdate(pinned: CdfCreateSnapshots.Captured, prepared: RangeAggregateState.Prepared)
       extends Result
@@ -687,19 +689,38 @@ private[commands] object ClockedCdf {
         }
       // A repair that looks for its keys longer than computing the view takes gives way to that computation.
       var searchMs = if (plan.publishesWhole && comparable) costs.limitMs else None
+      // Nor does a repair that cannot be built fail a STRICT refresh that may compute the view.
+      def computed(refusal: String): Option[DataFrame] =
+        if (
+          meta.refreshPolicy != RefreshPolicy.IncrementalStrict || !comparable || !costs.computable ||
+          !meta.properties.get(TieOrder.DependentKey).contains("false") ||
+          DeltaTableVersion.requireLatest(spark, meta.location) != head.version
+        ) None
+        else {
+          wholeRows.foreach(_ =>
+            profile.appendStep("window_repair_limit", s"decision=compute_first;repair_refused=$refusal", 0L)
+          )
+          wholeRows
+        }
       def limited(update: Update): Update =
-        if (searchMs.isEmpty) update
-        else
-          update.copy(write =
-            () =>
+        if (searchMs.isEmpty && !costs.computable) update
+        else {
+          var refusal = Option.empty[String]
+          update.copy(
+            refused = () => refusal,
+            write = () =>
               try update.write()
               catch {
                 case RepairLimit.Exceeded =>
                   profile.appendStep("window_repair_limit", s"decision=recompute;limit_ms=${searchMs.get}", 0L)
                   searchMs = None
                   wholeRows.fold(update.write())(writeWhole)
+                case refused: WindowPartitionKeys.Unproven =>
+                  writeWhole(computed(refused.reason).getOrElse(throw refused))
+                  refusal = Some(refused.reason)
               }
           )
+        }
       if (textWindow && proofQuery.isEmpty) {
         val prior = pinned.before(batches).withCollectedHistory(spark, agedNames)
         val cut = new ExactTextCdf.ClockedWindow(
@@ -738,7 +759,7 @@ private[commands] object ClockedCdf {
       }
       if (proofQuery.isEmpty && (!batches.forall(b => keptRows(b.baseTable)) || !plan.unchanged(last)))
         for (update <- wholeUpdate(proofDue = false)) return Some(certified(update))
-      changes(
+      def repaired = changes(
         Inputs(
           spark,
           current,
@@ -847,9 +868,21 @@ private[commands] object ClockedCdf {
           }
         ),
         head
-      ).map {
-        case u: Update => certified(limited(u))
-        case other     => other
+      )
+      val (found, refusal) =
+        try {
+          spark.conf.getOption(RepairLimit.TestRefusalKey).foreach(why => throw new WindowPartitionKeys.Unproven(why))
+          repaired -> None
+        } catch { case refused: WindowPartitionKeys.Unproven => None -> Some(refused) }
+      found match {
+        case Some(u: Update) => Some(certified(limited(u)))
+        case Some(other)     => Some(other)
+        case None =>
+          computed(refusal.fold("no_repair")(_.reason)) match {
+            case Some(rows) =>
+              Some(certified(Update(WholeStep, () => writeWhole(rows), refused = () => refusal.map(_.reason))))
+            case None => refusal.fold(Option.empty[Result])(throw _)
+          }
       }
     }
   }
