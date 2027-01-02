@@ -11,7 +11,8 @@ import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBBatchOps, OpenIvmRocksDBR
   * is written in the publication's state mutation just before the catalog row, so every captured or restored
   * generation that has the row also has the entry, and one without the entry never published that table. The
   * Delta catalog commits a publication durably at once, so its marker beside the data, written just before that
-  * commit, records the same fact. Either may also remain after a crash before the row, which only refuses reuse.
+  * commit, records the same fact. A first CDF write can also leave a matching, single-use intent in its
+  * empty RocksDB shard. All other records, including legacy location-only records, still veto reuse.
   */
 private[spark] object CreatePublicationLedger {
   private val Cf     = "published"
@@ -21,20 +22,46 @@ private[spark] object CreatePublicationLedger {
 
   private def marker(location: String): Path = new Path(location, Marker)
 
-  def record(spark: SparkSession, location: String, targetId: String): Unit =
+  private def intent(name: TableIdentifier, location: String, id: String, v0: String): Array[Byte] =
+    RocksDBCodec.compositeKey(
+      Seq("create-v1", RocksDbMvCatalogBackend.serializeName(name), location, id, v0).map(RocksDBCodec.utf8)
+    )
+
+  def pending(spark: SparkSession, name: TableIdentifier, location: String, id: String, v0: String): Boolean = {
+    val expected = intent(name, location, id, v0)
+    !FeatureGate.deltaCatalogEnabled(spark) &&
+    OpenIvmRocksDBRegistry
+      .read(spark, dbPath(spark), Set(Cf), cacheKey = None) { reader =>
+        reader.get(Cf, RocksDBCodec.utf8(id)).exists(_.sameElements(expected))
+      }
+      .contains(true) && RocksDbMvCatalogBackend.pendingPublication(spark, name, expected)
+  }
+
+  def record(
+      spark: SparkSession,
+      location: String,
+      targetId: String,
+      first: Option[(TableIdentifier, String)] = None
+  ): Unit =
     if (FeatureGate.deltaCatalogEnabled(spark)) {
       val path = marker(location)
       val out  = path.getFileSystem(spark.sessionState.newHadoopConf()).create(path, true)
       try out.write(RocksDBCodec.utf8(targetId))
       finally out.close()
-    } else
+    } else {
+      val value = first.fold(RocksDBCodec.utf8(location)) { case (name, v0) =>
+        val expected = intent(name, location, targetId, v0)
+        RocksDbMvCatalogBackend.preparePublication(spark, name, expected)
+        expected
+      }
       // Every CREATE and DROP writes this one store, so no application keeps it open between them.
       OpenIvmRocksDBRegistry.withTransient(spark, dbPath(spark), Seq(Cf)) { ledger =>
         ledger.withBatch { batch =>
-          OpenIvmRocksDBBatchOps.put(ledger, batch, Cf, RocksDBCodec.utf8(targetId), RocksDBCodec.utf8(location))
+          OpenIvmRocksDBBatchOps.put(ledger, batch, Cf, RocksDBCodec.utf8(targetId), value)
         }
         ()
       }
+    }
 
   def published(spark: SparkSession, location: String, targetId: String): Boolean =
     if (FeatureGate.deltaCatalogEnabled(spark))
@@ -44,8 +71,8 @@ private[spark] object CreatePublicationLedger {
         .read(spark, dbPath(spark), Set(Cf), cacheKey = None)(_.get(Cf, RocksDBCodec.utf8(targetId)).isDefined)
         .contains(true)
 
-  def requireUnpublished(spark: SparkSession, location: String, targetId: String): Unit =
-    if (published(spark, location, targetId))
+  def requireUnpublished(spark: SparkSession, location: String, targetId: String, resume: => Boolean = false): Unit =
+    if (published(spark, location, targetId) && !resume)
       throw new IllegalStateException(
         s"The Delta data at $location was published by an earlier materialized view, so CREATE will not adopt " +
           "its rows. If no other relation uses that location, remove it and run CREATE again"
@@ -63,10 +90,23 @@ private[spark] object CreatePublicationLedger {
       }
 
   /** Withdraws the record of a publication that failed before its catalog row named the target. */
-  def forgetUnpublished(spark: SparkSession, name: TableIdentifier, location: String, targetId: String): Unit =
-    if (
-      !MvCatalog
-        .lookupReadOnly(spark, name)
-        .exists(_.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(targetId))
-    ) forget(spark, location, targetId)
+  def forgetUnpublished(
+      spark: SparkSession,
+      name: TableIdentifier,
+      location: String,
+      targetId: String,
+      firstCommit: Option[String] = None
+  ): Unit =
+    firstCommit.filter(pending(spark, name, location, targetId, _)) match {
+      case Some(v0) =>
+        // A pre-registration shard deliberately fails lookupReadOnly. Only this exact pair proves rollback is safe.
+        forget(spark, location, targetId)
+        RocksDbMvCatalogBackend.withdrawPublication(spark, name, intent(name, location, targetId, v0))
+      case None =>
+        if (
+          !MvCatalog
+            .lookupReadOnly(spark, name)
+            .exists(_.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(targetId))
+        ) forget(spark, location, targetId)
+    }
 }

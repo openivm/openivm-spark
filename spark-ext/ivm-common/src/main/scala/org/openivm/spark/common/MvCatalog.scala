@@ -562,6 +562,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
   private val EmptyBytes = Array.emptyByteArray
 
+  private val PendingCreateKey               = RocksDBCodec.utf8("pending_create_v1")
   private val NameMetaKey                    = RocksDBCodec.utf8("name")
   private val QuerySqlMetaKey                = RocksDBCodec.utf8("query_sql")
   private val RefreshTypeMetaKey             = RocksDBCodec.utf8("refresh_type")
@@ -848,6 +849,36 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     ()
   }
 
+  // The ledger is in another store. Only this shard can attest that publication has not
+  // completed: the batch installing the registration consumes the intent, even on a crash.
+  def preparePublication(spark: SparkSession, name: TableIdentifier, intent: Array[Byte]): Unit = {
+    val db = openPerMvDb(spark, serializeName(name))
+    db.withSession {
+      require(registration(db.reader.get).isEmpty, s"CREATE already registered: $name")
+      db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, MetaCf, PendingCreateKey, intent))
+      ()
+    }
+  }
+
+  def pendingPublication(spark: SparkSession, name: TableIdentifier, intent: Array[Byte]): Boolean =
+    openExistingPerMvDbAt(spark, perMvDbPath(spark, serializeName(name))).exists { db =>
+      db.withSession {
+        val reader  = db.reader
+        val entries = reader.scan(MetaCf, EmptyBytes)
+        entries.size == 1 && entries.head._1.sameElements(PendingCreateKey) &&
+        entries.head._2.sameElements(intent) && reader.scan(PropertiesCf, EmptyBytes).isEmpty
+      }
+    }
+
+  def withdrawPublication(spark: SparkSession, name: TableIdentifier, intent: Array[Byte]): Unit =
+    openExistingPerMvDbAt(spark, perMvDbPath(spark, serializeName(name))).foreach { db =>
+      db.withSession {
+        if (db.get(MetaCf, PendingCreateKey).exists(_.sameElements(intent)))
+          db.withBatch(batch => OpenIvmRocksDBBatchOps.delete(db, batch, MetaCf, PendingCreateKey))
+        ()
+      }
+    }
+
   override def prepareCreate(spark: SparkSession, name: TableIdentifier): Unit = {
     openPerMvDb(spark, serializeName(name))
     ()
@@ -859,7 +890,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
   def discardRetainedCreate(spark: SparkSession, name: TableIdentifier): Boolean = {
     val path = RetainedDeltaRows.statePath(spark, serializeName(name))
     openExistingPerMvDbAt(spark, path).exists { db =>
-      if (!RetainedDeltaRows.onlyStagedInput(db)) false
+      if (!RetainedDeltaRows.onlyUnpublishedCreate(db, MetaCf, PendingCreateKey)) false
       else {
         OpenIvmRocksDBRegistry.closeAndDelete(path)(canonical => deleteRecursively(Paths.get(canonical)))
         true
@@ -1060,6 +1091,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
     perMvDb.withSession {
       perMvDb.withBatch { batch =>
+        OpenIvmRocksDBBatchOps.delete(perMvDb, batch, MetaCf, PendingCreateKey)
         writeMetadata(perMvDb, batch, meta)
         rewriteProperties(perMvDb, batch, meta.properties)
         StagingCatalog.markConsumedInBatch(perMvDb, batch, paths)
@@ -1808,16 +1840,35 @@ object MvCatalog {
     }.toSet
   }
 
+  // A key proof already has the exact Delta leaf the query reads. For a direct session-catalog table,
+  // its qualified entry, backing path and generation establish the legacy registration without reanalyzing its name.
+  private def matchesAnalyzedTable(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      relation: LogicalRelation
+  ): Boolean =
+    !meta.usesBackingDataTable && name.catalog
+      .getOrElse(spark.catalog.currentCatalog())
+      .equalsIgnoreCase("spark_catalog") &&
+      relation.catalogTable.exists(t => t.identifier == name && t.tableType != CatalogTableType.VIEW) &&
+      StatementRelations.fileIndex(relation).exists { index =>
+        meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(index.snapshotAtAnalysis.metadata.id) &&
+        sameBackingPath(spark, meta, index.deltaLog)
+      }
+
   private def resolveLookup(
       spark: SparkSession,
       name: TableIdentifier,
       read: TableIdentifier => Option[MvMetadata],
-      allowUnresolvedLegacy: Boolean
+      allowUnresolvedLegacy: Boolean,
+      analyzed: Option[LogicalRelation] = None
   ): Option[MvMetadata] = {
     val qualified = qualifiedName(spark, name)
     val found = read(qualified).orElse {
       val legacy = TableIdentifier(name.table)
       read(legacy).filter { meta =>
+        analyzed.exists(matchesAnalyzedTable(spark, qualified, meta, _)) ||
         legacyMatchesHeld(spark, qualified, meta).getOrElse(allowUnresolvedLegacy && name.database.isEmpty)
       }
     }
@@ -1987,7 +2038,7 @@ object MvCatalog {
       proof: String
   ): Unit =
     if (!FeatureGate.deltaCatalogEnabled(spark))
-      OpenIvmStateBarrier.withMutation(spark) {
+      OpenIvmStateBarrier.withStoreMutation(spark) {
         RocksDbMvCatalogBackend.expirePreparation(spark, name, sources, proof)
       }
 
@@ -2031,8 +2082,10 @@ object MvCatalog {
   ): PreparedCreate = {
     def prepare(): Long = {
       val started = System.nanoTime()
-      prepareCreate(spark, name)
-      OpenIvmStateBarrier.withMutation(spark) { backend(spark).publishDependencies(spark, name, sources, proof) }
+      OpenIvmStateBarrier.withStoreMutation(spark) {
+        prepareCreate(spark, name)
+        backend(spark).publishDependencies(spark, name, sources, proof)
+      }
       (System.nanoTime() - started) / 1000000L
     }
     // The Delta catalog prepares under a consumption lock the CREATE may hold.
@@ -2076,9 +2129,13 @@ object MvCatalog {
     storedReader(spark)(name)
 
   /** Another view's metadata, read without taking or keeping its state store (see [[MvCatalogBackend]]). */
-  private[spark] def lookupPublished(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {
+  private[spark] def lookupPublished(
+      spark: SparkSession,
+      name: TableIdentifier,
+      analyzed: Option[LogicalRelation] = None
+  ): Option[MvMetadata] = {
     val selected = backend(spark)
-    resolveLookup(spark, name, selected.lookupPublished(spark, _), allowUnresolvedLegacy = false)
+    resolveLookup(spark, name, selected.lookupPublished(spark, _), allowUnresolvedLegacy = false, analyzed = analyzed)
   }
 
   /** [[lookupPublished]] by the name a reader's plan gives a view (see [[lookupRelation]]). Nothing here takes or keeps
@@ -2087,9 +2144,10 @@ object MvCatalog {
   private[spark] def lookupPublishedRelation(
       spark: SparkSession,
       name: TableIdentifier,
-      published: => Seq[MvMetadata]
+      published: => Seq[MvMetadata],
+      analyzed: Option[LogicalRelation] = None
   ): Option[MvMetadata] =
-    lookupRelation(spark, name, lookupPublished(spark, _), published)
+    lookupRelation(spark, name, id => lookupPublished(spark, id, analyzed), published)
 
   /** [[lookup]] by the name a reader's plan or recorded lineage gives a view (see [[lookupRelation]]). */
   private[spark] def lookupRelation(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =

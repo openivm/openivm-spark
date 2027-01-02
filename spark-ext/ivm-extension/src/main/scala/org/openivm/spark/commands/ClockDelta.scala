@@ -1410,10 +1410,10 @@ private[commands] object ClockDelta extends PredicateHelper {
       val recomputed             = restrict(spark, generated, output, region.recomputed, byName = false)
       profile.appendStep("clock_window_region", region.detail, 0L)
       generator.foreach(detail => profile.appendStep("clock_window_region_generator", detail, 0L))
-      val changed = RecomputeDiff.changes(recomputed, stored, prior.schema).persist()
+      val start   = System.nanoTime()
+      val changed = WindowRankOne.plannedCandidates(RecomputeDiff.changes(recomputed, stored, prior.schema)).persist()
       try {
         if (profile.isActive) {
-          val start = System.nanoTime()
           val count = changed.count()
           profile.appendStep("clock_window_diff", s"changed_rows=$count", (System.nanoTime() - start) / 1000000L)
         }

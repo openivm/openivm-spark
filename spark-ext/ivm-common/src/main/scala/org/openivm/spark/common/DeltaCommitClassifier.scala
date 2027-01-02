@@ -608,13 +608,8 @@ object DeltaCommitClassifier {
         key.toLowerCase(java.util.Locale.ROOT)
       )
     })
-    val before = contract(StatementSnapshots.at(log, start).metadata)
-    if (contract(snapshot.metadata) != before || LogInputs.isLogInput(log)) return Replace
-    def changed(action: Action): Boolean = action match {
-      case m: Metadata => contract(m) != before
-      case _: Protocol => true
-      case _           => false
-    }
+    if (LogInputs.isLogInput(log)) return Replace
+    var before = contract(StatementSnapshots.at(log, start).metadata)
     def ordinaryWrite(actions: Seq[Action]) = actions.collect { case i: CommitInfo => i } match {
       case Seq(i) if i.operation == "WRITE" =>
         i.operationParameters.get("mode").exists(m => normalizeParameter(m).equalsIgnoreCase("Overwrite"))
@@ -627,7 +622,28 @@ object DeltaCommitClassifier {
       if (!commits.hasNext) return Replace
       val (v, actions) = commits.next()
       version += 1
-      if (v != version || actions.exists(changed)) return Replace
+      if (v != version || actions.exists(_.isInstanceOf[Protocol])) return Replace
+      actions.collect { case m: Metadata => m } match {
+        case Seq(m) =>
+          val next = contract(m)
+          if (next != before) {
+            val old   = before.schema.fieldNames.toSet
+            val maxId = "delta.columnMapping.maxColumnId"
+            val schemaOnly =
+              next.copy(schemaString = before.schemaString, configuration = next.configuration - maxId) ==
+                before.copy(configuration = before.configuration - maxId)
+            if (
+              !(schemaOnly && next.schema != before.schema && ordinaryWrite(actions) &&
+                DeltaSourceChanges.publicationTakeover(m, v) &&
+                next.schema.fields.filter(f => old(f.name)).sameElements(before.schema.fields) &&
+                next.schema.forall(f => old(f.name) || f.nullable) &&
+                (!hasDataChangeRemove(actions) || actions.exists(_.isInstanceOf[AddCDCFile])))
+            ) return Replace
+          }
+          before = next
+        case Seq() => ()
+        case _     => return Replace
+      }
       val current = classifyCommit(actions) match {
         case Replace if ordinaryWrite(actions) =>
           if (DeltaSourceChanges.mayRetract(actions) || hasDeletionVectorAdd(actions)) Mutating
@@ -638,7 +654,7 @@ object DeltaCommitClassifier {
       }
       verdict = combine(verdict, current)
     }
-    verdict
+    if (before == contract(snapshot.metadata)) verdict else Replace
   }
 
   private[common] def isPredicateScopedOverwrite(parameters: Map[String, String]): Boolean = {

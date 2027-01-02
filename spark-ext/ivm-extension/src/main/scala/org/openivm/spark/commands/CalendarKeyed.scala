@@ -230,6 +230,22 @@ private[commands] object CalendarKeyed extends PredicateHelper {
   private def filterDistinctImages(plan: LogicalPlan, boundaries: Seq[Boundary]): Boolean =
     boundaries.isEmpty && UnionRepairKeys.distinctCounts(plan)
 
+  // Look through a permutation of the child's columns for admission only. Repair still traces the
+  // original plan, including the output names and order that determine the stored key.
+  private def projectsExists(plan: LogicalPlan): Boolean = plan match {
+    case a: SubqueryAlias => projectsExists(a.child)
+    case Project(cols, child) =>
+      cols.exists(_.exists(_.isInstanceOf[Exists])) || {
+        val refs = cols.collect {
+          case a: Attribute           => a
+          case Alias(a: Attribute, _) => a
+        }
+        refs.size == cols.size && refs.size == child.output.size && child.outputSet.size == refs.size &&
+        AttributeSet(refs) == child.outputSet && projectsExists(child)
+      }
+    case _ => false
+  }
+
   // Strict plans can share the same source pinning and partition repair
   // without a clock when their keys cover all input occurrences.
   def static(
@@ -240,7 +256,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       sourceLocal: Boolean = false
   ): Option[Plan] =
     query match {
-      case p: Project if sources.size >= 2 && p.projectList.exists(_.exists(_.isInstanceOf[Exists])) =>
+      case p: Project if sources.size >= 2 && projectsExists(p) =>
         // A projected EXISTS contributes one boolean even for duplicate matches.
         Try(RewritePredicateSubquery(PullupCorrelatedPredicates(p))).toOption.flatMap { exposed =>
           val joins = exposed.collect { case j: Join => j }
@@ -507,6 +523,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         eligibleKeys = ordinal.map(_.order.toSet).orElse(flag.map(_.stable)).orElse(extrema.map(_.keys)),
         allowTaggedOwners = extrema.nonEmpty,
         filterDistinctImages = filterDistinctImages(frozen, boundaries),
+        filterExistenceImages = boundaries.isEmpty,
         useCurrentOwner = ordinal.exists(_.clock.isDefined)
       )
       .toOption
@@ -720,6 +737,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             eligibleKeys = ordinal.map(_.order.toSet).orElse(flag.map(_.stable)).orElse(extrema.map(_.keys)),
             allowTaggedOwners = extrema.nonEmpty,
             filterDistinctImages = filterDistinctImages(frozen, boundaries),
+            filterExistenceImages = boundaries.isEmpty,
             useCurrentOwner = ordinal.exists(_.clock.isDefined),
             priorOwner = if (previous == today && spark.sparkContext.isLocal) {
               val old = StatementClockProjection.previousRows(spark, input.meta)
@@ -754,7 +772,13 @@ private[commands] object CalendarKeyed extends PredicateHelper {
                   CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
                 else keys
               }
-              input.replaceKeys(probe, _ => rows, projected, keepDistinct = grid.isDefined || expanded) { staged =>
+              input.replaceKeys(
+                probe,
+                _ => rows,
+                projected,
+                keepDistinct = grid.isDefined || expanded,
+                exactCalendar = reason == "calendar_keyed_repair" || reason == "calendar_flag_repair"
+              ) { staged =>
                 UnionRepairKeys.restrict(rows, staged)
               }
             } { o =>

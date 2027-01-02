@@ -761,6 +761,13 @@ publication, and any other request for the next one. Disable this with
 `spark.openivm.stateSync.checkpoint.enabled=false`, which publishes a fresh
 generation for every synchronous request batch.
 
+A complete, verified V2 restore into an empty local root also supplies coverage
+for unchanged requests once the application owns the writer lease. It avoids
+republishing the restored root on the first no-op REFRESH. Local-ahead state,
+quarantined stores, uncommitted uploads, V3 upgrades and unsafe telemetry sinks
+do not qualify. A change after restore still requires a covering publication;
+a failed publication is never acknowledged by the older restored generation.
+
 Owned REFRESH admission tracks recovery-state writes through the command's
 complete epoch. Read-only scopes and writes confined to the diagnostic
 `refresh_profile` and `refresh_sql_log` stores hold the barrier during their
@@ -818,7 +825,7 @@ capture also stays pending, even when the publication succeeds.
 ### Publication cuts
 
 `spark.openivm.stateSync.publicationCuts.enabled=true` (the default) lets a
-completed REFRESH publish without waiting for an unrelated admitted REFRESH
+completed CREATE or REFRESH publish without waiting for an unrelated admitted REFRESH
 that has already written its own RocksDB shards. This requires covered
 acknowledgment and the single-process RocksDB catalog. Guarded SQL keeps its
 existing barrier. Set the key to `false` to restore whole-mutation waiting;
@@ -838,6 +845,9 @@ the exact metadata it returned must equal the prior committed metadata. This
 allows metadata readers past a watermark-only mutation, but never past a changed
 metadata projection. Unknown root writes, replacement windows, missing baseline
 proof and overlapping mutations keep the original barrier.
+CREATE tracks its RocksDB preparation, reverse edges and final registration
+by store rather than marking the whole root changed. A capture still denied
+exclusion after 60 seconds reports its current reason once at WARN.
 
 V2 retains one immutable local capture per active backup destination and copies
 excluded shards from it. V3 reuses the committed inventory's objects. Only a

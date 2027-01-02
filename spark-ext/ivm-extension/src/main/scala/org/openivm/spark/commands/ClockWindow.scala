@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.spark.sql.{functions, AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.ResolvedInlineTable
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, ReplaceDistinctWithAggregate}
 import org.apache.spark.sql.catalyst.plans.{
@@ -38,6 +39,7 @@ import org.openivm.spark.common.{
   FeatureGate,
   MvCatalog,
   MvMetadata,
+  RefreshPolicy,
   RefreshTypeCode,
   StatementSnapshots
 }
@@ -752,7 +754,7 @@ private[commands] object ClockWindow extends PredicateHelper {
           }
         case None =>
           plan match {
-            case _: OneRowRelation | _: LocalRelation | _: Range => plan
+            case _: OneRowRelation | _: LocalRelation | _: ResolvedInlineTable | _: Range => plan
             case leaf: LeafNode =>
               unhandled += leaf.nodeName
               plan
@@ -934,10 +936,12 @@ private[commands] object ClockWindow extends PredicateHelper {
       sources: Seq[String],
       refuseOversized: Boolean = true,
       properties: Map[String, String] = Map.empty,
-      maintain: Boolean = false
+      maintain: Boolean = false,
+      allowSourceFree: Boolean = false
   ): Either[Refusal, Admission] = {
     if (!clocked(analyzed)) return scala.util.Left(Refusal(Unsupported, "the query reads no clock"))
-    if (sources.isEmpty) return scala.util.Left(Refusal(Unsupported, "the query reads no table to maintain"))
+    if (sources.isEmpty && !allowSourceFree)
+      return scala.util.Left(Refusal(Unsupported, "the query reads no table to maintain"))
     val varying = MvDeterminism
       .varyingExpressions(analyzed)
       .filterNot(e => clock(e) || e.isInstanceOf[LocalTimestamp] || e.isInstanceOf[CurrentTimeZone])
@@ -1252,7 +1256,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       sources,
       refuseOversized,
       properties,
-      maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark)
+      maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark),
+      allowSourceFree = true
     ).toOption.flatMap { admission =>
       val micros = DateTimeUtils.instantToMicros(now)
       val hidden = admission.delta.toOption.exists(
@@ -1339,6 +1344,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       region: Option[ClockDelta.Region] = None
   ): Option[(Long, Long)] = {
     val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    if (meta.sourceTables.isEmpty && meta.refreshPolicy == RefreshPolicy.IncrementalStrict)
+      require(PublishedChanges.supportsExactSlice(spark, head), PublishedChanges.SourceFreeClockRefusal.message)
     def replace(): Unit = {
       val writer = rows.sparkSession
       val sizing = WriteSizing.loadConf(writer, head.metadata.configuration, rows.queryExecution.optimizedPlan)
@@ -1356,14 +1363,16 @@ private[commands] object ClockWindow extends PredicateHelper {
       case Some(column) =>
         profile.timeStep("clock_window_overwrite", s"moved_column=$column")(replace())
         None
+      case None if meta.sourceTables.isEmpty && region.isEmpty && PublishedChanges.replaceSlice(meta, rows)(identity) =>
+        None
       case None =>
         val prior = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = head.version))
         if (RecomputeDiff.supports(prior.schema)) {
-          val changed = RecomputeDiff.changes(rows, prior, prior.schema).persist()
+          val start   = System.nanoTime()
+          val changed = WindowRankOne.plannedCandidates(RecomputeDiff.changes(rows, prior, prior.schema)).persist()
           try {
             // The count fills the cache the write reads next, so it only splits the time between diff and write.
             if (profile.isActive) {
-              val start = System.nanoTime()
               val count = changed.count()
               profile.appendStep("clock_window_diff", s"changed_rows=$count", (System.nanoTime() - start) / 1000000L)
             }

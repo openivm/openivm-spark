@@ -76,13 +76,14 @@ private[commands] final class CreateRecoveryProof(
     )
   }
 
-  def reservation(scope: String): String = {
+  def reservation(scope: String, windowBinding: Boolean = true): String = {
     val views =
       RefreshEvidence.viewDefinitions(plan).getOrElse(throw new IllegalStateException("Unverifiable CREATE definition"))
     val root  = OpenIvmStateSync.publicationBinding(spark)
     val owner = root.destination.getOrElse(root.localRoot)
     val fields =
-      Map("scope" -> scope, "owner" -> owner, "guarded" -> root.guarded.toString, "backed" -> backed.toString)
+      Map("scope" -> scope, "owner" -> owner, "guarded" -> root.guarded.toString, "backed" -> backed.toString) ++
+        (if (windowBinding) command.windowOrderRecoveryProperties else Map.empty[String, String])
     new String(
       definitionDigest(StreamingTableMetadata.normalizePath(spark, location), "reservation-v1", -1L, fields, views),
       US_ASCII
@@ -112,10 +113,13 @@ private[commands] final class CreateRecoveryProof(
     }(body)
   }
 
-  /** Install only the native schema declaration into an unclaimed, directory-only target. No Parquet is
-    * written until the pending declaration commits, so another lost driver at v0 still leaves only directories.
-    */
-  def declareEmpty(template: Snapshot, token: String): Unit = {
+  /** Install a fresh schema-only v0. An abandoned rename temporary is never read, promoted or removed. */
+  def declareEmpty(
+      template: Snapshot,
+      token: String,
+      allowFirstCommitTemps: Boolean,
+      allowManagedConversion: Boolean
+  ): Unit = {
     require(template.version == 0L && template.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(token))
     val actions = template.deltaLog.getChanges(0L, failOnDataLoss = true).take(1).toList match {
       case List((0L, entries)) => entries
@@ -131,16 +135,15 @@ private[commands] final class CreateRecoveryProof(
     )
     val log  = DeltaLog.forTable(spark, new Path(location))
     val base = log.update()
-    require(
-      base.version == -1L && ReservedCreate.emptyTarget(spark, log.dataPath),
-      "Declared CREATE target was claimed"
-    )
+    def remainsEmpty(path: Path): Boolean =
+      ReservedCreate.firstCommitTemps(spark, path, allowManagedConversion).exists { temps =>
+        if (allowFirstCommitTemps) CreateRecoveryProof.onlyFirstDeclarations(spark, location, temps)
+        else temps == 0
+      }
+    require(base.version == -1L && remainsEmpty(log.dataPath), "Declared CREATE target was claimed")
     val txn = new OpenIvmPrecommitTransaction(log, None, base) {
       override protected def stageCommit(version: Long, changes: Seq[Action]): Unit = {
-        require(
-          version == 0L && ReservedCreate.emptyTarget(CreateRecoveryProof.this.spark, deltaLog.dataPath),
-          "Declared CREATE target was claimed"
-        )
+        require(version == 0L && remainsEmpty(deltaLog.dataPath), "Declared CREATE target was claimed")
         stage(this, changes, token, version)
       }
     }
@@ -331,6 +334,9 @@ private[commands] final class CreateRecoveryProof(
       else None
     val declarationProperties =
       if (bindInputs) command.properties else command.properties ++ MvCreationNamespace.properties(spark)
+    val windowBinding =
+      if (properties.contains(StrictWindowBinding.Property)) command.windowOrderRecoveryProperties
+      else Map.empty[String, String]
     val definition = Array(
       Array(
         DeltaInputPlan.mvKey(spark, command.name),
@@ -350,7 +356,12 @@ private[commands] final class CreateRecoveryProof(
       sorted(command.publicOutputs.properties),
       command.clusterColumns.toArray,
       command.partitionColumns.toArray,
-      sorted(declarationProperties),
+      sorted(
+        declarationProperties ++ windowBinding ++ properties.get(MaterializedViewReplacement.AuthoredQueryKey).flatMap {
+          _ =>
+            command.authoredQueryText.map(MaterializedViewReplacement.AuthoredQueryKey -> _)
+        }
+      ),
       sorted(properties)
     )
     RewriteLineage
@@ -359,26 +370,31 @@ private[commands] final class CreateRecoveryProof(
   }
 
   // An input view without replayable SQL cannot authorize a future recovery.
-  def record(target: Snapshot): Unit =
+  def record(target: Snapshot, receipt: CreateCommitReceipt): Unit =
     RefreshEvidence.viewDefinitions(plan).foreach { views =>
-      write(spark, path, digest(target, views))
+      if (receipt.tableId != target.metadata.id || receipt.commits.size - 1L != target.version)
+        throw new CreateCommitReceipt.Unverified(location, new IllegalStateException("CREATE changed before proof"))
+      write(spark, path, bindHistory(digest(target, views), receipt))
     }
 
-  def verify(target: Snapshot, registered: Boolean): Unit = {
+  private def bindHistory(definition: Array[Byte], receipt: CreateCommitReceipt): Array[Byte] =
+    RewriteLineage
+      .sha256Utf8(s"create-history-v2:${new String(definition, US_ASCII)}:${receipt.commits.mkString(",")}")
+      .getBytes(US_ASCII)
+
+  def verify(target: Snapshot, registered: Boolean): Option[CreateCommitReceipt] = {
     requireQueryHash(command, location, target.metadata.configuration)
 
     if (!recorded) {
-      if (target.metadata.configuration.contains(PrecommitProperty)) {
-        verifyStaged(target)
-        return
-      }
+      if (target.metadata.configuration.contains(PrecommitProperty)) return Some(verifyStaged(target))
       // An unmarked legacy load can identify its declaration only through a matching client hash.
       if (
         command.properties.exists { case (key, value) =>
           key.equalsIgnoreCase(MaterializedViewLifecycle.QueryHashKey) && value.trim.nonEmpty
         } && !fs.exists(path) && !target.metadata.configuration.contains(RequiredProperty) && !registered &&
+        !target.metadata.configuration.contains(StrictWindowBinding.Property) &&
         !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(command.name))
-      ) return
+      ) return None
       refuse(
         "proof",
         s"Missing the original CREATE proof for the Delta data at $location. If no other relation uses that " +
@@ -390,10 +406,23 @@ private[commands] final class CreateRecoveryProof(
       .getOrElse(
         refuse("view_definition", s"Unverifiable CREATE view definition. ${OpenIvmCreateNotAdoptedException.Remedy}")
       )
-    if (!settingsCandidates.exists(sqlSettings => matches(spark, path, digest(target, views, sqlSettings))))
+    val definitions = settingsCandidates.map(sqlSettings => digest(target, views, sqlSettings))
+    val token = target.metadata.configuration.getOrElse(
+      CreateCommitReceipt.TokenKey,
+      refuse("commit_history", s"Missing original CREATE write token. ${OpenIvmCreateNotAdoptedException.Remedy}")
+    )
+    val receipt = CreateCommitReceipt.read(spark, location, token)
+    if (
+      receipt.tableId == target.metadata.id && receipt.commits.size - 1L == target.version &&
+      definitions.exists(d => matches(spark, path, bindHistory(d, receipt)))
+    ) Some(receipt)
+    // An older final marker covered the definition but not the commits. Its staged evidence must still prove the load.
+    else if (target.metadata.configuration.contains(PrecommitProperty) && definitions.exists(matches(spark, path, _)))
+      Some(verifyStaged(target))
+    else
       refuse(
         "definition",
-        s"CREATE definition or target differs from the original load at $location. " +
+        s"CREATE definition, target or committed history differs from the original load at $location. " +
           OpenIvmCreateNotAdoptedException.Remedy
       )
   }
@@ -442,6 +471,38 @@ private[commands] object CreateRecoveryProof {
       val fs = path.getFileSystem(conf)
       if (fs.exists(path) && !fs.delete(path, recursive) && fs.exists(path))
         throw new java.io.IOException(s"Could not retire CREATE proof at $path")
+    }
+  }
+
+  private val firstProofTemp =
+    """\.0{20}(?:\.declaration)?\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp""".r.pattern
+
+  def onlyFirstDeclarations(spark: SparkSession, location: String, minimumComplete: Int): Boolean = {
+    val root = stagedRoot(spark, location)
+    val fs   = root.getFileSystem(spark.sessionState.newHadoopConf())
+    def directory(p: Path): Boolean = {
+      val status = fs.getFileLinkStatus(p)
+      status.isDirectory && !status.isSymlink
+    }
+    if (!fs.exists(root)) minimumComplete == 0
+    else {
+      val first    = Set("00000000000000000000", "00000000000000000000.declaration")
+      var complete = 0
+      val valid = directory(root) && fs.listStatus(root).forall { attempt =>
+        val dir  = attempt.getPath
+        val name = dir.getName
+        scala.util.Try(java.util.UUID.fromString(name).toString).toOption.contains(name) && directory(dir) && {
+          val proofs   = fs.listStatus(dir).map(entry => fs.getFileLinkStatus(entry.getPath))
+          val finished = proofs.filter(_.getLen == DigestLength).map(_.getPath.getName).toSet
+          if (first.subsetOf(finished)) complete += 1
+          proofs.forall { proof =>
+            val name = proof.getPath.getName
+            proof.isFile && !proof.isSymlink && proof.getLen <= DigestLength &&
+            (first(name) || firstProofTemp.matcher(name).matches())
+          }
+        }
+      }
+      valid && complete >= minimumComplete
     }
   }
 

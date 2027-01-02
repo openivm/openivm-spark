@@ -140,7 +140,8 @@ object OpenIvmStateSync {
       capturedMutationGeneration: Long,
       archiveSha256: String,
       archiveBytes: Long,
-      objectDestination: Option[String]
+      objectDestination: Option[String],
+      restored: Boolean = false
   )
 
   private final case class CandidatePassResult(
@@ -208,12 +209,17 @@ object OpenIvmStateSync {
 
     def invalidatePublishedCoverage(): Unit = synchronousMonitor.synchronized { publishedCoverage = None }
 
-    def submitCandidate(request: SynchronousCandidateRequest): Unit = synchronousMonitor.synchronized {
-      submittedRequests += 1L
-      if (!request.coverageEligible) publishedCoverage = None
-      candidateRequests += request
-      synchronousMonitor.notifyAll()
-    }
+    def restorePublishedCoverage(coverage: PublishedCoverage): Unit =
+      synchronousMonitor.synchronized { publishedCoverage = Some(coverage) }
+
+    def submitCandidate(request: SynchronousCandidateRequest, restoredCoverageEligible: Boolean): Unit =
+      synchronousMonitor.synchronized {
+        submittedRequests += 1L
+        if (!request.coverageEligible || (!restoredCoverageEligible && publishedCoverage.exists(_.restored)))
+          publishedCoverage = None
+        candidateRequests += request
+        synchronousMonitor.notifyAll()
+      }
 
     def backupSynchronous(request: BackupRequest)(pass: Seq[BackupRequest] => Unit): Unit = {
       val completion = new CompletableFuture[Unit]()
@@ -2368,7 +2374,8 @@ object OpenIvmStateSync {
               new CompletableFuture[CandidateCompletion](),
               new CompletableFuture[Unit]()
             )
-            state.submitCandidate(candidate)
+            val writer = Option(writerBindings.get(s"${spark.sparkContext.applicationId}|$uri|$root"))
+            state.submitCandidate(candidate, !writerLeaseApplies(spark) || writer.exists(_.lease.usable))
           }
         }
         state.awaitCandidate(
@@ -2704,6 +2711,7 @@ object OpenIvmStateSync {
     if (files.isEmpty && backupPassHookForTesting == null) {
       val backup = backupStateFor(effectiveStateSyncKey(spark, qualifyStateSyncUri(spark, uri)))
       backup.discardCommittedCut()
+      backup.invalidatePublishedCoverage()
       for {
         commit <- committed if restoreComplete && OpenIvmStateBarrier.publicationCutsEnabled(spark)
         if !incremental || restored.isDefined
@@ -2714,6 +2722,15 @@ object OpenIvmStateSync {
           val directory = if (incremental) None else Some(copyTree(local, local.getParentFile.toPath).toFile)
           backup.committedCut = Some(CommittedCut(name, covered, records, directory))
           OpenIvmStateBarrier.committedCut(spark, covered)
+          if (!incremental && !FeatureGate.stateSyncIncrementalEnabled(spark))
+            commit.archive.foreach { archive =>
+              BoundedTelemetryRuntime.withSinkTopology { topology =>
+                if (OpenIvmStateBarrier.mutationCoverageEnabled(spark))
+                  backup.restorePublishedCoverage(
+                    PublishedCoverage("", name, topology, covered, archive.digest, archive.bytes, None, restored = true)
+                  )
+              }
+            }
           log.info(s"openivm state-sync: restored committed cut generation=$name")
         } catch {
           case error: java.io.IOException if !error.isInstanceOf[java.io.InterruptedIOException] =>
@@ -3024,6 +3041,8 @@ object OpenIvmStateSync {
     var retainedCapture            = false
     var excluded                   = Set.empty[String]
     var reportedDenial             = Option.empty[(String, Set[String])]
+    var deniedSince                = 0L
+    var reportedWait               = false
     val priorMetadata = priorCut.toSeq
       .flatMap(_.stores.iterator.flatMap { case (store, record) =>
         record.metadata.map(store -> _)
@@ -3046,14 +3065,19 @@ object OpenIvmStateSync {
           excluded = paths
           true
         case Left(reason) =>
+          if (deniedSince == 0L) deniedSince = System.nanoTime()
           val waiting = OpenIvmStateBarrier.activeStores(spark)
           val denial  = reason -> waiting
-          if (!reportedDenial.contains(denial)) {
+          val warn    = !reportedWait && System.nanoTime() - deniedSince >= TimeUnit.SECONDS.toNanos(60L)
+          if (!reportedDenial.contains(denial) || warn) {
             reportedDenial = Some(denial)
-            log.info(
+            val message =
               s"openivm state-sync: cut=$generation exclusion_denied=$reason " +
                 s"waiting_mutation_stores=${waiting.toSeq.sorted.mkString(",")}"
-            )
+            if (warn) {
+              reportedWait = true
+              log.warn(message)
+            } else log.info(message)
           }
           false
       }

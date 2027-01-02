@@ -91,7 +91,7 @@ class CalendarRankingCdfSpec extends IvmParitySpecBase("calendar-ranking") with 
     )
     if (spark.version.startsWith("4.")) {
       val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("live_alerts")).map(_.stepName)
-      steps should contain("clocked_lookup_replacement")
+      steps should contain("calendar_exact_publication")
     }
   }
 

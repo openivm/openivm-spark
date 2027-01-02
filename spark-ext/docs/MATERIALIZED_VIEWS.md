@@ -75,6 +75,39 @@ responsible for input changes.
 
 ## Publishing to a plain Delta table and taking over production data
 
+### Serve a view as a plain Delta table
+
+On Fabric, the SQL analytics endpoint and Direct Lake can read a physical Delta
+table but not a Spark view. Set `openivm.publish.table` to serve the view's public
+columns under a second name in the same schema. Without this property there is
+no second table and no publication work.
+
+```sql
+CREATE MATERIALIZED VIEW dbo.daily_totals_mv
+TBLPROPERTIES ('openivm.publish.table' = 'daily_totals',
+               'openivm.publish.replace' = 'true',
+               'delta.enableChangeDataFeed' = 'true')
+PARTITIONED BY (sale_day)
+AS SELECT sale_day, store_id, SUM(amount) AS total
+   FROM dbo.sales GROUP BY sale_day, store_id;
+
+REFRESH MATERIALIZED VIEW dbo.daily_totals_mv;
+```
+
+CREATE publishes the initial snapshot. A new table inherits the declared
+`PARTITIONED BY` or `CLUSTER BY`. To cluster only the public table instead, set
+`'openivm.publish.clusterBy' = 'store_id,sale_day'` with comma-separated public
+column names. An existing table keeps its layout. Both new
+and replacement tables use the declared `delta.*` options, including Fabric V-Order.
+**Set `openivm.publish.replace` only to authorize replacing existing contents**;
+for a parity-only takeover, supply the UUID and version as shown below.
+
+An incremental refresh applies the changed rows and its receipt in one Delta
+commit, keeping the table ID and location. Delta may rewrite affected files.
+Rebuilds and unsupported change shapes can write the full result instead.
+
+### Take over an existing table
+
 Readers keep their **original Delta table**. A separately named MV owns the
 incremental state; its public projection, not its hidden backing columns, is
 published to a sibling table in one Delta commit. No rename, folder move, or
@@ -112,15 +145,53 @@ uses it. Removing the opt-in or changing another declaration property still refu
 An identical CREATE IF NOT EXISTS on a previously published view leaves foreign
 destination rows untouched until REFRESH; first CREATE and interrupted first-publication
 retries still publish the new view's own snapshot.
-If an interrupted first publication has no registered destination, `SHOW OPENIVM
-REFRESH ELIGIBILITY` returns `lifecycle_required` with `public_relation_missing`.
+If an interrupted first publication has no registered destination or its reserved
+folder was auto-discovered before version zero, or an exact
+takeover still has its original unowned destination at the authorized UUID and
+version, `SHOW OPENIVM REFRESH ELIGIBILITY` returns `lifecycle_required` with
+`public_relation_missing`. The probe does not publish or renew a stale guard.
 Repeat the identical CREATE IF NOT EXISTS to finish publication before REFRESH.
+This also applies to an unowned destination with a matching schema and
+`openivm.publish.replace=true`: only CREATE can apply its declared Delta properties.
+If publication stopped after the destination commit, an idle REFRESH invalidates
+cached readers without creating another Delta version.
+For a new destination reserved while empty, this retry can commit version zero
+without reading or deleting staged Parquet files or Delta's version-zero
+rename temporaries. A temporary file is never treated as a committed version.
+At a managed lakehouse path, the view's constrained CREATE and the reserved
+publication can retry beside OneLake's conversion records and its auto-discovered
+MANAGED Delta entry for that exact path. Other registrations still refuse,
+even if the intended destination name is absent and a different table claims
+the staged files.
+An occupied destination is still refused at the original CREATE. Once the
+publisher registers, another view cannot claim its destination, even before
+the first public file is staged.
+For a new partitioned publication at least one visible output column must be
+unpartitioned. Hidden maintenance columns do not count.
+Inherited partition keys use the spelling of the new output columns. A public
+write refuses empty strings, the Hive default partition marker and malformed
+UTF-8 in string partition keys rather than storing a different value. Use an
+unpartitioned destination for such keys.
 Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
-(subject to retention) and `openivm.publication.reason=replace_takeover`.
-A concurrent destination change refuses the commit. Schema/type/location checks
+(subject to retention). Only a replacement takeover with
+`openivm.publish.replace=true` sets `openivm.publication.reason=replace_takeover`.
+A concurrent destination change refuses the commit. Location checks
 and a still-registered publisher's ownership still refuse; the default remains parity-only.
 After an OpenIVM DROP, a new CREATE with `openivm.publish.replace=true` may
 reclaim the retained table when its previous generation is no longer registered.
+The first replacement of an unowned table and CREATE after a drop can change
+the destination schema without changing its Delta table ID or location. Existing
+columns that remain must keep their positions because readers can bind `SELECT *`
+by position. Append new columns at the end; they are nullable and count as NULL
+in old rows. Dropping, renaming, or retyping columns rewrites the data and schema in one
+commit, retaining layout settings that still apply. CREATE refuses before registering
+the publisher if the retained partition or clustering keys cannot describe the new
+schema, or a nested addition cannot preserve the destination's exact
+change feed, including a feed enabled by the takeover itself.
+Use a compatible schema or publish to a new destination. Declared
+statistics columns and deletion-vector settings apply to the takeover itself.
+Existing STRICT readers
+may need to rebuild after an incompatible schema change.
 Do not reclaim after restoring OpenIVM state to an older point than the live
 catalog and Delta tables: an out-of-date catalog can omit a live publisher.
 Existing STRICT consumers, including clocked views, consume a takeover's proven
@@ -138,7 +209,7 @@ restarts the input, as at any replacement of the whole table, at these:
 - a `CREATE OR REPLACE` of the publisher with another definition, and a handoff
   with `openivm.publish.previous`
 - a CREATE that takes over or reclaims the table with `openivm.publish.replace`,
-  and a REFRESH that repairs what another writer changed
+  including an incompatible schema rewrite, and a REFRESH that repairs what another writer changed
 - every change to a table with an ARRAY, MAP or STRUCT column
 
 With `spark.openivm.deltaInputs.skipChangeCommits.onReset=fail` the reader's
@@ -146,6 +217,10 @@ refresh refuses instead. The publication's commit says which kind it is, in fron
 of the session's own `spark.databricks.delta.commitInfo.userMetadata`. One from a
 build that didn't say so restarts the input if it rewrote every file or repaired
 another writer's change.
+
+When publication uses deletion vectors with CDF enabled, the same commit records
+the net deleted and inserted copies in the feed. Unchanged rows in a partially
+retired file no longer appear as matching deletes and inserts.
 Multiple CREATE OR REPLACE rebuilds in the same continuous Delta log are read as
 the net change from the accepted cut, including before the publisher retakes the
 table. Each intervening commit must preserve the reader's other contracts.
@@ -158,8 +233,9 @@ one-time `REFRESH MATERIALIZED VIEW ... FULL` recovery before incremental refres
    captured cuts; a mismatch leaves `sales` untouched. Verify the receipt in
    `DESCRIBE DETAIL dbo.sales`: `openivm.publication.originalVersion` is the
    rollback version, `generation` and `version` (same prefix) identify the MV
-   backing cut, `commit` the publication version, and `refreshId` the latest
-   command (the same `refresh_id` returned by a hash-guarded refresh). Keep
+   backing cut, `commit` the publication version, and `refreshId` the command
+   that wrote that version. An idle hash-guarded refresh returns its own
+   `refresh_id` without changing the publication receipt. Keep
    `spark.sql.files.ignoreMissingFiles` and `spark.sql.files.ignoreCorruptFiles`
    false. Refresh with `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1`.
    Confirm parity, endpoint/shortcut visibility and Direct Lake refresh before
@@ -180,10 +256,18 @@ its acknowledgement, it validates the existing declaration and destination
 but leaves rows and metadata unchanged for REFRESH to recover. The MV's
 committed state can be ahead of publication, never use an unacknowledged cut
 as a source. A committed publication records its cursor atomically with the
-rows; an idle refresh advances only metadata. Row-local changes use signed
+rows. An ordinary idle refresh leaves the public table's version, files and
+receipt unchanged when its current version is exactly the recorded receipt
+and the acknowledged backing cut has not advanced. Identity, schema and
+catalog guards still run; foreign commits and unfinished publications retain
+their recovery checks. Row-local changes use signed
 backing images when available; deletes use deletion vectors where supported
-or rewrite touched files. A limit or absent feed can require comparing both
-snapshots. Use `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1 FULL` for an explicit
+or rewrite touched files. Signed projection replacements and publication deletes
+can skip files using known partition values or supported Delta statistics.
+A limit or absent feed can require comparing both
+snapshots. The first changed text publication after upgrading a legacy
+publisher compares the snapshots once to repair any normalized UTF-8 copies.
+Use `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1 FULL` for an explicit
 rebuild when change history has expired. If the identity, schema or external
 write guard fails, stop and reconcile; never advance the guard blindly.
 
@@ -204,6 +288,12 @@ must keep its registered identity and compatible metadata, and its complete
 feed must be readable from the consumer's acknowledged version. This does
 not change `skipChangeCommits` or treat a dropped and recreated table as the
 original source.
+
+When CREATE rewrites an `EXISTS`, `NOT EXISTS`, or `IN` predicate as a join,
+it records the SQL you wrote separately from the SQL it maintains. Restating
+the original CREATE therefore recognizes the view, including when publishing
+it or recovering from missing change data. For older registrations that only
+have the executed SQL, the rewrite must match that stored definition.
 
 **Changed SQL.** For replaceable external MVs, keep the same properties on
 `CREATE OR REPLACE MATERIALIZED VIEW`. Retry that same command if interrupted
@@ -969,7 +1059,27 @@ The last case covers three shapes:
   `collect_set`.
 - A `LIMIT`, `OFFSET` or `tail`.
 
-Any of these is refused when its partition, grouping and ordering don't
+For a new `INCREMENTAL STRICT` view, CREATE, EXPLAIN CREATE and VALIDATE ONLY
+append the input row to an ambiguous, order-sensitive `ROWS` window when they
+can prove the result deterministic. For sortable columns the engine writes
+the field list explicitly, so a later schema change cannot widen the key. A
+stored MAP with exactly sortable keys and values is ordered by its sorted
+entries and then its original entry sequence; a computed or unsupported MAP
+is not guessed. EXPLAIN lists the added terms in `completed_window_orders`,
+and the CREATE profile lists them under `complete_window_order`.
+
+Completing the order selects one result the authored query already permits.
+Rows identical in every observable field are interchangeable.
+The registered query includes the tie-breaker, so refresh
+and verification use the same order. Restating the authored CREATE reuses its original
+choice of calls, even if a change upstream adds or invalidates a uniqueness proof.
+Approval and recovery of an interrupted first load use that same choice.
+Already-total orders, `RANK` and the
+other peer-sensitive functions, and `RANGE` frames stay as written, even when
+two functions share a named window. This does not rewrite existing views or
+change `AUTO` or `FULL`.
+
+Any remaining ambiguity is refused when its partition, grouping and ordering don't
 order its input rows totally. `RANK`, `DENSE_RANK`, `PERCENT_RANK`,
 `CUME_DIST`, aggregates over a `RANGE` frame or the whole partition, and
 sorted lists such as `sort_array(collect_set(...))` or
@@ -1242,12 +1352,19 @@ ranking can be NULL, the suggested fix keeps those rows out with
 branch, such as `CASE WHEN active THEN struct(updated_at, status) END`, ranks
 rows by that branch.
 
+Use the same tie-break order for sibling winners. With tied inputs `(a,b) =
+(1,9), (9,1)`, ranking each `max_by` by its own return column can produce
+`(9,9)`, which neither row contains. For a shared `updated_at` ranking, use
+`struct(updated_at, a, b)` for both calls and keep each call's NULL guard and filter.
+
 `struct(*)` names the columns of the query's `FROM` clause. Spark rejects it
 in a query's own `ORDER BY` (list the columns instead) and, outside an
 aggregate function, in a `GROUP BY` query, so the engine suggests it only
-where it is valid. `MAP`, `VARIANT` and `INTERVAL` columns can't be ordered:
-select only the columns that the view needs before the window, then add the
-tiebreak.
+where it is valid. For a top-level `MAP` with exactly comparable, sortable keys
+and values, completion orders its entries both sorted and in their original
+sequence; NULL and empty maps remain distinct. If an input has no proven
+sortable representation, select only the columns the view needs before the
+window or provide a unique key.
 
 Rows can also tie because a view the query joins matches a row more than once.
 When the columns that would break the tie reach the output only through an
@@ -1432,8 +1549,10 @@ UNION arms use the same exact-text path even when they share one source.
 The existing deterministic-expression, result-type and historical-state
 proofs still apply; unsupported shapes keep their existing refusal or
 recovery decisions rather than bypassing those proofs. Change images and
-their intercept cascades retain the original bytes. Retained appends keep
-their existing decoder.
+their intercept cascades retain the original bytes. CDF appends and history
+replay read text byte for byte, including for existing retained copies.
+Already stored rows are not re-decoded. New retained CDF copies containing
+text record a byte-exact scan proof that older engines refuse to open.
 
 Single-source CDF windows partitioned by `STRING` also use the original
 bytes to identify changed partitions. Clocked event windows and ranked
@@ -1686,7 +1805,10 @@ Its keys must have an exact type: not `FLOAT` or `DOUBLE`, a collated string
 or a nested type. For the first two kinds, one `MERGE` inserts each new key,
 replaces a stored winner that an appended row ranks before, and adds the
 appended counts, sums and extremes to a stored group. A key whose row the
-appends don't change keeps it. With deletion vectors, which views use by
+appends don't change keeps it. When a key is `sha2(to_json(struct(...)), 256)`
+and the view also outputs an integer field of that struct as is, such as the
+event time, the `MERGE` reads only files whose statistics can hold the appended
+rows' values of that column (#804). With deletion vectors, which views use by
 default, it also keeps its file, so the view's change feed holds only rows that
 changed. For a target of at most 16 MiB, a merge with a proven update uses
 copy-on-write unless the session explicitly configures Delta's merge vectors. This avoids
@@ -2572,10 +2694,13 @@ durably records the declaration and execution settings, table identity, source
 cut, transaction identity, final actions, and preceding commit hashes. Skipped
 writes create no proof. A conflict retry stages its actual commit version only
 after proving that preceding commits belong to the same CREATE; another
-statement's commit cannot become part of that proof. A cold
-retry of a non-reserved or already-certified load verifies that evidence and
-keeps the original rows, Delta ID and version,
-and input frontier; it does not rerun the query to choose another result.
+statement's commit cannot become part of that proof. The final proof binds the
+declaration to the hashes of **all** Delta commits in the completed load, including
+maintenance that ran before the load returned. The same table ID, version and
+properties do not prove that the history is unchanged. A cold retry verifies
+the original commits and keeps the rows and input frontier without rerunning
+the query. A final proof from an older writer that did not bind commit hashes
+needs matching precommit evidence; without it the retry refuses to publish.
 
 Uncertified reserved skip-listed first loads retain their separate recovery contract: the
 original declaration must prove its reservation intent, generation and complete
@@ -2988,10 +3113,30 @@ resolved Delta source by physical identity, even through an alias or path.
 
 ### Interrupted CREATE
 
+After an interrupted first CREATE, let the unchanged statement finish once,
+then change the SQL. To discard the interrupted view instead, make sure that
+no run can still resume it, drop its leftover managed relations
+(`DROP VIEW <name>` if it exists, then `DROP TABLE <name>` or
+`DROP TABLE <name>__ivm_data`), and create it with the new SQL.
+
 If a CDF CREATE stopped after installing its public view but before registering the materialized view,
 repeat the identical `CREATE MATERIALIZED VIEW IF NOT EXISTS`. The retry keeps the public view only if
 its definition and properties match, it reads the original backing table, and that table's completed
 CREATE proof verifies. It does not drop or replace a different view with the same name.
+
+With the RocksDB catalog, a first CDF CREATE can also stop after recording its publication
+but before registering the view. Retry the identical `CREATE MATERIALIZED VIEW IF NOT EXISTS`.
+Only the original, unchanged version-zero load with a matching single-use record in the view's
+state and the publication ledger can finish this way. Registration consumes that record.
+An older ledger entry alone, a lost registration after success, or a later commit is not proof
+of an interrupted first load. Preserve the data and state for investigation in those cases.
+
+`DROP MATERIALIZED VIEW IF EXISTS` can find no registration and leave CREATE data in place.
+Check the driver warning and verify the catalog and location before retrying. Stop competing
+writers and check the table ID, history, readers, aliases and any publication. If this is an
+isolated, reproducible first load, rebuild under a new name and location or have the catalog
+and storage owner quarantine the original and release its name. A managed `DROP TABLE` can
+delete the data. Never delete the publication ledger or shared state to force a retry.
 
 With a Delta catalog and intercepted changes, CREATE publishes the catalog row
 and then a completed-refresh witness in the view's state. If that witness write
@@ -3529,6 +3674,11 @@ A projected boolean flag based on `current_timestamp()` or `now()` can use
 stable. Each refresh checks for flag changes, including within one day, at
 the recorded instant. Timestamp-based integer ages do not use this fallback.
 
+A calendar repair with a proven direct temporal lookup can keep the owner
+and date together. Both change images are checked against the original
+interval boundaries, including open ends. Other lookups keep the broader
+repair when that narrower scope cannot be proven.
+
 ### Stored groups
 
 When a CDF refresh depends on prior groups, a new driver replays the recorded
@@ -3539,7 +3689,10 @@ uses its accepted rows, not just the physical snapshot. A mismatch refuses
 CTAS using strict file reads, the creating driver can reuse its pinned cut on
 the first grouped refresh. The proof is specific to the build, target version,
 input identities and versions, query, clock and subscription state. Reused or
-recovered loads do not establish it.
+recovered loads do not establish it. A durable proof for clocked groups also
+covers the definitions of the catalog views the query reads. If a definition
+changes or its text is unavailable, the next grouped repair checks the stored
+rows again before using them.
 
 For a direct DOUBLE-valued `SUM` or `AVG`, the proof bounds summation roundoff
 by the group's non-null count and sum of absolute inputs. The rounding evidence
@@ -3558,10 +3711,25 @@ example, the run's UTC start time) in each session before CREATE, EXPLAIN
 CREATE or REFRESH. Clear it after the run. Only clocks OpenIVM binds use
 this instant, at microsecond precision; ordinary Spark SQL is unaffected.
 `evaluation_clock.pinned` in refresh evidence identifies a matching pin.
-The command rejects future pins and pins at least
-`spark.openivm.evaluationClock.maxAgeSeconds` old (default 3600 seconds).
+Set the same key to `application` to pin all sessions to the Spark application
+start time for the lifetime of that application. The command rejects future
+pins. Only explicit ISO-8601 pins expire when they reach
+`spark.openivm.evaluationClock.maxAgeSeconds` (default 3600 seconds).
 REFRESH rejects a pin earlier than the view's recorded clock. Without a
 pin, statements use the normal evaluation clock.
+
+With CDF change propagation, clocked queries without source tables also support
+`INCREMENTAL STRICT`: literal rows, `VALUES`, `UNION ALL` and `range()` use the same bound clock.
+A refresh at the same instant writes nothing; a later instant compares the
+new rows with the stored rows and publishes only their difference, including
+change-feed rows for dependent views. To preserve exact duplicate counts, a
+source-free `INCREMENTAL STRICT` clock requires an unpartitioned, unclustered
+view with comparable scalar columns (no `CHAR` or `VARCHAR`), CDF enabled
+and a Delta protocol supported by the exact writer. These checks include
+session defaults and declared table properties. Leave both Delta idempotent
+DML settings (`spark.databricks.delta.write.txnAppId` and
+`spark.databricks.delta.write.txnVersion`) unset. Other nondeterministic expressions,
+such as `rand()` and `uuid()`, remain refused.
 
 ## Clock windows (`CLOCK_WINDOW_RECOMPUTE`)
 
@@ -3796,6 +3964,12 @@ verdict and reports under `clock_window` how `INCREMENTAL` and
 `INCREMENTAL STRICT` maintain the view: the strategy, each bound, each lookup and
 each maintained input, with a warning for an oversized lookup. A view that fails
 the rule keeps its refusal, which now names the first unbounded input.
+
+Clocked baseline comparisons use one signed aggregation of both row bags,
+rather than evaluating each bag again for the reverse difference. They preserve
+duplicate counts, NULLs, nested values and raw floating-point bits. Cached rows
+still cannot prove a baseline; snapshot verification and strict file-read
+requirements remain unchanged.
 
 Range sweeps with maintained additive input groups also compare their final
 result with the stored bag and publish only differing tuples, preserving duplicate
@@ -4064,6 +4238,11 @@ whole-source probe disabled. This default skip does not apply to clocked
 queries, recovery or source-rebaselining work. Mixed batches keep their real changes and signed
 multiplicities; floating-point bit patterns and malformed-text safeguards
 remain in force.
+
+Clocked multi-input refreshes reuse the signed images evaluated by their empty-input
+probes. Complete tiny bags remain local; larger bags use refresh-owned disk
+checkpoints released on success or failure. Empty bags still prune unrelated joins,
+and surviving duplicates and change types are preserved.
 
 The bounded terminal-projection fold also consolidates signed changes before
 publishing its replacement. A balanced restamp therefore consumes its input cut
@@ -4368,6 +4547,16 @@ Set `spark.openivm.refresh.windowTupleSlice.enabled=false` to replace every
 partition the per-column scope reaches again.
 
 ## Refresh timing
+
+Plain-table publishers record `publish` around the complete publication, including
+receipt validation and catalog work. Its `publish_read`, `publish_write` and
+`publish_commit` intervals cover net-change materialization and row location,
+Parquet/deletion-vector writes, and the Delta commit including its synchronous
+hooks, respectively. A phase can have several intervals; sum those with the same
+name, but do not add them to their enclosing `publish` interval. Time not covered
+by these inner intervals remains visible in `publish`. An unchanged receipt has
+no write or commit interval. Each observed interval includes its monotonic start,
+duration and success/failure status.
 
 With `spark.openivm.profile.refresh=true` and synchronous remote backup enabled,
 `SHOW OPENIVM REFRESH PROFILE` includes `state_backup` for the required durable state backup, `after_query_span`

@@ -1,6 +1,9 @@
 package org.openivm.spark.commands
 
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 import java.time.{Instant, LocalDate, ZoneOffset}
@@ -335,12 +338,36 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     val id   = spark.sessionState.sqlParser.parseTableIdentifier("interval_counts")
     val meta = MvCatalog.lookup(spark, id).get
     meta.properties.contains(ClockedCdf.Property) shouldBe true
+    meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe false
+    def proofs = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("interval_counts") && r.stepName == "stored_rows_proof")
+    def coldRestart(): Unit = {
+      val catalog = spark.sharedState.externalCatalog
+      val tables  = catalog.listDatabases().flatMap(db => catalog.listTables(db).map(catalog.getTable(db, _)))
+      ExactTextCdf.forgetProofsForTesting()
+      restartSpark(extraSparkConf)
+      tables.foreach(spark.sessionState.catalog.createTable(_, ignoreIfExists = true, validateLocation = false))
+    }
     def check(): Unit = {
       refreshMv("interval_counts")
       assertMvCorrect("interval_counts", q)
     }
+    coldRestart()
+    val before = proofs
     sql("UPDATE hits SET k='b' WHERE k='a'")
     check()
+    proofs shouldBe before + 1
+    MvCatalog.lookup(spark, id).get.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe true
+    coldRestart()
+    sql("INSERT INTO anchors VALUES ('c',DATE'2026-01-07')")
+    sql("INSERT INTO hits VALUES ('c',DATE'2026-01-06')")
+    check()
+    proofs shouldBe before + 1
+    coldRestart()
+    sql("UPDATE hits SET d=DATE'2026-01-01' WHERE k='b'")
+    check()
+    proofs shouldBe before + 1
     sql("DELETE FROM anchors WHERE k='a'")
     sql("DELETE FROM hits")
     check()
@@ -441,19 +468,44 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
 
   it("keeps duplicate and missing lookup rows when repairing conditional ages") {
     sql("CREATE TABLE findings(id INT, image INT, active BOOLEAN, started DATE) USING DELTA")
-    sql("CREATE TABLE images(k INT, owner STRING) USING DELTA")
+    sql("CREATE TABLE images(k INT, owner STRING, revision INT) USING DELTA")
     sql("INSERT INTO findings VALUES (1,7,true,current_date()-3),(2,8,false,NULL),(3,NULL,true,current_date())")
-    sql("INSERT INTO images VALUES (7,'a'),(7,'a')")
+    sql("INSERT INTO images VALUES (7,'a',1),(7,'a',2),(7,'a',3)")
     val query = """SELECT f.id, f.active, i.owner,
                   | CASE WHEN f.active THEN datediff(current_date(), f.started) END AS age
                   | FROM findings f LEFT JOIN images i ON f.image=i.k""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW finding_age REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val sameDay = Instant.now()
+    EvaluationClock.withFixedClock(sameDay) {
+      sql(s"CREATE MATERIALIZED VIEW finding_age REFRESH POLICY INCREMENTAL STRICT AS $query")
+    }
     def check(): Unit = {
-      refreshMv("finding_age")
+      EvaluationClock.withFixedClock(sameDay)(refreshMv("finding_age"))
       assertMvCorrect("finding_age", atRefreshClock("finding_age", query))
     }
-    sql("INSERT INTO images VALUES (8,'b'),(7,'c')")
+    val name    = "finding_age"
+    val path    = mvDataLocation(name)
+    val version = mvDataVersion(name)
+    val log     = DeltaLog.forTable(spark, new Path(path))
+    val tableId = log.update().metadata.id
+    sql("DELETE FROM images WHERE revision=3")
+    sql("INSERT INTO images VALUES (8,'b',1),(7,'c',1),(7,'c',2)")
     check()
+    mvDataVersion(name) shouldBe version + 1L
+    log.update().metadata.id shouldBe tableId
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1L)
+      .load(path)
+      .select("_change_type", "id", "owner")
+      .collect()
+      .toSeq should contain theSameElementsAs Seq(
+      Row("delete", 1, "a"),
+      Row("delete", 2, null),
+      Row("insert", 1, "c"),
+      Row("insert", 1, "c"),
+      Row("insert", 2, "b")
+    )
     sql("DELETE FROM images WHERE k=7")
     sql("UPDATE findings SET active=true,started=current_date()-2 WHERE id=2")
     check()
@@ -961,7 +1013,25 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
      |FROM detail o JOIN bounds b ON o.ref=b.ref
      |LEFT JOIN support s ON o.subject <=> s.subject""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
-    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    val meta     = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    val schemas  = meta.sourceTables.map(n => n -> spark.table(n).schema).toMap
+    val captured = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, sql(q).queryExecution.analyzed)
+    val source   = meta.sourceTables.head
+    val retained = captured.withInput(source, () => spark.table(source))
+    val clock    = meta.properties(ClockedCdf.Property)
+    val warmOnly = new ExactTextCdf.ClockedWindow(spark, meta, retained, clock, durableGroups = true)
+    val eligible = new ExactTextCdf.ClockedWindow(spark, meta, captured, clock, durableGroups = true)
+    val target   = DeltaLog.forTable(spark, new Path(meta.location)).update()
+    ExactTextCdf.forgetProofsForTesting()
+    warmOnly.warmKnown shouldBe false
+    warmOnly.remember(meta.lastVersion)
+    warmOnly.warmKnown shouldBe true
+    warmOnly.groupedEvidence(target) shouldBe None
+    eligible.known shouldBe true
+    eligible.warmKnown shouldBe false
+    eligible.groupedRecorded(target) shouldBe false
+    ExactTextCdf.forgetProofsForTesting()
+
     def recognized(query: String) = CalendarHistory
       .plan(spark, sql(query).queryExecution.analyzed, meta.sourceTables, java.time.Instant.now())
       .isDefined
@@ -986,7 +1056,13 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     labels.predicate((_, _) => Some("false")) shouldBe Some("false")
     // A new period changes the number of candidates even for unchanged subjects.
     check("INSERT INTO moments VALUES ('a',20200104,TIMESTAMP '2020-01-04',50,1,NULL)")
+    def groupProofs = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof")
+    val beforeCold = groupProofs
+    ExactTextCdf.forgetProofsForTesting()
     check("DELETE FROM moments WHERE day=20200104")
+    groupProofs shouldBe beforeCold
     check("UPDATE timeline_tags SET bonus=51 WHERE category=1")
     check("UPDATE moments SET subject='a' WHERE subject='b'")
     // A replacement can change every input load timestamp. A star in an
@@ -1005,7 +1081,27 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       .toSeq
     daysSince(rewritten) shouldBe Seq("2020-01-03")
     val before = mvDataVersion(mv)
-    checkNextDay(mv, q, "clocked_group_period", days = 370)
+    spark.newSession().sql(s"OPTIMIZE delta.`${mvDataLocation(mv)}` ZORDER BY (subject)").collect()
+    mvDataVersion(mv) should be > before
+    val next        = LocalDate.now(ZoneOffset.UTC).plusDays(370).atStartOfDay(ZoneOffset.UTC).toInstant
+    val beforeClock = groupProofs
+    ExactTextCdf.forgetProofsForTesting()
+    EvaluationClock.withFixedClock(next) { refreshMv(mv) }
+    groupProofs shouldBe beforeClock
+    assertMvCorrect(mv, atInstant(q, next))
     daysSince(before) shouldBe Seq("2020-01-03")
+
+    CommandLocalState.withDmlBypass {
+      sql(s"UPDATE delta.`${mvDataLocation(mv)}` SET value = -1 WHERE subject = 'a'").collect()
+    }
+    acknowledgeTarget(mv)
+    ExactTextCdf.forgetProofsForTesting()
+    sql("UPDATE timeline_tags SET bonus=41 WHERE category=2")
+    val corrupted = mvDataVersion(mv)
+    val refusal = intercept[org.apache.spark.sql.AnalysisException] {
+      EvaluationClock.withFixedClock(next) { refreshMv(mv) }
+    }
+    refusal.getMessage should include("the rows it stores")
+    mvDataVersion(mv) shouldBe corrupted
   }
 }

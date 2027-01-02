@@ -2,6 +2,7 @@ package org.openivm.spark.common
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
+import org.apache.hadoop.security.UserGroupInformation
 import org.apache.spark.sql.{Column, DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaLog, NoMapping, RowId, Snapshot}
@@ -21,8 +22,11 @@ import org.apache.spark.sql.functions.{col, lit, raise_error, when}
 import org.apache.spark.sql.types.{StructField, StructType}
 
 import java.net.URI
+import java.security.PrivilegedAction
 import java.sql.Timestamp
 import java.util.Locale
+import java.util.concurrent.{Callable, ExecutionException, Executors, Future, ThreadFactory}
+import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -203,7 +207,8 @@ object DeltaSourceChanges {
       val skippedCommits: Long = 0L,
       val firstSkipped: Option[(Long, String)] = None,
       skippedChanges: Vector[Change] = Vector.empty,
-      missingSkipBaseline: Boolean = false
+      missingSkipBaseline: Boolean = false,
+      resetFiles: Vector[AddFile] = Vector.empty
   ) {
     val insertOnly: Boolean = overwrites.isEmpty && changes.nonEmpty && changes.forall(_.insertOnly)
     // Only whole-table resets: no change after the last one needs its change rows read.
@@ -320,7 +325,8 @@ object DeltaSourceChanges {
         skippedCommits,
         firstSkipped,
         kept,
-        missingSkipBaseline
+        missingSkipBaseline,
+        resetFiles
       )
       plan -> unread.map(_.version)
     }
@@ -363,9 +369,10 @@ object DeltaSourceChanges {
     private[spark] lazy val agedFeed: Boolean =
       changes.headOption.exists(c => pastRetention(c.version))
 
-    private[spark] def verifyFeedFiles(): Unit = {
+    private[spark] def verifyFeedFiles(includeReset: Boolean = false): Unit = {
       val checks = new FileChecks(log, cdf)
-      changes.foreach(checks.verify)
+      if (includeReset) checks.data(resetFiles)
+      checks.verifyAll(changes)
     }
 
     private[spark] def read(spark: SparkSession, byteExact: Boolean, collected: Boolean = false): DataFrame = {
@@ -708,7 +715,8 @@ object DeltaSourceChanges {
         overwrites += Overwrite(version, operation, previousFiles, removed.size.toLong, added.size.toLong, replacement)
         changes.clear()
         skippedChanges.clear()
-        if (deferChecks) resetFiles = added else if (verify) added.foreach(checks.data)
+        resetFiles = added
+        if (verify && !deferChecks) checks.data(added)
       }
       if (replacements(version)) reset(info.fold("")(operationName), before, replacement = true)
       // A rewrite that changes no rows is maintenance under any operation name, as Fabric's V-Order rewrites are.
@@ -718,11 +726,8 @@ object DeltaSourceChanges {
         val operation = operationName(commit)
         val receipt = entries.collectFirst {
           case m: Metadata
-              if operation == "WRITE" && compatible(current, m, readColumns) &&
-                m.configuration.get("openivm.publication.commit").contains(version.toString) &&
-                Seq("generation", "version", "refreshId").forall { key =>
-                  m.configuration.get("openivm.publication." + key).exists(_.nonEmpty)
-                } =>
+              if operation == "WRITE" && publicationReceipt(m, version) &&
+                compatible(current, m, readColumns) =>
             m.configuration
         }
         val publication = receipt.isDefined
@@ -786,8 +791,8 @@ object DeltaSourceChanges {
     // Keep the full interval above for coverage, classification and evidence.
     val replay = changes.result()
     if (verify && deferChecks) {
-      resetFiles.foreach(checks.data)
-      replay.foreach(checks.verify)
+      checks.data(resetFiles)
+      checks.verifyAll(replay)
     }
     val skippedVersions = skipped.result()
     new Plan(
@@ -808,7 +813,8 @@ object DeltaSourceChanges {
       skippedVersions.size.toLong,
       firstSkipped,
       skippedChanges.result(),
-      missingSkipBaseline
+      missingSkipBaseline,
+      resetFiles
     )
   }
 
@@ -1054,6 +1060,15 @@ object DeltaSourceChanges {
       case _           => Vector.empty[String]
     }
 
+  private def publicationReceipt(m: Metadata, version: Long): Boolean =
+    m.configuration.get("openivm.publication.commit").contains(version.toString) &&
+      Seq("generation", "version", "refreshId").forall { key =>
+        m.configuration.get("openivm.publication." + key).exists(_.nonEmpty)
+      }
+
+  private[common] def publicationTakeover(m: Metadata, version: Long): Boolean =
+    publicationReceipt(m, version) && m.configuration.get("openivm.publication.reason").contains("replace_takeover")
+
   private val ChangeDataFeedProperty = "delta.enableChangeDataFeed"
 
   /** Whether the commit `actions` only turns the change data feed on or off, with any writer protocol upgrade Delta
@@ -1289,10 +1304,11 @@ object DeltaSourceChanges {
         .toVector
       def replacement(actions: Seq[Action]): Boolean =
         actions.exists { case info: CommitInfo => replacesTable(info); case _ => false }
-      def restoresOriginal(version: Long, actions: Seq[Action]): Boolean =
+      // A RESTORE returns the table to the ID it had at the version it restores, whichever table of this log that was.
+      def restores(version: Long, actions: Seq[Action], id: String): Boolean =
         DeltaCommitClassifier.restoredVersion(actions).filter(v => v >= 0L && v < version).exists { v =>
           val restored = StatementSnapshots.at(log, v)
-          restored.version == v && restored.metadata.id == tableId
+          restored.version == v && restored.metadata.id == id
         }
       if (commits.map(_._1) != (start + 1L to end) || !commits.exists(c => replacement(c._2))) false
       else if (commits.forall(_._2.forall { case m: Metadata => m.id == tableId; case _ => true })) true
@@ -1307,7 +1323,7 @@ object DeltaSourceChanges {
                 actions.collect { case m: Metadata => m.id } match {
                   case Seq()                                                => Some(id)
                   case Seq(next) if next == id                              => Some(id)
-                  case Seq(`tableId`) if restoresOriginal(version, actions) => Some(tableId)
+                  case Seq(next) if restores(version, actions, next)        => Some(next)
                   case Seq(next) if next != tableId && replacement(actions) => Some(next)
                   case _                                                    => None
                 }
@@ -1545,31 +1561,50 @@ object DeltaSourceChanges {
       }
     }
 
-  private[spark] def verifyFiles(log: DeltaLog, files: Seq[AddFile]): Unit = {
-    val checks = new FileChecks(log, cdf = false)
-    files.foreach(checks.data)
-  }
+  private[spark] def verifyFiles(log: DeltaLog, files: Seq[AddFile]): Unit =
+    new FileChecks(log, cdf = false).data(files)
+
+  private val FileCheckWidth = 64
+  private lazy val fileCheckPool = Executors.newFixedThreadPool(
+    FileCheckWidth,
+    new ThreadFactory {
+      private val ids = new AtomicInteger()
+      override def newThread(runnable: Runnable): Thread = {
+        val thread = new Thread(runnable, s"openivm-delta-file-check-${ids.incrementAndGet()}")
+        thread.setDaemon(true)
+        thread
+      }
+    }
+  )
 
   private final class FileChecks(log: DeltaLog, cdf: Boolean) {
-    private val conf = log.newDeltaHadoopConf()
-    private val seen = mutable.Set.empty[Path]
+    private val conf      = log.newDeltaHadoopConf()
+    private lazy val user = UserGroupInformation.getCurrentUser
+    private val seen      = mutable.Set.empty[Path]
+    private val pending   = mutable.LinkedHashMap.empty[Path, Future[Unit]]
 
-    def verify(change: Change): Unit = verify(change.added, change.removed, change.cdc)
+    def verify(change: Change): Unit = batch(submit(change.added, change.removed, change.cdc))
+
+    def verifyAll(changes: Seq[Change]): Unit = batch {
+      changes.foreach(change => submit(change.added, change.removed, change.cdc))
+    }
 
     def present(added: Seq[AddFile], removed: Seq[AddFile], cdc: Seq[AddCDCFile]): Boolean =
       try {
-        verify(added, removed, cdc)
+        batch(submit(added, removed, cdc))
         true
       } catch { case _: java.io.FileNotFoundException => false }
 
-    private def verify(added: Seq[AddFile], removed: Seq[AddFile], cdc: Seq[AddCDCFile]): Unit =
+    private def submit(added: Seq[AddFile], removed: Seq[AddFile], cdc: Seq[AddCDCFile]): Unit =
       if (cdf && cdc.nonEmpty) cdc.foreach(f => check(absolute(f.path), Some(f.size)))
       else {
-        added.foreach(data)
-        removed.foreach(data)
+        added.foreach(dataFile)
+        removed.foreach(dataFile)
       }
 
-    def data(file: AddFile): Unit = {
+    def data(files: Seq[AddFile]): Unit = batch(files.foreach(dataFile))
+
+    private def dataFile(file: AddFile): Unit = {
       check(absolute(file.path), Some(file.size))
       Option(file.deletionVector)
         .filter(_.storageType != DeletionVectorDescriptor.INLINE_DV_MARKER)
@@ -1581,10 +1616,46 @@ object DeltaSourceChanges {
       if (path.isAbsolute) path else new Path(log.dataPath, path)
     }
 
-    private def check(path: Path, size: Option[Long]): Unit = if (!seen(path)) {
-      val status = path.getFileSystem(conf).getFileStatus(path)
-      require(status.isFile && size.forall(_ == status.getLen), s"Invalid Delta replay file $path")
-      seen += path
+    private def batch(submit: => Unit): Unit =
+      try {
+        submit
+        awaitChecks()
+      } finally {
+        pending.values.foreach(_.cancel(true))
+        pending.clear()
+      }
+
+    // Consume in replay order, not completion order. Only successful checks survive a failed skipped commit.
+    private def awaitChecks(): Unit = {
+      pending.foreach { case (path, future) =>
+        try future.get()
+        catch { case failure: ExecutionException => throw failure.getCause }
+        seen += path
+      }
+      pending.clear()
+    }
+
+    private def check(resolve: => Path, size: Option[Long]): Unit = {
+      if (Thread.interrupted()) throw new InterruptedException()
+      val path =
+        try resolve
+        catch {
+          case NonFatal(error) =>
+            awaitChecks()
+            throw error
+        }
+      if (!seen(path) && !pending.contains(path)) {
+        val owner = user
+        pending(path) = fileCheckPool.submit(new Callable[Unit] {
+          override def call(): Unit = owner.doAs(new PrivilegedAction[Unit] {
+            override def run(): Unit = {
+              val status = path.getFileSystem(conf).getFileStatus(path)
+              require(status.isFile && size.forall(_ == status.getLen), s"Invalid Delta replay file $path")
+            }
+          })
+        })
+        if (pending.size == FileCheckWidth) awaitChecks()
+      }
     }
   }
 }

@@ -214,6 +214,78 @@ class OpenIvmInsightsCommandsSpec extends AnyFunSpec with Matchers with BeforeAn
       }
     }
 
+    it("scopes concurrent annotations despite an inherited active request and restores it after errors") {
+      val ambient        = s"annotation-ambient-${UUID.randomUUID()}"
+      val ids            = (0 to 1).map(i => s"annotation-scoped-$i-${UUID.randomUUID()}")
+      def target(i: Int) = s"analytics.scoped_annotation_$i"
+      def annotation(i: Int) =
+        s"""OPENIVM INSIGHTS ANNOTATE MATERIALIZED VIEW QUERY HASH
+           |TARGET '${target(i)}' OLD '0123456789abcdef0123456789abcdef'
+           |NEW 'fedcba9876543210fedcba9876543210' POLICY 'rebuild'
+           |DECISION 'rebuild' REASON 'query_hash_changed' FOR REQUEST '${ids(i)}'""".stripMargin
+      val keys = Seq(
+        OpenIvmInsightsContract.RequestIdProperty,
+        OpenIvmInsightsContract.RunIdProperty,
+        OpenIvmInsightsContract.DbtNodeIdProperty
+      )
+      def properties = keys.map(spark.sparkContext.getLocalProperty)
+      OpenIvmInsightsBroker.begin(spark, ambient, "ambient-run", "model.ambient")
+      ids.indices.foreach { i =>
+        spark
+          .sql(
+            s"OPENIVM INSIGHTS BEGIN REQUEST '${ids(i)}' RUN 'scoped-run' NODE 'model.scoped$i' " +
+              s"MATERIALIZATION 'materialized_view' TARGET '${target(i)}' DETACHED"
+          )
+          .collect()
+      }
+      val inherited = properties
+      val pool      = java.util.concurrent.Executors.newFixedThreadPool(2)
+      val barrier   = new java.util.concurrent.CyclicBarrier(2)
+      try {
+        ids.indices
+          .map { i =>
+            pool.submit(new java.util.concurrent.Callable[Unit] {
+              override def call(): Unit = {
+                properties shouldBe inherited
+                barrier.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                intercept[IllegalArgumentException](spark.sql(annotation(i)).collect()).getMessage should include(
+                  OpenIvmInsightsContract.FailureCode.AnnotationContextMismatch
+                )
+                val prefix = s"OPENIVM INSIGHTS FOR REQUEST '${ids(i)}' "
+                spark.sql(prefix + annotation(i)).collect()
+                properties shouldBe inherited
+                intercept[IllegalArgumentException](
+                  spark.sql(prefix + annotation(1 - i)).collect()
+                ).getMessage should include(
+                  OpenIvmInsightsContract.FailureCode.AnnotationContextMismatch
+                )
+                properties shouldBe inherited
+              }
+            })
+          }
+          .foreach(_.get(30, java.util.concurrent.TimeUnit.SECONDS))
+        ids.indices.foreach { i =>
+          val annotations = OpenIvmInsightsBroker
+            .page(spark, ids(i), 0L, 100)
+            .events
+            .filter(_.code == OpenIvmInsightsContract.Code.MvQueryHashDecisionAnnotated)
+          annotations.map(_.materializedView) shouldBe Vector(Some(target(i)))
+          mapper.readTree(annotations.head.detailsJson.get).path("request_id").asText() shouldBe ids(i)
+        }
+        OpenIvmInsightsBroker
+          .page(spark, ambient, 0L, 100)
+          .events
+          .count(_.code == OpenIvmInsightsContract.Code.MvQueryHashDecisionAnnotated) shouldBe 0
+      } finally {
+        pool.shutdownNow()
+        pool.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+        (ids :+ ambient).foreach { id =>
+          OpenIvmInsightsBroker.end(spark, id, succeeded = false)
+          OpenIvmInsightsBroker.release(spark, id)
+        }
+      }
+    }
+
     it("rejects explicit annotations for missing terminal mismatched or conflicting captures") {
       val target    = "analytics.explicit_guard_mv"
       val requestId = s"explicit-guard-${UUID.randomUUID()}"

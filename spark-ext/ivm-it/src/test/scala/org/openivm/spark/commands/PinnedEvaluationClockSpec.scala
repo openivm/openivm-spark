@@ -51,6 +51,50 @@ class PinnedEvaluationClockSpec extends IvmParitySpecBase("pinned-evaluation-clo
     assertMvCorrect("pec_mv", "SELECT k, t FROM pec_events")
   }
 
+  it("pins STRICT publications to the Spark application start until a new application starts") {
+    val query = "SELECT k, DATEDIFF(CURRENT_DATE(), d) AS age, CURRENT_TIMESTAMP() AS at_time FROM pec_app_src"
+    val out   = "pec_app_out"
+    val start = spark.sparkContext.startTime
+    spark.conf.set(pinKey, "application")
+    try {
+      sql("CREATE TABLE pec_app_src (k INT, d DATE) USING DELTA")
+      sql("INSERT INTO pec_app_src VALUES (1,DATE '2026-01-01'),(2,NULL)")
+      sql(
+        s"CREATE MATERIALIZED VIEW pec_app TBLPROPERTIES ('openivm.publish.table'='$out'," +
+          s"'delta.enableChangeDataFeed'='true') REFRESH POLICY INCREMENTAL STRICT AS $query"
+      )
+      val expected = query
+        .replace("CURRENT_TIMESTAMP()", s"timestamp_millis($start)")
+        .replace("CURRENT_DATE()", s"CAST(timestamp_millis($start) AS DATE)")
+      val original = spark.table(out).inputFiles.toSet
+      (1 to 2).foreach { _ =>
+        refreshMv("pec_app")
+        assertMvCorrect(out, expected)
+        spark.table(out).inputFiles.toSet shouldBe original
+      }
+      sql("INSERT INTO pec_app_src VALUES (3,DATE '2026-01-02')")
+      refreshMv("pec_app")
+      assertMvCorrect(out, expected)
+      sql(s"SELECT k,age,at_time,_change_type FROM table_changes('$out',1,3)").createOrReplaceTempView("pec_app_feed")
+      assertMvCorrect("pec_app_feed", s"SELECT *, 'insert' AS _change_type FROM ($expected) WHERE k=3")
+      restartSpark(extraSparkConf + (pinKey -> "application"))
+      val next = EvaluationClock.scoped(spark)(EvaluationClock.instant())
+      next shouldBe Instant.ofEpochMilli(spark.sparkContext.startTime)
+      next.isAfter(Instant.ofEpochMilli(start)) shouldBe true
+    } finally spark.conf.unset(pinKey)
+  }
+
+  it("keeps the application pin two hours after startup but rejects the same explicit instant") {
+    val start              = Instant.ofEpochMilli(spark.sparkContext.startTime)
+    def readPin(): Instant = EvaluationClock.scopedAt(spark, start.plusSeconds(7200))(EvaluationClock.instant())
+    spark.conf.set(pinKey, "application")
+    try {
+      readPin() shouldBe start
+      spark.conf.set(pinKey, start.toString)
+      intercept[IllegalArgumentException](readPin()).getMessage should include(age)
+    } finally spark.conf.unset(pinKey)
+  }
+
   it("rejects forgotten pins at EXPLAIN and CREATE without changing Spark's session clock") {
     val ddl = "CREATE MATERIALIZED VIEW pec_old AS SELECT k FROM pec_source WHERE t <= current_timestamp()"
     sql("CREATE TABLE pec_source (k INT, t TIMESTAMP) USING DELTA")

@@ -44,7 +44,7 @@ final class RefreshProfile private (
     private val spanStartEpochMs: Long,
     private val spanStartNanos: Long,
     private val executionSpan: OpenIvmExecutionSpan
-) {
+) extends org.apache.spark.internal.Logging {
 
   private val stepOrder = new AtomicInteger(0)
   private val buffer    = scala.collection.mutable.ArrayBuffer.empty[RefreshProfileRow]
@@ -136,11 +136,12 @@ final class RefreshProfile private (
 
   /** Time `body` and append a profile row tagged with `stepName` + `detail`.
     * Body is always executed even when the profile is inactive. The inactive
-    * path only measures when Spark-native metrics are enabled.
+    * path also measures proof and publication phases for slow-operation warnings.
     */
   def timeStep[A](stepName: String, detail: String = "")(body: => A): A = {
+    val warnIfSlow = spark != null && (stepName == "stored_rows_proof" || stepName == "state_backup")
     val needsTiming =
-      active || OpenIvmMetrics.enabled || OpenIvmExecutionSpan.needsProfileStepTiming(stepName) ||
+      warnIfSlow || active || OpenIvmMetrics.enabled || OpenIvmExecutionSpan.needsProfileStepTiming(stepName) ||
         OpenIvmInsightsBroker.hasActiveCapture(spark)
     if (!needsTiming && phaseTimeline.isEmpty) return body
     val t0        = System.nanoTime()
@@ -152,6 +153,11 @@ final class RefreshProfile private (
     } finally {
       val elapsedNanos = System.nanoTime() - t0
       val elapsedMs    = elapsedNanos / 1000000L
+      if (warnIfSlow && elapsedMs >= 30000L)
+        logWarning(
+          s"[openivm-perf] refresh_id='$refreshId' view='$viewName' phase='$stepName' " +
+            s"elapsed_ms=$elapsedMs status='${if (succeeded) "success" else "failed"}'"
+        )
       if (active) appendStepInternal(stepName, detail, elapsedMs, succeeded)
       else {
         if (OpenIvmExecutionSpan.needsProfileStepTiming(stepName))
@@ -478,8 +484,8 @@ object RefreshProfile {
   }
 
   /** Construct a profile collector for `viewName` (fully-qualified db.table
-    * form). When the gate is OFF the returned instance is a noop (no buffer
-    * allocation, no measurement) — callers do not need to check the gate.
+    * form). When the gate is OFF it omits profile rows but retains slow proof
+    * and publication warnings — callers do not need to check the gate.
     * With the query log enabled, it still records the refresh evidence.
     */
   def start(spark: SparkSession, viewName: String, mode: Mode): RefreshProfile = {

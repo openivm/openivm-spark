@@ -1,7 +1,12 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBBatchOps, OpenIvmRocksDBRegistry, RocksDBCodec}
+import org.openivm.spark.common.rocksdb.{
+  OpenIvmRocksDBBatchOps,
+  OpenIvmRocksDBConf,
+  OpenIvmRocksDBRegistry,
+  RocksDBCodec
+}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -9,7 +14,12 @@ import org.scalatest.matchers.should.Matchers
 import java.io.File
 import java.util.UUID
 
+class MultiProcessStreamingDependencyCatalogSpec extends StreamingDependencyCatalogSpec {
+  override protected def multiProcess: Boolean = true
+}
+
 class StreamingDependencyCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matchers {
+  protected def multiProcess: Boolean = false
 
   private val warehouse =
     new File(s"target/test-streaming-dependencies-${UUID.randomUUID().toString.take(8)}")
@@ -23,6 +33,7 @@ class StreamingDependencyCatalogSpec extends AnyFunSpec with BeforeAndAfterAll w
       .master("local[1]")
       .appName("StreamingDependencyCatalogSpec")
       .config("spark.sql.warehouse.dir", warehouse.getAbsolutePath)
+      .config(OpenIvmRocksDBConf.MultiProcessKey, multiProcess)
       .config("spark.ui.enabled", "false")
       .getOrCreate()
   }

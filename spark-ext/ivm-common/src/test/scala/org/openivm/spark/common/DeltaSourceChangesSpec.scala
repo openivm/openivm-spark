@@ -1,6 +1,6 @@
 package org.openivm.spark.common
 
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FileStatus, LocalFileSystem, Path}
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
 import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, CommitInfo, Metadata, Protocol, RemoveFile}
@@ -12,6 +12,19 @@ import org.scalatest.matchers.should.Matchers
 import java.io.{File, FileNotFoundException}
 import java.net.URI
 import java.util.UUID
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
+
+object ReplayCheckDisk {
+  @volatile var probe: Path => Unit = (_: Path) => ()
+}
+
+class ReplayCheckDisk extends LocalFileSystem {
+  override def getFileStatus(path: Path): FileStatus = {
+    if (path.getName.startsWith("probe-")) ReplayCheckDisk.probe(path)
+    super.getFileStatus(path)
+  }
+}
 
 class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matchers {
   private var spark: SparkSession = _
@@ -29,6 +42,8 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       .config("spark.databricks.delta.delete.deletionVectors.persistent", "true")
       .config("spark.databricks.delta.merge.optimizeInsertOnlyMerge.enabled", "false")
       .config("spark.ui.enabled", "false")
+      .config("spark.hadoop.fs.file.impl", classOf[ReplayCheckDisk].getName)
+      .config("spark.hadoop.fs.file.impl.disable.cache", "true")
       .getOrCreate()
   }
 
@@ -86,6 +101,75 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
   }
 
   describe("DeltaSourceChanges") {
+    it("checks replay files once in bounded parallel waves and reports the first bad file in order") {
+      val delta = log(create("probes"))
+      val files = Vector.tabulate(128) { i =>
+        val name = s"probe-$i"
+        val path = new Path(delta.dataPath, name)
+        path.getFileSystem(delta.newDeltaHadoopConf()).create(path, false).close()
+        AddFile(name, Map.empty, 0L, 0L, dataChange = true)
+      }
+      val calls  = new AtomicInteger()
+      val active = new AtomicInteger()
+      val peak   = new AtomicInteger()
+      val ready  = new CountDownLatch(64)
+      ReplayCheckDisk.probe = _ => {
+        calls.incrementAndGet()
+        val n = active.incrementAndGet()
+        peak.accumulateAndGet(n, Math.max)
+        ready.countDown()
+        try {
+          ready.await(5, TimeUnit.SECONDS) shouldBe true
+          Thread.sleep(50)
+        } finally active.decrementAndGet()
+      }
+      try {
+        DeltaSourceChanges.verifyFiles(delta, files ++ files)
+        calls.get() shouldBe files.size
+        peak.get() shouldBe 64
+        val wrong   = files.head.copy(size = 1L)
+        val missing = files.last.copy(path = "probe-missing")
+        val later   = new CountDownLatch(1)
+        ReplayCheckDisk.probe = path => {
+          if (path.getName == wrong.path) later.await(5, TimeUnit.SECONDS) shouldBe true
+          else later.countDown()
+        }
+        val error = intercept[IllegalArgumentException](DeltaSourceChanges.verifyFiles(delta, Seq(wrong, missing)))
+        error.getMessage shouldBe s"requirement failed: Invalid Delta replay file ${new Path(delta.dataPath, wrong.path)}"
+        intercept[FileNotFoundException](
+          DeltaSourceChanges.verifyFiles(delta, Seq(missing, wrong))
+        ).getMessage should include(missing.path)
+      } finally ReplayCheckDisk.probe = (_: Path) => ()
+    }
+
+    it("interrupts outstanding replay probes when the caller is interrupted") {
+      val delta   = log(create("interrupted"))
+      val files   = Seq("probe-first", "probe-second").map(name => AddFile(name, Map.empty, 0L, 0L, dataChange = true))
+      val entered = new CountDownLatch(2)
+      val stopped = new CountDownLatch(2)
+      val release = new CountDownLatch(1)
+      val result  = new java.util.concurrent.FutureTask[Unit](() => DeltaSourceChanges.verifyFiles(delta, files))
+      val caller  = new Thread(result)
+      ReplayCheckDisk.probe = _ => {
+        entered.countDown()
+        try release.await()
+        finally stopped.countDown()
+      }
+      try {
+        caller.start()
+        entered.await(5, TimeUnit.SECONDS) shouldBe true
+        caller.interrupt()
+        intercept[java.util.concurrent.ExecutionException](result.get(5, TimeUnit.SECONDS)).getCause shouldBe a[
+          InterruptedException
+        ]
+        stopped.await(5, TimeUnit.SECONDS) shouldBe true
+      } finally {
+        release.countDown()
+        caller.join(5000L)
+        ReplayCheckDisk.probe = (_: Path) => ()
+      }
+    }
+
     it("replays exact partial publications but refuses unstamped or stale-receipt unscoped overwrites") {
       val table = create("publication", cdf = true)
       spark.sql(s"INSERT INTO $table VALUES (1,'a')")

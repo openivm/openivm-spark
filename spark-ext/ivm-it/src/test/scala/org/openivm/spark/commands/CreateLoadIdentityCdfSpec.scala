@@ -7,11 +7,27 @@ import org.openivm.spark.common.{
   DeltaCommitClassifier,
   DeltaTableVersion,
   MvCatalog,
-  MvMetadata
+  MvMetadata,
+  RetainedDeltaRows
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class CreateLoadIdentityCdfSpec extends IvmParitySpecBase("create-load-identity") with CdfMode {
+  it("drops a pending first CREATE without a target, with or without staged input") {
+    Seq(false, true).foreach { staged =>
+      val name     = TableIdentifier(s"cli_pending_$staged")
+      val location = MvCommandHelper.mvLocation(spark, name)
+      val id       = java.util.UUID.randomUUID().toString
+      val path     = java.nio.file.Paths.get(RetainedDeltaRows.statePath(spark, name.table))
+      if (staged) RetainedDeltaRows.append(spark.sql("SELECT 1 AS k"), name.table, "unpublished", 0L, None)
+      CreatePublicationLedger.record(spark, location, id, Some(name -> "v0"))
+      CreatePublicationLedger.pending(spark, name, location, id, "v0") shouldBe true
+      sql(s"DROP MATERIALIZED VIEW IF EXISTS ${name.table}")
+      java.nio.file.Files.notExists(path) shouldBe true
+      CreatePublicationLedger.published(spark, location, id) shouldBe true
+    }
+  }
+
   it("only adopts a hashless backing load for its original declaration") {
     sql("CREATE TABLE cli_source (k INT, v INT) USING DELTA")
     sql("INSERT INTO cli_source VALUES (1, 7), (1, 8)")

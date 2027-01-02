@@ -525,7 +525,13 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   def publish(rows: DataFrame, path: String, filter: String = "true", writers: Int = 1): Unit =
     overwrite(rows.coalesce(writers), path, filter)
 
+  // A writer can run a replaceWhere's input once to check the predicate and again to write it, as Fabric's does.
+  // Both passes read the rows of a slice evaluated once.
   def overwrite(rows: DataFrame, path: String, filter: String): Unit =
+    if (filter.trim.equalsIgnoreCase("true")) replaceWhere(rows, path, filter)
+    else WindowRankOne.withStagedChanges(rows)(replaceWhere(_, path, filter))
+
+  private def replaceWhere(rows: DataFrame, path: String, filter: String): Unit =
     rows.write
       .format("delta")
       .mode("overwrite")

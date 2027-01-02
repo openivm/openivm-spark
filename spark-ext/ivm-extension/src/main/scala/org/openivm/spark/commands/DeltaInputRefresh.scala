@@ -1898,7 +1898,8 @@ private[commands] object DeltaInputRefresh extends Logging {
         val nextMeta =
           if (program.plan.isInstanceOf[ClockWindow.Recompute] && FeatureGate.clockWindowRegionProofEnabled(spark))
             meta.copy(properties =
-              meta.properties ++ ExactTextCdf.clockWindowRows(spark, meta, tableId, after.version, clock)
+              meta.properties ++
+                ExactTextCdf.clockWindowRows(spark, meta, tableId, after.version, clock, program.definition)
             )
           else meta
         result(spark, nextMeta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)

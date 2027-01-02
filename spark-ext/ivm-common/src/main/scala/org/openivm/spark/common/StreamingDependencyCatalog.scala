@@ -136,20 +136,15 @@ object StreamingDependencyCatalog {
 
   def directChildren(spark: SparkSession, parentIdentity: String): Seq[StreamingDependencyTarget] = {
     if (!exists(spark)) return Seq.empty
-    val db     = open(spark)
-    val prefix = childPrefix(parentIdentity)
-    val rows = db.withSession {
-      val iterator = db.prefixScan(ChildrenCf, prefix)
-      try {
-        iterator.map { case (key, _) =>
-          val parts = RocksDBCodec.splitComposite(key, maxParts = 2)
-          if (parts.size != 2 || RocksDBCodec.fromUtf8(parts.head) != parentIdentity)
-            invalid(s"Corrupt streaming dependency key for parent '$parentIdentity'")
-          RocksDBCodec.fromUtf8(parts(1))
-        }.toVector
-      } finally iterator.asInstanceOf[AutoCloseable].close()
+    val db   = open(spark)
+    val rows = Vector.newBuilder[String]
+    db.foreachPrefix(ChildrenCf, childPrefix(parentIdentity)) { (key, _) =>
+      val parts = RocksDBCodec.splitComposite(key, maxParts = 2)
+      if (parts.size != 2 || RocksDBCodec.fromUtf8(parts.head) != parentIdentity)
+        invalid(s"Corrupt streaming dependency key for parent '$parentIdentity'")
+      rows += RocksDBCodec.fromUtf8(parts(1))
     }
-    rows.distinct.sorted.map { childIdentity =>
+    rows.result().distinct.sorted.map { childIdentity =>
       val child = readTarget(db, childIdentity).getOrElse(
         invalid(
           s"Streaming dependency index for '$parentIdentity' references missing child '$childIdentity'"

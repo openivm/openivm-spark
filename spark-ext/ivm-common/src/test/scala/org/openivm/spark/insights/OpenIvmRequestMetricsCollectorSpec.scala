@@ -12,7 +12,7 @@ class OpenIvmRequestMetricsCollectorSpec extends AnyFunSpec with Matchers {
   describe("application-scoped request metrics") {
     it("correlates job properties and deduplicates stage and task retries") {
       val collector = new OpenIvmRequestMetricsCollector
-      collector.begin("metrics-request")
+      collector.begin("metrics-request", "metrics-request")
 
       collector.recordJobStart(1, 100L, Seq(10, 11), properties("other-request"))
       collector.recordJobStart(2, 110L, Seq(20, 21), properties("metrics-request"))
@@ -120,7 +120,7 @@ class OpenIvmRequestMetricsCollectorSpec extends AnyFunSpec with Matchers {
 
     it("leaves unavailable task and accumulator metrics absent") {
       val collector = new OpenIvmRequestMetricsCollector
-      collector.begin("absent")
+      collector.begin("absent", "absent")
       collector.recordJobStart(1, 10L, Seq(1), properties("absent"))
       collector.recordTaskEnd(
         1,
@@ -158,7 +158,7 @@ class OpenIvmRequestMetricsCollectorSpec extends AnyFunSpec with Matchers {
 
     it("bounds stage accumulator inspection and deduplicates exposed accumulator IDs") {
       val collector = new OpenIvmRequestMetricsCollector
-      collector.begin("bounded-accumulators")
+      collector.begin("bounded-accumulators", "bounded-accumulators")
       collector.recordJobStart(1, 10L, Seq(1), properties("bounded-accumulators"))
       val withinBound =
         (0 until 4096).map(index => AccumulatorValue(index.toLong, "number of files read", 1L))
@@ -177,8 +177,8 @@ class OpenIvmRequestMetricsCollectorSpec extends AnyFunSpec with Matchers {
 
     it("isolates concurrent requests and cleans all request ownership") {
       val collector = new OpenIvmRequestMetricsCollector
-      collector.begin("concurrent-a")
-      collector.begin("concurrent-b")
+      collector.begin("concurrent-a", "concurrent-a")
+      collector.begin("concurrent-b", "concurrent-b")
       val executor = Executors.newFixedThreadPool(2)
       try {
         val requests = Seq("concurrent-a" -> 10, "concurrent-b" -> 20).map { case (requestId, base) =>
@@ -245,6 +245,7 @@ class OpenIvmRequestMetricsCollectorSpec extends AnyFunSpec with Matchers {
   private def properties(requestId: String): Properties = {
     val result = new Properties
     result.setProperty(OpenIvmInsightsContract.RequestIdProperty, requestId)
+    result.setProperty(OpenIvmRequestMetricsCollector.GenerationProperty, requestId)
     result
   }
 }

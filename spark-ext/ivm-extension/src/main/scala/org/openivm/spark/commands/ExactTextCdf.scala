@@ -241,16 +241,26 @@ private[commands] object ExactTextCdf {
 
   /** The property in which CREATE and each refresh of a clock-window view record that a version of its table holds the
     * rows its definition gives at the instant its clocked state records, as `<table id>@<version>:<digest>` (#597). The
-    * digest covers the view's table and definition, that state, whose instant only the write that recorded it has, and
-    * the build. While its table still holds that version's rows, a refresh of the same build may rewrite only the
+    * digest covers the view's table and definition, the definitions of the catalog views it reads (#816), that state,
+    * whose instant only the write that recorded it has, and the build. While its table still holds that version's
+    * rows, a refresh of the same build may rewrite only the
     * region its clock's move and its inputs' changes reach; any other refresh compares the whole view.
     */
   val ClockWindowRowsProperty = "_ivm_clock_window_rows_proven_v1"
 
-  private def clockWindowDigest(spark: SparkSession, meta: MvMetadata, id: String, clock: String): Option[String] =
-    MaintenanceBuild.fingerprint(spark).map { build =>
-      MaintenanceBuild.sha256(Seq("clock-window-rows-v1", build, meta.location, id, meta.querySql, clock))
-    }
+  private def clockWindowDigest(
+      spark: SparkSession,
+      meta: MvMetadata,
+      id: String,
+      clock: String,
+      definition: Option[LogicalPlan]
+  ): Option[String] =
+    for {
+      build <- MaintenanceBuild.fingerprint(spark)
+      views <- definition.flatMap(RefreshEvidence.viewDefinitions)
+    } yield MaintenanceBuild.sha256(
+      Seq("clock-window-rows-v2", build, meta.location, id, meta.querySql, views, clock)
+    )
 
   /** The record, for [[ClockWindowRowsProperty]], of a write that left `version` of `meta`'s table `id` with the rows
     * its definition gives at `clock`, the clocked state it records. `None` when this build cannot be identified.
@@ -260,19 +270,26 @@ private[commands] object ExactTextCdf {
       meta: MvMetadata,
       id: String,
       version: Long,
-      clock: String
+      clock: String,
+      definition: Option[LogicalPlan]
   ): Option[(String, String)] =
-    clockWindowDigest(spark, meta, id, clock).map(d => ClockWindowRowsProperty -> s"$id@$version:$d")
+    clockWindowDigest(spark, meta, id, clock, definition).map(d => ClockWindowRowsProperty -> s"$id@$version:$d")
 
   /** The version `meta` records for its clock-window rows, when this build recorded it at the clocked state `meta`
     * holds and `head` of its table still holds that version's rows: no commit since changed rows, but a RESTORE back to
     * rows proven equal, and the schema is the same.
     */
-  def clockWindowProven(spark: SparkSession, meta: MvMetadata, head: Snapshot): Option[Long] =
+  def clockWindowProven(
+      spark: SparkSession,
+      meta: MvMetadata,
+      head: Snapshot,
+      definition: Option[LogicalPlan]
+  ): Option[Long] =
     (meta.properties.get(ClockWindowRowsProperty), meta.properties.get(ClockedCdf.Property)) match {
       case (Some(Proven(id, version, digested)), Some(clock))
           if id == head.metadata.id && meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(id) &&
-            version.toLong <= head.version && clockWindowDigest(spark, meta, id, clock).contains(digested) =>
+            version.toLong <= head.version &&
+            clockWindowDigest(spark, meta, id, clock, definition).contains(digested) =>
         Some(version.toLong).filter { recorded =>
           Try {
             DeltaCommitClassifier.unchangedSuffixStart(head.deltaLog, recorded, head.version).isDefined &&
@@ -282,13 +299,17 @@ private[commands] object ExactTextCdf {
       case _ => None
     }
 
+  val ClockedGroupRowsProperty = "_ivm_clocked_group_rows_proven_v1"
+
   // The same physical input versions can represent different retained bags or different clock ticks.
   final class ClockedWindow(
       spark: SparkSession,
       meta: MvMetadata,
       inputs: CdfCreateSnapshots.Captured,
       clock: String,
-      subscription: Option[String] = None
+      subscription: Option[String] = None,
+      durableGroups: Boolean = false,
+      definition: Option[LogicalPlan] = None
   ) {
     private val key = Key(
       meta.location,
@@ -302,6 +323,52 @@ private[commands] object ExactTextCdf {
     )
     def known: Boolean                = key.build.nonEmpty && verified.contains(key)
     def remember(version: Long): Unit = if (key.build.nonEmpty) record(key.copy(version = version))
+
+    private lazy val groupedSources = inputs.sources.sortBy(_.name)
+
+    def supportsGroupedEvidence: Boolean =
+      durableGroups && subscription.isEmpty && inputs.readsOnlySnapshots && inputs.emptySources.isEmpty &&
+        !inputs.hasLogicalInputs && groupedSources.nonEmpty &&
+        groupedSources.map(_.name) == meta.sourceTables.distinct.sorted && groupedSources.forall(_.tracked)
+
+    def warmKnown: Boolean = !supportsGroupedEvidence && known
+
+    private def groupedDigest(head: Snapshot, version: Long): Option[String] = Try {
+      val conf = spark.sessionState.conf
+      require(
+        supportsGroupedEvidence && key.id == head.metadata.id && !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles
+      )
+      for {
+        build  <- key.build
+        views  <- definition.flatMap(RefreshEvidence.viewDefinitions)
+        target <- SourceHistory.recordTarget(head, version).values.headOption
+        history = SourceHistory.record(spark, inputs)
+        if history.size == groupedSources.size
+      } yield MaintenanceBuild.sha256(
+        Seq(ClockedGroupRowsProperty, build, meta.location, key.id, meta.querySql, views, clock, target) ++
+          groupedSources.flatMap(s =>
+            Seq(
+              s.name,
+              s.dataPath,
+              s.tableId,
+              s.version.toString,
+              s.schema.json,
+              history(SourceHistory.Prefix + s.name)
+            )
+          )
+      )
+    }.toOption.flatten
+
+    def groupedEvidence(head: Snapshot): Option[(String, String)] =
+      groupedDigest(head, head.version).map(d => ClockedGroupRowsProperty -> s"${key.id}@${head.version}:$d")
+
+    def groupedRecorded(head: Snapshot): Boolean =
+      meta.properties.get(ClockedGroupRowsProperty).exists {
+        case Proven(id, version, digest) if id == key.id && version.toLong <= meta.lastVersion =>
+          groupedDigest(head, version.toLong).contains(digest) &&
+          Try(DeltaInputRefresh.provesMaintenance(head.deltaLog, version.toLong, head)).getOrElse(false)
+        case _ => false
+      }
   }
 
   /** The input cut of a refresh of `registered`, whose table is at `head`. A view an earlier build registered without

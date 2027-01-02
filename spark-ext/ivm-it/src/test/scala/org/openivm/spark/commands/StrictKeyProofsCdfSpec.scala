@@ -27,6 +27,9 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
         s"REFRESH POLICY $policy AS $query"
     )
 
+  private def writtenFindings(query: String): Seq[Finding] =
+    TieOrder.findings(spark, sql(query).queryExecution.analyzed)
+
   private def refresh(view: String): Row =
     sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
 
@@ -184,17 +187,21 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
     )
   }
 
-  it("orders a window by a CTE's key at a reference it doesn't inline, and refuses a CTE without one (#371)") {
+  it("orders a window by a non-inlined CTE's key and completes the order when the CTE has no key (#371)") {
     sql("CREATE TABLE skp_c_src (k INT, p STRING, v INT) USING DELTA")
     sql("INSERT INTO skp_c_src VALUES (1, 'x', 1), (1, 'x', 2), (2, 'x', 3), (3, 'y', 4)")
     def ranked(g: String) =
       s"WITH g AS ($g) SELECT g.k, g.p, g.v, ROW_NUMBER() OVER (PARTITION BY g.p ORDER BY g.k) AS rn FROM g"
     // Past the inline limit, the CTE stays a reference, so only its definition's key orders the window.
     TieOrder.withInlineLimit(1) {
-      intercept[AnalysisException](create("skp_c_raw", ranked("SELECT k, p, v FROM skp_c_src"))).getMessage should
-        include("NONDETERMINISTIC_WINDOW_ORDER")
+      val raw   = ranked("SELECT k, p, v FROM skp_c_src")
+      val keyed = ranked("SELECT k, p, MAX(v) AS v FROM skp_c_src GROUP BY k, p")
+      writtenFindings(raw).map(_.code) shouldBe Seq(TieOrder.WindowCode)
+      writtenFindings(keyed) shouldBe empty
+      create("skp_c_raw", raw)
+      assertMvCorrect("skp_c_raw", raw.replace("ORDER BY g.k)", "ORDER BY g.k, STRUCT(*))"))
       maintains(
-        Seq("skp_c_ranked" -> ranked("SELECT k, p, MAX(v) AS v FROM skp_c_src GROUP BY k, p")),
+        Seq("skp_c_ranked" -> keyed),
         Seq(
           "INSERT INTO skp_c_src VALUES (4, 'x', 5), (2, 'y', 6)",
           "UPDATE skp_c_src SET v = 9 WHERE k = 1",
@@ -240,14 +247,14 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
     spark.sql(s"SELECT * FROM $texts WHERE d = 0").count() shouldBe 2
     val tied    = s"SELECT ROW_NUMBER() OVER (ORDER BY d) AS rn, d, s FROM $texts"
     val finding = "NONDETERMINISTIC_WINDOW_ORDER"
-    val created = intercept[AnalysisException](create("skp_f_tied", tied)).getMessage
-    created should include(s"`skp_f_tied` cannot use INCREMENTAL STRICT: $finding")
-    created should include("ORDER BY d, s.")
-    spark.catalog.tableExists("skp_f_tied") shouldBe false
+    val written = writtenFindings(tied)
+    written.map(_.code) shouldBe Seq(finding)
+    written.head.message should include("ORDER BY d, s.")
     val explained =
       sql(s"EXPLAIN CREATE MATERIALIZED VIEW skp_f_tied REFRESH POLICY INCREMENTAL STRICT AS $tied").head()
-    new ObjectMapper().readTree(explained.getAs[String]("explain")).get("eligible").asBoolean() shouldBe false
-    explained.getAs[String]("plan") should include(s"- $finding: ")
+    new ObjectMapper().readTree(explained.getAs[String]("explain")).get("eligible").asBoolean() shouldBe true
+    create("skp_f_tied", tied)
+    assertMvCorrect("skp_f_tied", tied.replace("ORDER BY d)", "ORDER BY d, s)"))
     create("skp_f_full", tied, policy = "FULL")
     intercept[AnalysisException](
       sql("ALTER MATERIALIZED VIEW skp_f_full SET REFRESH POLICY INCREMENTAL STRICT")
@@ -266,18 +273,27 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
     )
   }
 
-  // Whether INCREMENTAL STRICT accepts a view numbering `source`'s rows by their key beside a partitioned window, waited
-  // on from another thread for at most two minutes.
-  private def numberedWithin(view: String, source: String): Boolean = {
-    val query =
-      s"SELECT kind, n, v, ROW_NUMBER() OVER (ORDER BY kind) AS rk, SUM(v) OVER (PARTITION BY n) AS by_n FROM $source"
-    val explained = Await.result(
-      Future(sql(s"EXPLAIN CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").head())(
-        ExecutionContext.global
-      ),
+  private def numbered(source: String): String =
+    s"SELECT kind, n, v, ROW_NUMBER() OVER (ORDER BY kind) AS rk, SUM(v) OVER (PARTITION BY n) AS by_n FROM $source"
+
+  // Both the written key proof and the completed EXPLAIN must finish on wide and deep view definitions.
+  private def assertNumberedWithin(view: String, query: String, expectedFindings: Seq[String] = Nil): Unit = {
+    val (findings, explained) = Await.result(
+      Future {
+        val codes = writtenFindings(query).map(_.code)
+        codes -> sql(s"EXPLAIN CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").head()
+      }(ExecutionContext.global),
       2.minutes
     )
-    new ObjectMapper().readTree(explained.getAs[String]("explain")).get("eligible").asBoolean()
+    findings shouldBe expectedFindings
+    new ObjectMapper().readTree(explained.getAs[String]("explain")).get("eligible").asBoolean() shouldBe true
+  }
+
+  private def assertCompleted(view: String, source: String): Unit = {
+    val query = numbered(source)
+    assertNumberedWithin(view, query, Seq(TieOrder.WindowCode))
+    create(view, query)
+    assertMvCorrect(view, query.replace("ORDER BY kind)", "ORDER BY kind, n, v)"))
   }
 
   // A UNION ALL of 56 one-row aggregates of `source`, one for each `kind`.
@@ -293,7 +309,7 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
       create(s"skp_w_l$level", kinds(source), policy = "FULL")
       s"skp_w_l$level"
     }
-    numberedWithin("skp_w_numbered", top) shouldBe true
+    assertNumberedWithin("skp_w_numbered", numbered(top))
   }
 
   it("proves a UNION ALL's key through ten views that pass it through, in bounded time") {
@@ -304,7 +320,7 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
       create(s"skp_p_l$level", s"SELECT kind, n, v FROM $source", policy = "FULL")
       s"skp_p_l$level"
     }
-    numberedWithin("skp_p_numbered", top) shouldBe true
+    assertNumberedWithin("skp_p_numbered", numbered(top))
   }
 
   it("proves no key through a view's bare name that resolves to another database's keyed view") {
@@ -324,15 +340,10 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
       sql("CREATE TABLE skp_bb.seed (kind INT, n INT, v INT) USING DELTA")
       sql("INSERT INTO skp_bb.seed VALUES (1, 1, 1), (1, 2, 2), (2, 2, 2)")
       create("skp_bb.facts", "SELECT kind, MAX(n) AS n, SUM(v) AS v FROM skp_bb.seed GROUP BY kind", policy = "FULL")
-      val query =
-        s"SELECT kind, n, v, ROW_NUMBER() OVER (ORDER BY kind) AS rk, SUM(v) OVER (PARTITION BY n) AS by_n FROM $top"
       Seq("skp_ba", "skp_bb").foreach { db =>
         withClue(s"USE $db: ") {
           sql(s"USE $db")
-          numberedWithin(s"skp_ba.tied_$db", top) shouldBe false
-          intercept[AnalysisException](create(s"skp_ba.tied_$db", query)).getMessage should include(
-            "NONDETERMINISTIC_WINDOW_ORDER"
-          )
+          assertCompleted(s"skp_ba.tied_$db", top)
         }
       }
     } finally sql("USE default")
@@ -360,15 +371,10 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
           create(s"skp_ja.${label}_m$level", s"SELECT kind, n, v FROM $source", policy = "FULL")
           s"skp_ja.${label}_m$level"
         }
-        val query =
-          s"SELECT kind, n, v, ROW_NUMBER() OVER (ORDER BY kind) AS rk, SUM(v) OVER (PARTITION BY n) AS by_n FROM $top"
         Seq("skp_ja", "skp_jb").foreach { db =>
           withClue(s"$label under USE $db: ") {
             sql(s"USE $db")
-            numberedWithin(s"skp_ja.${label}_tied_$db", top) shouldBe false
-            intercept[AnalysisException](create(s"skp_ja.${label}_tied_$db", query)).getMessage should include(
-              "NONDETERMINISTIC_WINDOW_ORDER"
-            )
+            assertCompleted(s"skp_ja.${label}_tied_$db", top)
           }
         }
       }

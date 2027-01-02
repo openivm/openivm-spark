@@ -130,6 +130,49 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
     }
   }
 
+  it("bounds the merge by an integer inside the SHA-2 key, independently of retained history") {
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map("spark.databricks.delta.stats.collect" -> "true", "spark.sql.retainGroupColumns" -> "false")
+    ) {
+      for ((field, bounded) <- Seq("at" -> true, "CAST(at AS STRING) AS at" -> false)) {
+        val src     = s"apst_hashed_${bounded}_src"
+        val view    = s"apst_hashed_${bounded}_mv"
+        val columns = "at BIGINT, arm STRING, seq BIGINT"
+        for (table <- Seq(src, s"${src}_ledger")) {
+          sql(s"CREATE TABLE $table ($columns) USING DELTA")
+          sql(s"INSERT INTO $table SELECT (id DIV 20) * 1000 + id % 20, 'a', 5 FROM range(4000)").collect()
+        }
+        def body(table: String): String =
+          s"""SELECT id, at, arm, seq, day FROM (
+             |  SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY seq DESC, struct(*)) AS rn FROM (
+             |    SELECT *, sha2(to_json(struct(arm, $field)), 256) AS id FROM (
+             |      SELECT *, CAST(at DIV 1000 AS STRING) AS day FROM $table))) WHERE rn = 1""".stripMargin
+        def append(rows: String): Unit =
+          Seq(src, s"${src}_ledger").foreach(table => sql(s"INSERT INTO $table $rows").collect())
+        def refreshed(): Long = {
+          val read = rowsRead { appendState(refresh(view)) shouldBe "ranked" }
+          assertMvCorrect(view, body(s"${src}_ledger"))
+          read
+        }
+        sql(
+          s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+            s"PARTITIONED BY (day) REFRESH POLICY INCREMENTAL STRICT AS ${body(s"$src $options")}"
+        ).collect()
+
+        // A new day, a later and an earlier delivery of stored rows, one far older than the rest, and no time at all.
+        append("VALUES (200001, 'a', 1), (199003, 'a', 9), (199004, 'a', 1), (7005, 'a', 9), (NULL, 'a', 1)")
+        val read = refreshed()
+        withClue(s"$field read $read rows: ") { (read < 2000L) shouldBe bounded }
+        append("VALUES (NULL, 'a', 2), (-9223372036854775808, 'a', 1), (9223372036854775807, 'a', 1)")
+        refreshed()
+        // More separate days than ranges.
+        append("SELECT id * 2000 + 1, 'a', 20 FROM range(100)")
+        refreshed()
+      }
+    }
+  }
+
   // The latest delivery of each observation, by content hash, over two feeds.
   private def observations(obs: String, del: String, opts: String): String =
     s"""WITH observations AS (

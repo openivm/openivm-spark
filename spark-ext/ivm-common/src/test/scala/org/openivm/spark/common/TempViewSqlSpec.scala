@@ -4,6 +4,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog, TableChange}
 import org.apache.spark.sql.connector.expressions.Transform
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.scalatest.BeforeAndAfterAll
@@ -78,6 +79,30 @@ class TempViewSqlSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
   }
 
   describe("TempViewSql") {
+    it("removes a private name without removing or rebuilding shared cache entries") {
+      val rows      = spark.range(3).toDF("id").cache()
+      val dependent = rows.where("id > 0").cache()
+      def cached(data: DataFrame) =
+        spark.sessionState.executePlan(data.queryExecution.normalized).withCachedData.collectFirst {
+          case relation: InMemoryRelation => relation.cacheBuilder
+        }
+      val held = Seq(rows, dependent).map(data => data -> cached(data).get)
+      rows.createOrReplaceTempView("tvsql_private")
+      try {
+        TempViewSql.dropPrivateView(spark, "tvsql_private") shouldBe true
+        spark.sessionState.catalog.getTempView("tvsql_private") shouldBe None
+        held.count { case (data, _) => cached(data).isEmpty } shouldBe 0
+        held.count { case (data, entry) =>
+          cached(data).exists(current => !(current eq entry))
+        } shouldBe 0
+        assertRows(dependent, spark.sql("SELECT * FROM VALUES (1L), (2L) AS t(id)"))
+      } finally {
+        dependent.unpersist()
+        rows.unpersist()
+        spark.sessionState.catalog.dropTempView("tvsql_private")
+      }
+    }
+
     it("disables Fabric low shuffle during a generated MERGE and restores the session setting") {
       val table = "spark_catalog.tvsql_sch.tvsql_merge"
       val key   = "spark.microsoft.delta.merge.lowShuffle.enabled"

@@ -73,6 +73,7 @@ private[commands] object RefreshCommitEvidence extends Logging {
     val bound = meta.properties.filterNot { case (key, _) =>
       key.startsWith(MvMetadata.CompileCachePrefix) || key == MvMetadata.LastCostModelHintKey ||
       key == RecomputeDiff.ProgramMsProperty || key == RecomputeDiff.RecomputeMsProperty ||
+      key == ExactTextCdf.ClockedGroupRowsProperty ||
       // A refused refresh records its refusal before it takes its commits back out, and a published one its key check:
       // neither changes what a refresh from the state writes.
       key == MvColumnContract.UniqueKeyRefusedProperty || key == MvColumnContract.UniqueKeyCheckedProperty
@@ -487,10 +488,13 @@ private[commands] object RefreshCommitEvidence extends Logging {
     }
     val ordinaryCdf = !meta.properties.contains(DeltaSourcePolicy.Property) &&
       ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf
+    // A refresh recorded each source's history under the table ID it read at its cut. A later replacement on the same
+    // log gives the table another ID, so the witness is rebuilt from the table at the cut.
     def sourceHistory(cut: Map[String, Long]): Map[String, String] =
       cut.iterator.flatMap { case (source, version) =>
         DeltaTableVersion.deltaLogOption(spark, source).iterator.flatMap { log =>
-          SourceHistory.record(source, StatementSnapshots.latest(log), version)
+          val read = Try(StatementSnapshots.at(log, version)).toOption.filter(_.version == version)
+          SourceHistory.record(source, read.getOrElse(StatementSnapshots.latest(log)), version)
         }
       }.toMap
 

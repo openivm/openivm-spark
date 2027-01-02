@@ -4,6 +4,7 @@ import java.time.Instant
 
 import org.apache.spark.sql.SaveMode
 import org.apache.spark.sql.delta.DeltaOperations
+import org.apache.spark.sql.delta.clustering.ClusteringMetadataDomain
 import org.openivm.spark.common.{
   CdfChangeBatch,
   ChangeWatermark,
@@ -17,11 +18,13 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-state") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.ProfileRefreshKey                 -> "true",
-    FeatureGate.StateSyncAsyncEnabledKey          -> "false",
-    FeatureGate.WindowSinglePassReplaceEnabledKey -> "true",
-    FeatureGate.GroupedWindowStateEnabledKey      -> "true",
-    "spark.sql.session.timeZone"                  -> "UTC"
+    FeatureGate.ProfileRefreshKey                             -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey                      -> "false",
+    FeatureGate.WindowSinglePassReplaceEnabledKey             -> "true",
+    FeatureGate.GroupedWindowStateEnabledKey                  -> "true",
+    "spark.sql.session.timeZone"                              -> "UTC",
+    "spark.databricks.delta.allowArbitraryProperties.enabled" -> "true",
+    "spark.sql.parquet.vorder.default"                        -> "false"
   )
 
   private val hash  = "0123456789abcdef0123456789abcdef"
@@ -43,6 +46,69 @@ class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-st
 
   private def steps(view: String, step: String): Int =
     RefreshProfileCatalog.scanAll(spark).count(r => r.viewName.split('.').last == view && r.stepName == step)
+
+  it("publishes a partitioned aggregate and its declared Delta properties in the first commit") {
+    sql("CREATE TABLE pss_layout_src (region STRING, day INT, v INT) USING DELTA")
+    sql("INSERT INTO pss_layout_src VALUES ('west',1,4),('west',1,5),(NULL,2,6)")
+    val body = "SELECT region,day,SUM(v) AS total FROM pss_layout_src GROUP BY region,day"
+    sql(
+      "CREATE MATERIALIZED VIEW pss_layout_mv TBLPROPERTIES ('openivm.publish.table'='pss_layout_out'," +
+        "'openivm.publish.replace'='true','delta.enableChangeDataFeed'='true','delta.checkpointInterval'='17') " +
+        s"PARTITIONED BY (day,region) REFRESH POLICY INCREMENTAL STRICT AS $body"
+    )
+    val log   = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_layout_out").get
+    val first = log.update()
+    first.version shouldBe 0L
+    first.metadata.partitionColumns shouldBe Seq("day", "region")
+    first.metadata.configuration("delta.enableChangeDataFeed") shouldBe "true"
+    first.metadata.configuration("delta.checkpointInterval") shouldBe "17"
+    first.metadata.configuration should not contain key(PublishedTable.Table)
+    assertMvCorrect("pss_layout_out", body)
+    sql("INSERT INTO pss_layout_src VALUES ('west',1,7),('east',2,8)")
+    refreshMv("pss_layout_mv")
+    val next = log.update()
+    next.metadata.id shouldBe first.metadata.id
+    next.version shouldBe 1L
+    assertMvCorrect("pss_layout_out", body)
+  }
+
+  it("sets public clustering columns in declaration order without changing an existing table's layout") {
+    sql("CREATE TABLE pss_cluster_src (k INT, v STRING) USING DELTA")
+    sql("INSERT INTO pss_cluster_src VALUES (1,'a'),(1,'a'),(2,NULL)")
+    val body = "SELECT DISTINCT k,v FROM pss_cluster_src"
+    def publish(view: String, table: String, layout: String = "CLUSTER BY (v,k)", options: String = ""): Unit =
+      sql(
+        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('openivm.publish.table'='$table'," +
+          s"'openivm.publish.replace'='true','delta.checkpointInterval'='17','delta.parquet.vorder.enabled'='true'$options) $layout AS $body"
+      )
+    publish("pss_cluster_mv", "pss_cluster_out")
+    val log   = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_cluster_out").get
+    val first = log.update()
+    first.version shouldBe 0L
+    first.metadata.configuration("delta.parquet.vorder.enabled") shouldBe "true"
+    ClusteringMetadataDomain.fromSnapshot(first).get.clusteringColumns shouldBe Seq(Seq("v"), Seq("k"))
+    sql("INSERT INTO pss_cluster_src VALUES (3,'c')")
+    refreshMv("pss_cluster_mv")
+    log.update().metadata.id shouldBe first.metadata.id
+    assertMvCorrect("pss_cluster_out", body)
+    publish("pss_custom_mv", "pss_custom", "PARTITIONED BY (v)", ",'openivm.publish.clusterBy'='k, v'")
+    val custom = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_custom").get.update()
+    custom.metadata.partitionColumns shouldBe empty
+    ClusteringMetadataDomain.fromSnapshot(custom).get.clusteringColumns shouldBe Seq(Seq("k"), Seq("v"))
+    assertMvCorrect("pss_custom", body)
+    spark.sql(
+      "CREATE TABLE pss_existing (v STRING, k INT) USING DELTA PARTITIONED BY (v) " +
+        "TBLPROPERTIES ('delta.checkpointInterval'='7','delta.enableChangeDataFeed'='true','delta.enableDeletionVectors'='true')"
+    )
+    sql("INSERT INTO pss_existing VALUES ('old',1),(NULL,2)")
+    publish("pss_existing_mv", "pss_existing", options = ",'delta.enableChangeDataFeed'='false'")
+    val existing = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_existing").get.update()
+    existing.metadata.partitionColumns shouldBe Seq("v")
+    existing.metadata.configuration("delta.checkpointInterval") shouldBe "17"
+    existing.metadata.configuration("delta.parquet.vorder.enabled") shouldBe "true"
+    existing.metadata.configuration("delta.enableChangeDataFeed") shouldBe "false"
+    assertMvCorrect("pss_existing", body)
+  }
 
   it("keeps every state kind incremental across receipt-only, insert, mutation and new-generation publications") {
     sql("CREATE TABLE pss_input (k STRING, a INT, b INT, v BIGINT) USING DELTA")

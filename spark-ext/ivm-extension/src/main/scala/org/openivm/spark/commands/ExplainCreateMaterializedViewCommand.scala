@@ -49,7 +49,9 @@ case class ExplainCreateMaterializedViewCommand(
     sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Nil,
     properties: Map[String, String] = Map.empty,
     inputDefaults: Boolean = true,
-    validationOnly: Boolean = false
+    validationOnly: Boolean = false,
+    completedOrders: Seq[String] = Nil,
+    partitionColumns: Seq[String] = Nil
 ) extends LeafRunnableCommand {
 
   override val output: Seq[Attribute] = {
@@ -69,6 +71,26 @@ case class ExplainCreateMaterializedViewCommand(
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
+    if (
+      refreshPolicy != RefreshPolicy.IncrementalStrict || !queryText.toUpperCase(java.util.Locale.ROOT).contains("OVER")
+    )
+      return preparedStatement(spark)
+    val planned = CreateMaterializedViewCommand(
+      name,
+      spark.sessionState.sqlParser.parsePlan(queryText),
+      properties,
+      ifNotExists = false,
+      provider = None,
+      originalQueryText = queryText,
+      refreshPolicy = refreshPolicy
+    ).withCompletedWindowOrder(spark)
+    copy(queryText = planned.originalQueryText, completedOrders = planned.windowOrder.toSeq.flatMap(_.orders))
+      .preparedStatement(spark, pinned = planned.windowOrder.nonEmpty)
+  }
+
+  private def preparedStatement(spark: SparkSession, pinned: Boolean = false): Seq[Row] = {
+    def next(command: ExplainCreateMaterializedViewCommand): Seq[Row] =
+      if (pinned) command.preparedStatement(spark, pinned = true) else command.run(spark)
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
     // So does an output named as a column of a change data feed, and an invalid lookup or probe limit.
     PublicOutputNames.requireNoChangeFeedOutputs(spark, MvCommandHelper.sqlIdent(name), queryText)
@@ -84,11 +106,11 @@ case class ExplainCreateMaterializedViewCommand(
           case error: DeltaInputs.SkipPlanRequired => throw error
           case scala.util.control.NonFatal(_)      => Nil
         }.get
-      if (declared.nonEmpty) return copy(sourceOptions = declared).run(spark)
+      if (declared.nonEmpty) return next(copy(sourceOptions = declared))
     }
     // As CREATE does, keep the usual path for exact pins that relation-local inputs cannot serve.
     if (DeltaInputs.pinsKeepUsualPath(spark, name, queryText, refreshPolicy, sourceOptions, properties))
-      return copy(sourceOptions = Nil, inputDefaults = false).run(spark)
+      return next(copy(sourceOptions = Nil, inputDefaults = false))
     if (validationOnly)
       ExplainCreateMaterializedViewCommand.logger.warn(
         s"[openivm] validated only: no table created view='${MvCommandHelper.metaName(name)}'"
@@ -125,7 +147,7 @@ case class ExplainCreateMaterializedViewCommand(
         result.analyzed.output.map(a => a.name -> a.dataType),
         result.publicOutputs
       )
-      val tieMemo  = new UniqueKeys.Memo(declaredKey)
+      val tieMemo  = new UniqueKeys.Memo(declaredKey, storedMapOrder = refreshPolicy == RefreshPolicy.IncrementalStrict)
       val windowed = classification.refreshType == RefreshTypeCode.ClockWindowRecompute
       val determinism = Incrementalization
         .determinism(spark, result.analyzed, MvDeterminism.varyingExpressions(result.frozen), tieMemo)
@@ -248,8 +270,20 @@ case class ExplainCreateMaterializedViewCommand(
             result.sourceTables,
             result.sourceSchemas
           )
+      val sourceFreeClock =
+        if (
+          refreshPolicy == RefreshPolicy.IncrementalStrict && result.sourceTables.isEmpty && result.clocked &&
+          !PublishedChanges.supportsNewExactSlice(
+            spark,
+            result.analyzed.schema,
+            partitionColumns.nonEmpty,
+            clusterColumns.nonEmpty,
+            properties
+          )
+        ) Seq(PublishedChanges.SourceFreeClockRefusal)
+        else Nil
       val listed = Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows ++
-        untracedWindows ++ untracedGroups
+        untracedWindows ++ untracedGroups ++ sourceFreeClock
       val maintained = refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict
       // As CREATE does, a refused definition that reads the clock also says why CLOCK_WINDOW_RECOMPUTE cannot bound it.
       val rejectedInput = classification.reason == MvDryCompile.NoSignedInputPlanReason
@@ -325,6 +359,9 @@ case class ExplainCreateMaterializedViewCommand(
                .limit
              s""""any_rows_limit":{"semantics":"any_rows","limit":$limit,"held_rows":null,"deficit":null,"refill_rows_read":null},"""
            } else "") +
+          (if (completedOrders.isEmpty) ""
+           else
+             s""""completed_window_orders":${ExplainCreateMaterializedViewCommand.jsonStrArray(completedOrders)},""") +
           s""""policy":${ExplainCreateMaterializedViewCommand.jsonStr(refreshPolicy.sql)},""" +
           s""""eligible":$eligible,""" +
           s""""tie_dependent":$tieDependent,""" +
@@ -376,7 +413,8 @@ case class ExplainCreateMaterializedViewCommand(
           durationMs = (System.nanoTime() - startedAt) / 1000000L,
           failed = false
         )
-      val plan = Incrementalization.explainText(blockers, warnings)
+      val plan = Incrementalization.explainText(blockers, warnings) +
+        completedOrders.map(key => s"\nCompleted window ORDER BY with: $key").mkString
       if (validationOnly) Seq(Row(json, plan, "validated only: no table created"))
       else Seq(Row(json, plan))
     } catch {

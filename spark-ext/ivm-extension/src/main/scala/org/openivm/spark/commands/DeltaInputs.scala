@@ -955,6 +955,7 @@ private[commands] object DeltaInputs extends Logging {
         throw new NoInputPlan
       }
 
+  private val RawCopyProof  = "openivm_accepted_bytes_v1:"
   private val WinnerDecoder = "latest_distinct_cdf_decoder"
   private val RawWinner     = "bytes_v1"
   // A snapshot input whose appends its view takes as a feed. An engine that reads snapshot inputs only for views that
@@ -1007,7 +1008,8 @@ private[commands] object DeltaInputs extends Logging {
       pruned: Option[Long] = None,
       raisedFrom: Option[(Long, Long)] = None,
       since: Option[Long] = None,
-      held: Boolean = false
+      held: Boolean = false,
+      rawCopy: Boolean = false
   ) {
     val name: String = source.name
     require(
@@ -1031,10 +1033,17 @@ private[commands] object DeltaInputs extends Logging {
       )
     )
     def identity: String = sha256Utf8(s"$signature:$baseline")
+    def needsRawCopy: Boolean =
+      rule.policy.mode == "cdf" && WindowPartitionKeys.containsText(rule.projection.get.schema(source.schema))
+    def newCopy: Point = copy(rawCopy = needsRawCopy)
+    // Earlier writers already appended raw text under the unversioned proof. Its prefix cannot select a decoder.
+    def rawAppends: Boolean =
+      rawWinner || (rule.policy.mode == "cdf" && WindowPartitionKeys.containsText(source.schema))
     def proof(view: String): String =
       if (held) "openivm_view_v1:" + sha256Utf8(s"$view:$identity:${source.version}:${since.get}")
       else if (snapshot)
         "openivm_snapshot_v1:" + sha256Utf8(s"$view:$identity:${source.version}:${compensation.fold("")(_.key)}")
+      else if (rawCopy) RawCopyProof + sha256Utf8(s"$RawCopyProof$view:$identity:${source.version}:${head.get.digest}")
       else "openivm_accepted_v1:" + sha256Utf8(s"$view:$identity:${source.version}:${head.get.digest}")
 
     // Bind the decoder to this cut, not merely the table. Keep the segment identity so a
@@ -1112,7 +1121,7 @@ private[commands] object DeltaInputs extends Logging {
         require(replay.overwrites.isEmpty, "Retained input baseline predates the last reset")
         if (replay.accepted.isEmpty) seed
         else {
-          val changes = replay.read(spark, byteExact = rawWinner, collected = replay.agedFeed)
+          val changes = replay.read(spark, byteExact = rawAppends, collected = replay.agedFeed)
           seed.unionByName(projection.select(acceptedInserts(changes)))
         }
       }
@@ -1473,10 +1482,12 @@ private[commands] object DeltaInputs extends Logging {
       snapshot = snapshot,
       since = since,
       held = held,
+      rawCopy = state.nonEmpty && node.path("retained_scan").asText().startsWith(RawCopyProof),
       compensation = if (snapshot) SkippedCompensation.recorded(node) else None,
       pruned =
         Some(node.path("compensation_floor_micros")).filter(_ => snapshot).filter(_.isIntegralNumber).map(_.asLong())
     )
+    if (result.rawCopy) require(result.needsRawCopy, "Incompatible retained CDF decoder")
     val marked = node.has(WinnerDecoder)
     if (marked)
       require(raw && node.path(WinnerDecoder).asText() == RawWinner, "Incompatible latest-distinct CDF decoder")
@@ -1648,7 +1659,8 @@ private[commands] object DeltaInputs extends Logging {
         val base = Point(source, rule.copy(projection = frozen), source.version, None)
         if (rule.policy.skip) {
           beforeCapture()
-          base.retain(view, CdfCreateSnapshots.readSnapshot(spark, source), source.version)
+          val seed = if (decoded.contains(source.name)) base else base.newCopy
+          seed.retain(view, CdfCreateSnapshots.readSnapshot(spark, source), source.version)
         } else base
       }
     }
@@ -1733,7 +1745,7 @@ private[commands] object DeltaInputs extends Logging {
         base.migrated(spark, meta.location, projection.select(rows(name))).copy(pruned = pruned)
       } else {
         val kept = projection.copy(floor = projection.floor.map(_.copy(raised = true, counted = None)))
-        base.copy(rule = rules(name).copy(projection = Some(kept))).retain(view, rows(name), source.version)
+        base.copy(rule = rules(name).copy(projection = Some(kept))).newCopy.retain(view, rows(name), source.version)
       }
       val entry = p.entry(view, prior.versions(name), None, fed = kind == FedSnapshot)
       if (name == receipt.get("input").asText()) entry.set[JsonNode]("accepted_schema_change", receipt)
@@ -1760,7 +1772,7 @@ private[commands] object DeltaInputs extends Logging {
     val state = json.createObjectNode()
     state.put("definition", scope.digest)
     state.putNull("previous_clock_micros")
-    val entry = point.retain(view, rows, source.version).entry(view, start, None)
+    val entry = point.newCopy.retain(view, rows, source.version).entry(view, start, None)
     entry.set[JsonNode]("accepted_schema_change", receipt)
     state.putArray("sources").add(entry)
     cutJson.writeValueAsString(state)
@@ -1992,7 +2004,7 @@ private[commands] object DeltaInputs extends Logging {
           require(plan.overwrites.isEmpty, "Cannot reconstruct a raised copy across a reset")
           plan.accepted.lastOption.map { interval =>
             require(interval._2 == expect.version, "Accepted interval differs from the raised copy")
-            acceptedInserts(plan.read(spark, byteExact = p.rawWinner, collected = plan.agedFeed))
+            acceptedInserts(plan.read(spark, byteExact = p.rawAppends, collected = plan.agedFeed))
           }
         }
       val rebuilt = old
@@ -2149,18 +2161,24 @@ private[commands] object DeltaInputs extends Logging {
       require(from.version <= to.version, s"Delta input $name moved backwards")
       if (from.version < to.version) {
         val ambiguous = Vector.newBuilder[Long]
-        def plan(mode: String) = DeltaSourceChanges.plan(
-          log,
-          from.tableId,
-          from.version,
-          to.version,
-          mode,
-          skip = true,
-          managed = rule.managed,
-          readColumns = rule.read,
-          allowMissingSkipBaseline = resume && mode == rule.policy.mode,
-          reviewAmbiguous = version => { ambiguous += version; () }
-        )
+        def plan(mode: String) = {
+          val actions = DeltaSourceChanges.plan(
+            log,
+            from.tableId,
+            from.version,
+            to.version,
+            mode,
+            skip = true,
+            managed = rule.managed,
+            readColumns = rule.read,
+            verify = false,
+            allowMissingSkipBaseline = resume && mode == rule.policy.mode,
+            reviewAmbiguous = version => { ambiguous += version; () }
+          )
+          // Only a reset reads rows here: its last seed and the accepted tail, never earlier appends.
+          if (actions.overwrites.nonEmpty) actions.verifyFeedFiles(includeReset = true)
+          actions
+        }
         val (change, feedGap) = skipGapPlan(log, rule.policy.mode, view, name)(plan)
         val unproved          = ambiguous.result()
         // Only normal collection or a re-cut may consume this interval; the log proof here only reviews resets.
@@ -3111,16 +3129,18 @@ private[commands] object DeltaInputs extends Logging {
                   verify = verify,
                   allowMissingSkipBaseline = resume
                 )
-              checked.getOrElse(
-                b.baseTable, {
-                  if (!sampleFull) inspect(verify = true)
-                  else {
-                    val actions = inspect(verify = false)
-                    if (actions.overwrites.isEmpty && (actions.accepted.isEmpty || actions.insertOnly)) actions
-                    else inspect(verify = true)
-                  }
-                }
-              )
+              def needsFiles(actions: DeltaSourceChanges.Plan): Boolean =
+                actions.overwrites.nonEmpty || (actions.accepted.nonEmpty && !actions.insertOnly) || !sampleFull
+              checked.get(b.baseTable) match {
+                case Some(actions) =>
+                  // The reset review already verified a reset, but not an ordinary interval.
+                  if (actions.overwrites.isEmpty && needsFiles(actions)) actions.verifyFeedFiles()
+                  actions
+                case None if !sampleFull => inspect(verify = true)
+                case None =>
+                  val actions = inspect(verify = false)
+                  if (needsFiles(actions)) inspect(verify = true) else actions
+              }
             } catch {
               // Never read across it: commits made while the feed was off have no change data.
               case change: DeltaSourceChanges.ReadContractChange
@@ -3304,11 +3324,8 @@ private[commands] object DeltaInputs extends Logging {
             (appended(name, change) && !(old(name).snapshot && recomputes) &&
               (old(name).rule.policy.skip || !replaced(name))) =>
         val p = old(name)
-        // Owner probes use the raw images transiently; their payloads come from the pinned snapshot.
-        val raw = plan.byteExactOwnerProbes && !p.rule.policy.skip && p.rule.policy.mode == "cdf" &&
-          WindowPartitionKeys.containsText(p.source.schema)
-        // A snapshot input's appends must read as its snapshot does: as their files hold them.
-        val byteExact = raw || p.rawWinner || exactText || p.snapshot
+        // A retained copy must use the same decoder as Point.accepted when replaying its history.
+        val byteExact = p.rawAppends || exactText || p.snapshot
         try {
           val rows = MvProjectionSource.project(
             change.read(spark, byteExact = byteExact, collected = aged(name)),

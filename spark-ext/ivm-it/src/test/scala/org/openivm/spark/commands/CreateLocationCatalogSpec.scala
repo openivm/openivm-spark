@@ -4,11 +4,13 @@ import java.util.{Collections, Map => JMap, Set => JSet}
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.NoSuchTableException
 import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCapability, TableCatalog}
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 object CreateLocationClaim {
+  var beforeLoad: Option[() => Unit]           = None
   var properties: Option[JMap[String, String]] = None
   var rootNamespace: Boolean                   = false
 }
@@ -33,14 +35,15 @@ class CreateLocationClaimCatalog extends DeltaInputAliasCatalog {
   }
 
   override def loadTable(id: Identifier): Table =
-    if ((id.namespace().toSeq == Seq("n5_claims") || CreateLocationClaim.rootNamespace) && id.name() == "foreign")
+    if ((id.namespace().toSeq == Seq("n5_claims") || CreateLocationClaim.rootNamespace) && id.name() == "foreign") {
+      CreateLocationClaim.beforeLoad.foreach(_())
       new Table {
         override def name(): String                        = "foreign"
         override def schema(): StructType                  = new StructType()
         override def capabilities(): JSet[TableCapability] = Collections.emptySet[TableCapability]()
         override def properties(): JMap[String, String]    = CreateLocationClaim.properties.get
       }
-    else super.loadTable(id)
+    } else super.loadTable(id)
 }
 
 class CreateLocationCatalogSpec extends IvmParitySpecBase("create-location-catalog") with CdfMode {
@@ -70,6 +73,25 @@ class CreateLocationCatalogSpec extends IvmParitySpecBase("create-location-catal
       )
       unclaimed shouldBe true
     } finally CreateLocationClaim.properties = None
+  }
+
+  it("rechecks a table dropped during ownership discovery but propagates a still-listed lookup failure") {
+    sql("CREATE DATABASE IF NOT EXISTS n5_claims").collect()
+    val entry = Some(Collections.singletonMap(TableCatalog.PROP_LOCATION, location))
+    try {
+      CreateLocationClaim.properties = entry
+      CreateLocationClaim.beforeLoad = Some(() => throw new NoSuchTableException("n5_claims", "foreign"))
+      intercept[NoSuchTableException](unclaimed)
+      CreateLocationClaim.beforeLoad = Some(() => {
+        CreateLocationClaim.properties = None
+        throw new NoSuchTableException("n5_claims", "foreign")
+      })
+      unclaimed shouldBe true
+      CreateLocationClaim.properties shouldBe None
+    } finally {
+      CreateLocationClaim.beforeLoad = None
+      CreateLocationClaim.properties = None
+    }
   }
 
   it("refuses an inventory entry whose location cannot be established") {

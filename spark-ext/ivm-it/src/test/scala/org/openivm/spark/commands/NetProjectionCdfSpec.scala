@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.catalyst.expressions.ExpressionSet
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -218,6 +219,44 @@ class NetProjectionTerminalCdfSpec extends IvmParitySpecBase("terminal-projectio
     large.select("id").distinct().count() shouldBe 1000L
   }
 
+  it("stages an unpacked net once and retains the complete signed bag beyond the local budget") {
+    val raw = sql("""SELECT IF(id % 10 = 0, NULL, id % 10) id, 'insert' _change_type FROM range(1000)
+                    |UNION ALL
+                    |SELECT IF(id % 10 = 0, NULL, id % 10), 'delete' FROM range(200)
+                    |UNION ALL SELECT 99, 'delete' FROM range(3)
+                    |UNION ALL SELECT 100, 'insert' FROM range(3)
+                    |UNION ALL SELECT 100, 'delete' FROM range(3)""".stripMargin)
+    val expected = raw.where("id IS NULL OR id <> 100")
+    val visited  = spark.sparkContext.longAccumulator("net-probe-input-rows")
+    val counted = raw.queryExecution.toRdd.map { row =>
+      visited.add(1L)
+      row.copy()
+    }
+    val feed    = org.apache.spark.sql.openivm.StreamingDatasetAccess.fromInternalRows(spark, counted, raw.schema)
+    val held    = spark.sparkContext.getPersistentRDDs.keySet
+    val staging = new AgedCdf
+    try {
+      val rows = ClockedCdf.probeImages(feed, Seq("id"), RefreshProfile.NoOp, Some(staging))
+      rows.queryExecution.analyzed
+        .isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.LocalRelation] shouldBe false
+      visited.value shouldBe 1209L
+      rows.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(rows).count() shouldBe 0L
+      rows.count() shouldBe 1203L
+      visited.value shouldBe 1209L
+      val empty = ClockedCdf.probeImages(
+        raw.where("id < 0"),
+        Seq("id"),
+        RefreshProfile.NoOp,
+        Some(staging)
+      )
+      empty.queryExecution.analyzed
+        .isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.LocalRelation] shouldBe true
+      empty.count() shouldBe 0L
+    } finally staging.release()
+    spark.sparkContext.getPersistentRDDs.keySet shouldBe held
+  }
+
   it("avoids a shuffle only for bounded changes and counts every occurrence of a feed") {
     sql("CREATE TABLE parcels(id INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     sql("INSERT INTO parcels VALUES (1),(1),(2),(NULL)")
@@ -307,5 +346,24 @@ class NetProjectionTerminalCdfSpec extends IvmParitySpecBase("terminal-projectio
     refreshMv("counts")
     folds shouldBe before
     assertMvCorrect("counts", child)
+  }
+
+  it("plans the changes of many renamed text columns without multiplying their constraints") {
+    def constraints(n: Int): Int = {
+      val texts = (0 until n).map(i => s"c$i")
+      val rows = spark
+        .range(1)
+        .selectExpr(("'insert' AS _change_type" +: texts.map(c => s"CAST(id AS STRING) AS $c")) :+ "id AS k": _*)
+        .localCheckpoint()
+      val renamed = NetProjection
+        .withoutCancelledImages(rows, "k" +: texts)
+        .selectExpr(("k" +: texts).map(c => s"$c AS new_$c"): _*)
+      // What a node derives before it drops the constraints on columns it does not return.
+      renamed.queryExecution.optimizedPlan.collect { case node =>
+        node.getClass.getMethod("validConstraints").invoke(node).asInstanceOf[ExpressionSet].size
+      }.sum
+    }
+    val (few, many) = (constraints(6), constraints(12))
+    withClue(s"$few constraints for 6 columns, $many for 12: ")(many should be < few * 4)
   }
 }

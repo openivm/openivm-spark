@@ -7,7 +7,7 @@ import java.util.UUID
 import org.apache.hadoop.fs.{Path => HadoopPath}
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{CreatePublicationLedger, DeltaTableVersion, MvCatalog}
+import org.openivm.spark.common.{CreatePublicationLedger, DeltaTableVersion, FeatureGate, MvCatalog, RetainedDeltaRows}
 import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
 import scala.jdk.CollectionConverters._
@@ -35,7 +35,9 @@ private[commands] object ColdCreateProof {
     val root   = Paths.get(args(0))
     val phase  = args(1)
     val synced = phase.startsWith("synced")
-    val spark  = start(root, 0, if (synced) Some(!phase.endsWith("v2")) else None)
+    val spark =
+      if (phase.startsWith("ledger")) RetypeStopRestart.start(root, 0, localState = true)
+      else start(root, 0, if (synced) Some(!phase.endsWith("v2")) else None)
     spark
       .sql(
         s"CREATE TABLE ${source(root)} (v INT, ok BOOLEAN) USING DELTA " +
@@ -43,6 +45,7 @@ private[commands] object ColdCreateProof {
       )
       .collect()
     spark.sql(s"INSERT INTO ${source(root)} VALUES (7,true),(7,true),(8,false)").collect()
+    if (phase.startsWith("ledger")) spark.sql(s"INSERT INTO ${source(root)} VALUES (NULL,true)").collect()
     val required =
       if (phase.contains("constrained")) s""", '${MvColumnContract.Property}'='["v"]'""" else ""
     val publication =
@@ -54,14 +57,24 @@ private[commands] object ColdCreateProof {
           s"'openivm.publish.takeover'='${target.metadata.id}@${target.version}'"
       }
     val ddl = declaration(root, args(2).toBoolean, required + publication)
-    if (synced) Files.write(root.resolve("ddl"), ddl.getBytes(UTF_8))
+    Files.write(root.resolve("ddl"), ddl.getBytes(UTF_8))
     val location = MvCommandHelper.mvLocation(spark, spark.sessionState.sqlParser.parseTableIdentifier(view))
-    val path     = new HadoopPath(location, CreateProofPublication.finalName)
-    val fs       = path.getFileSystem(spark.sessionState.newHadoopConf()).asInstanceOf[CreateProofPublicationLocalFs]
-    val fault    = new CreateProofPublication.Fault(fs.pathToFile(path).toPath.toAbsolutePath.normalize())
+    if (phase.startsWith("ledger")) {
+      CommandConcurrencyInjection.withAfterCreatePublicationRecord { (name, data, id) =>
+        val target = DeltaTableVersion.requireSnapshot(spark, data)
+        require(target.metadata.id == id && target.version == 0L)
+        require(CreatePublicationLedger.published(spark, data, id) && MvCatalog.lookupStored(spark, name).isEmpty)
+        Files.write(root.resolve("barrier"), Seq(data, id).asJava, UTF_8)
+        Runtime.getRuntime.halt(73)
+      }(spark.sql(ddl).collect())
+      throw new IllegalStateException("CREATE did not reach the publication ledger")
+    }
+    val path  = new HadoopPath(location, CreateProofPublication.finalName)
+    val fs    = path.getFileSystem(spark.sessionState.newHadoopConf()).asInstanceOf[CreateProofPublicationLocalFs]
+    val fault = new CreateProofPublication.Fault(fs.pathToFile(path).toPath.toAbsolutePath.normalize())
     CreateProofPublication.watching(fault) {
       CreateRecoveryProof.withPublicationHook { (destination, promoted) =>
-        if (destination == path && promoted == (phase == "after" || synced)) {
+        if (destination == path && promoted == (phase.startsWith("after") || synced)) {
           val target = DeltaTableVersion.requireSnapshot(spark, location)
           if (synced) {
             require(target.metadata.configuration("_ivm_create_watermarks_v1") == "true")
@@ -130,11 +143,157 @@ abstract class ColdCreateProofFixture extends StoppedDriverFixture {
     val directory = root(phase)
     stopDriver(directory, "org.openivm.spark.commands.ColdCreateProof", phase, skipping.toString)
     val barrier = Files.readAllLines(directory.resolve("barrier"), UTF_8).asScala.toVector
-    barrier(2) shouldBe "0"
+    barrier(2) shouldBe (if (phase == "after-constrained") "2" else "0")
     barrier(6) shouldBe "0"
     Files.exists(directory.resolve("state-1")) shouldBe false
     StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
     session(directory, 1)(spark => body(spark, directory, barrier))
+  }
+}
+
+class LedgerCreateRecoverySpec extends ColdCreateProofFixture {
+  import ColdCreateProof._
+
+  private def interrupted(phase: String)(body: (SparkSession, Path, String, String, String) => Unit): Unit = {
+    val directory = root(phase)
+    stopDriver(directory, "org.openivm.spark.commands.ColdCreateProof", phase, "false")
+    val barrier = Files.readAllLines(directory.resolve("barrier"), UTF_8)
+    val spark   = RetypeStopRestart.start(directory, 0, localState = true)
+    try {
+      CreatePublicationLedger.published(spark, barrier.get(0), barrier.get(1)) shouldBe true
+      body(
+        spark,
+        directory,
+        barrier.get(0),
+        barrier.get(1),
+        new String(Files.readAllBytes(directory.resolve("ddl")), UTF_8)
+      )
+    } finally {
+      spark.stop()
+      SparkSession.clearActiveSession()
+      SparkSession.clearDefaultSession()
+    }
+  }
+
+  for (phase <- Seq("ledger", "ledger-publisher"))
+    it(s"finishes the same first CREATE after a driver dies between its publication record and catalog row ($phase)") {
+      interrupted(phase) { (spark, directory, location, id, ddl) =>
+        def run(sql: String): Unit = { spark.sql(sql).collect(); () }
+        val publicId = Option("default.ccp717_output").filter(_ => phase == "ledger-publisher").map { out =>
+          DeltaTableVersion.registeredDeltaLogOption(spark, out).get.update().metadata.id
+        }
+        def correct(): Unit = {
+          val expected = spark.sql(query(directory))
+          sameBag(spark.table(view).select("v"), expected)
+          publicId.foreach { before =>
+            DeltaTableVersion
+              .registeredDeltaLogOption(spark, "default.ccp717_output")
+              .get
+              .update()
+              .metadata
+              .id shouldBe before
+            sameBag(spark.table("default.ccp717_output"), expected)
+          }
+        }
+        intercept[Exception](run(ddl.replace("WHERE ok", "WHERE NOT ok")))
+        if (phase == "ledger") {
+          run(s"DROP MATERIALIZED VIEW IF EXISTS $view")
+          CreatePublicationLedger.published(spark, location, id) shouldBe true
+          run(s"CREATE TABLE ccp717_other USING DELTA LOCATION '$location'")
+          intercept[IllegalStateException](run(ddl)).getMessage should include("published by an earlier")
+          run("DROP TABLE ccp717_other")
+        }
+        if (phase == "ledger") {
+          MvCommandHelper.withSessionConf(spark, Map(DeltaInputPlan.RequireScope -> "true")) {
+            val plan   = new com.fasterxml.jackson.databind.ObjectMapper().readTree(DeltaInputPlan.explain(spark, ddl))
+            val ticket = DeltaInputPlan.approve(spark, ddl, plan.get("approval_sha256").asText())
+            try run(ddl)
+            finally DeltaInputPlan.release(spark, ticket)
+          }
+        } else run(ddl)
+        val recovered = DeltaTableVersion.requireSnapshot(spark, location)
+        recovered.metadata.id shouldBe id
+        recovered.version shouldBe 0L
+        correct()
+        run(s"INSERT INTO ${source(directory)} VALUES (9,true)")
+        run(s"REFRESH MATERIALIZED VIEW $view")
+        DeltaTableVersion.requireSnapshot(spark, location).metadata.id shouldBe id
+        correct()
+      }
+    }
+
+  Seq(false, true).foreach { skipping =>
+    it(s"releases unpublished state after a live publication failure (skipChangeCommits=$skipping)") {
+      val directory = root("cancel")
+      val spark     = RetypeStopRestart.start(directory, 0, localState = true)
+      try {
+        def run(sql: String): Unit = { spark.sql(sql).collect(); () }
+        run(
+          s"CREATE TABLE ${source(directory)} USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS " +
+            "SELECT * FROM VALUES (7, true), (9, false), (9, false) AS t(v, ok)"
+        )
+        spark.conf.set(FeatureGate.RetainedCopyEnabledKey, "true")
+        val store   = Paths.get(RetainedDeltaRows.statePath(spark, view))
+        val failure = new IllegalStateException("publication cancelled")
+        var written = Option.empty[(String, String)]
+        val thrown = intercept[Exception] {
+          CommandConcurrencyInjection.withAfterCreatePublicationRecord { (_, location, id) =>
+            written = Some(location -> id)
+            throw failure
+          } {
+            run(declaration(directory, skipping))
+          }
+        }
+        if (!Iterator.iterate[Throwable](thrown)(_.getCause).takeWhile(_ != null).exists(_ eq failure)) throw thrown
+        val (location, id) = written.get
+        CreatePublicationLedger.published(spark, location, id) shouldBe false
+        if (skipping) Files.notExists(store) shouldBe true
+        run(s"DROP MATERIALIZED VIEW IF EXISTS $view")
+        Files.notExists(store) shouldBe true
+        run(declaration(directory, skipping).replace("WHERE ok", "WHERE NOT ok"))
+        sameBag(spark.table(view).select("v"), spark.sql(query(directory).replace("WHERE ok", "WHERE NOT ok")))
+      } finally {
+        spark.stop()
+        SparkSession.clearActiveSession()
+        SparkSession.clearDefaultSession()
+      }
+    }
+  }
+
+  it("does not resume a successfully published first load whose registration was subsequently lost") {
+    val directory = root("completed")
+    val spark     = RetypeStopRestart.start(directory, 0, localState = true)
+    try {
+      spark
+        .sql(
+          s"CREATE TABLE ${source(directory)} USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS SELECT 7 AS v, true AS ok"
+        )
+        .collect()
+      val ddl = declaration(directory)
+      spark.sql(ddl).collect()
+      val name       = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      val registered = MvCatalog.lookupStored(spark, name).get
+      MvCatalog.removeStored(spark, name)
+      intercept[IllegalStateException](spark.sql(ddl).collect()).getMessage should include("published by an earlier")
+      DeltaTableVersion.requireSnapshot(spark, registered.location).version shouldBe 0L
+      MvCatalog.lookupStored(spark, name) shouldBe empty
+    } finally {
+      spark.stop()
+      SparkSession.clearActiveSession()
+      SparkSession.clearDefaultSession()
+    }
+  }
+
+  it("refuses a later commit even if the pending publication still names the same table") {
+    interrupted("ledger-edited") { (spark, _, location, id, ddl) =>
+      spark.sql(s"ALTER TABLE delta.`$location` SET TBLPROPERTIES ('other.writer'='true')").collect()
+      intercept[Exception](spark.sql(ddl).collect())
+      val target = DeltaTableVersion.requireSnapshot(spark, location)
+      target.metadata.id shouldBe id
+      target.version shouldBe 1L
+      MvCatalog.lookupStored(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)) shouldBe empty
+      CreatePublicationLedger.published(spark, location, id) shouldBe true
+    }
   }
 }
 

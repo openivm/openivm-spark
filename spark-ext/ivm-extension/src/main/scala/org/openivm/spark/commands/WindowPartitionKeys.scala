@@ -785,6 +785,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   // The filter of more keys than this would itself be megabytes.
   private val MaxFilterKeys = 4000000L
+  // Each task that builds part of a filter sends all of its bits to the one task that merges them.
+  private val KeysPerFilterTask = 250000L
 
   /** A staged key set too large to broadcast, with its row count for the filter that stands in for the broadcast. */
   private def unmeasuredKeys(frame: DataFrame, count: Long): DataFrame = {
@@ -1261,7 +1263,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         filterable(keys).filter(_ => pairs.nonEmpty).fold[LogicalPlan](j) { count =>
           val bits  = BloomFilter.create(count, 0.03).bitSize()
           val bloom = new BloomFilterAggregate(new XxHash64(pairs.map(_._2)), Literal(count), Literal(bits))
-          val built = Aggregate(Nil, Seq(Alias(bloom.toAggregateExpression(), "openivm_key_filter")()), keys)
+          val tasks = ((count - 1L) / KeysPerFilterTask + 1L).toInt
+          val built = Aggregate(
+            Nil,
+            Seq(Alias(bloom.toAggregateExpression(), "openivm_key_filter")()),
+            Repartition(tasks, shuffle = false, keys)
+          )
           j.copy(left = Filter(BloomFilterMightContain(ScalarSubquery(built), new XxHash64(pairs.map(_._1))), input))
         }
     }
@@ -3031,6 +3038,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               project(keys, terms.map(through(_, g.generatorOutput, keys.output)))
             )
           case g: Generate if terms.forall(_.references.subsetOf(g.child.outputSet)) => affected(g.child, terms)
+          // EXPLODE is row-local: both change images already witness every affected generated key.
+          case g: Generate if g.generator.isInstanceOf[Explode] && directLookup(g.child, filters = true) =>
+            val used    = g.generator.references ++ AttributeSet(terms.flatMap(_.references))
+            val columns = g.child.output.filter(used.contains)
+            affected(g.child, columns).map { images =>
+              val child = Project(
+                columns.zip(images.output).map { case (original, image) =>
+                  Alias(image, original.name)(exprId = original.exprId, qualifier = original.qualifier)
+                },
+                images
+              )
+              project(g.copy(child = child, unrequiredChildIndex = Nil), terms)
+            }
           // Each generated row comes from one input row. Find the changed input rows by the input columns the key
           // inherits, or else those the generator reads, replay them in both images and generate them again.
           case g: Generate =>

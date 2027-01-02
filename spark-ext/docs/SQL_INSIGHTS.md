@@ -42,6 +42,14 @@ OPENIVM INSIGHTS END REQUEST 'request-42' STATUS FAILED
   ERROR_CODE 'SPARK_JOB_CANCELLED';
 ```
 
+`END` waits up to 100 ms for Spark's listeners. If they still lag, it returns and
+the request completes in the background with the metrics available when the listeners
+catch up or the roughly five-second deadline expires. Poll `SHOW OPENIVM INSIGHTS`
+until `terminal` is true to read the result. `RELEASE` after `END`, including while
+listeners are draining, immediately discards the result and metrics. The same request
+ID remains reserved until that listener cut or deadline; a later capture with that ID
+does not inherit delayed jobs from the earlier capture.
+
 The failure fields accept only short identifier characters, not exception
 messages or SQL. `BEGIN` reserves the capture before model SQL and sets the
 Spark local properties `openivm.request_id`, `openivm.run_id`, and
@@ -49,7 +57,8 @@ Spark local properties `openivm.request_id`, `openivm.run_id`, and
 wrapped SQL, and END executing on the same driver thread, as they do for a
 synchronous sequence of `SparkSession.sql(...).collect()` calls. Servers that
 dispatch consecutive SQL statements to different driver threads must
-use a same-thread bridge or preserve/propagate these local properties.
+use a same-thread bridge or propagate the capture's Spark local properties, including
+its broker-assigned generation for job metrics.
 
 For concurrent MV statements on a shared session (including Fabric's unpinned
 Py4J gateway), use a detached reservation and put the ID on **each** managed
@@ -62,10 +71,10 @@ OPENIVM INSIGHTS END REQUEST 'r42' STATUS SUCCEEDED;
 ```
 
 `DETACHED` follows the optional `MATERIALIZATION ... TARGET ...` pair.
-The prefix supports CREATE, REFRESH, DROP, VERIFY, ALTER and SHOW REFRESH
+The prefix supports CREATE, REFRESH, DROP, VERIFY, ALTER, ANNOTATE and SHOW REFRESH
 ELIGIBILITY for MVs; it preserves the command's result rows and errors.
 Only one statement at a time may use the same detached ID. Other requests can
-execute concurrently. Use explicit `FOR REQUEST` for annotations as well.
+execute concurrently. Use the same prefix for annotations as well.
 Untagged SQL is not part of a detached reservation. This scopes insights,
 not a separate `setJobGroup` call or cancellation.
 
@@ -121,6 +130,28 @@ old hash (or the typed `missing` / `invalid` sentinel), and only the
 `rebuild/rebuild` or `fail/rejected` policy/decision pair. Relation and reason
 fields are bounded safe identities. It is not an arbitrary logging surface and
 has no SQL or message field.
+
+For concurrent or unpinned callers, reserve a `DETACHED` materialized-view request
+and scope the annotation in the same JVM invocation:
+
+```sql
+OPENIVM INSIGHTS BEGIN REQUEST 'hash-42' RUN 'run1' NODE 'model.sales'
+  MATERIALIZATION 'materialized_view' TARGET 'analytics.sales_summary' DETACHED;
+OPENIVM INSIGHTS FOR REQUEST 'hash-42'
+  OPENIVM INSIGHTS ANNOTATE MATERIALIZED VIEW QUERY HASH
+    TARGET 'analytics.sales_summary'
+    OLD '0123456789abcdef0123456789abcdef'
+    NEW 'fedcba9876543210fedcba9876543210'
+    POLICY 'rebuild' DECISION 'rebuild' REASON 'query_hash_changed';
+OPENIVM INSIGHTS END REQUEST 'hash-42' STATUS SUCCEEDED;
+```
+
+The prefix binds the detached request for this statement and restores the
+caller's properties on success or failure. A standalone annotation's trailing
+`FOR REQUEST` selects a capture but does not replace an active ambient binding;
+it still refuses a different active request. If supplied inside the scoped
+statement, the trailing ID must match the prefix. Scope any subsequent
+DROP/CREATE statements to the same detached request before ending it.
 
 `SHOW` always returns a `status` row first, followed by events whose
 `sequence > AFTER`, up to `LIMIT`. `next_sequence` is the last returned event
@@ -238,8 +269,11 @@ There is no eviction of unreleased captures. Duplicate IDs, invalid
 configuration, or exhausted capture slots fail `BEGIN` explicitly before model
 SQL. Event/byte overflow and emitter defects drop later insight events, mark
 the capture `degraded` with a stable `INSIGHTS_*` code, and never fail the
-wrapped model SQL. `RELEASE` requires a terminal capture; releasing a missing
-request is idempotent.
+wrapped model SQL. `RELEASE` requires `END`, not a terminal status; releasing a
+missing request is idempotent. A released, draining ID frees a capture slot for
+a different ID. To bound completion work when listeners stall, retained captures
+and released-but-draining reservations together may not exceed twice `maxCaptures`;
+`BEGIN` reports the capture limit until another reservation clears.
 
 The public constants and row/page types live in
 `org.openivm.spark.insights.OpenIvmInsightsContract`; the broker entry point is

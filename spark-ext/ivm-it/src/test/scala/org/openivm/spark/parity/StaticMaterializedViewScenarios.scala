@@ -2,7 +2,7 @@ package org.openivm.spark.parity
 
 import io.delta.tables.DeltaTable
 import org.apache.spark.sql.AnalysisException
-import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{ChangeFeedMode, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 abstract class StaticMaterializedViewScenarios extends IvmParitySpecBase("static-materialized-view") {
@@ -61,9 +61,17 @@ abstract class StaticMaterializedViewScenarios extends IvmParitySpecBase("static
   }
 
   it("does not treat a source-free wall clock as constant") {
-    intercept[AnalysisException] {
-      sql("CREATE MATERIALIZED VIEW stm_clock REFRESH POLICY INCREMENTAL STRICT AS SELECT CURRENT_TIMESTAMP() AS ts")
-    }.getMessage should include("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE")
+    val create =
+      "CREATE MATERIALIZED VIEW stm_clock REFRESH POLICY INCREMENTAL STRICT AS SELECT CURRENT_TIMESTAMP() AS ts"
+    if (changeFeedMode == ChangeFeedMode.Cdf) {
+      sql(create).collect()
+      val id = spark.sessionState.sqlParser.parseTableIdentifier("stm_clock")
+      MvCatalog.lookup(spark, id).get.refreshTypeName shouldBe "CLOCK_WINDOW_RECOMPUTE"
+    } else {
+      intercept[AnalysisException] {
+        sql(create).collect()
+      }.getMessage should include("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE")
+    }
   }
 }
 

@@ -645,6 +645,10 @@ private[commands] object RefreshPolicyTransition {
         ClockedCdf.admit(spark, policy, meta.querySql, plan, meta.sourceTables, meta.properties)
       else None
     if (policy == RefreshPolicy.IncrementalStrict) {
+      if (meta.sourceTables.isEmpty && (clocked.nonEmpty || meta.properties.contains(ClockedCdf.Property))) {
+        val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+        require(PublishedChanges.supportsExactSlice(spark, head), PublishedChanges.SourceFreeClockRefusal.message)
+      }
       // A registered view keeps the clock binding CREATE gave it, so only an unbound clock counts.
       val bound = clocked.nonEmpty || meta.properties.contains(ClockedCdf.Property) ||
         meta.properties.contains(DeltaSourcePolicy.Property)

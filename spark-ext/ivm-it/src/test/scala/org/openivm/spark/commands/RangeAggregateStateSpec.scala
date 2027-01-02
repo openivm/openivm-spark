@@ -190,6 +190,35 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
     check()
   }
 
+  it("#800 applies a receipt-only publication and later changed rows to saved STRICT range groups") {
+    sql("CREATE TABLE ras800_feed USING DELTA AS SELECT 'a' AS k,1 AS a,3 AS b")
+    sql("CREATE TABLE ras800_entries USING DELTA AS SELECT 'a' AS k")
+    sql(
+      "CREATE MATERIALIZED VIEW ras800_publisher TBLPROPERTIES ('openivm.publish.table'='ras800_segments','openivm.publish.replace'='true') " +
+        "REFRESH POLICY INCREMENTAL STRICT AS SELECT k,a,b FROM ras800_feed"
+    )
+    sql("ALTER TABLE ras800_segments SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    val ranges = query.replace("segments", "ras800_segments").replace("entries", "ras800_entries")
+    val body =
+      s"SELECT pos,SUM(n) AS listed,SUM(active) AS live,CURRENT_TIMESTAMP() AS as_of FROM ($ranges) r GROUP BY pos"
+    val view = "ras800_ranges"
+    val at   = java.time.Instant.parse("2026-03-10T10:30:00Z")
+    EvaluationClock.withFixedClock(at.minusSeconds(1)) {
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
+    }
+    val log    = org.openivm.spark.common.DeltaTableVersion.deltaLogOption(spark, "ras800_segments").get
+    val before = log.update().version
+    refreshMv("ras800_publisher")
+    log.update().version shouldBe before + 1
+    sql("UPDATE ras800_feed SET b=5 WHERE k='a'")
+    refreshMv("ras800_publisher")
+    EvaluationClock.withFixedClock(at) { refreshMv(view) }
+    assertMvCorrect(view, body.replace("CURRENT_TIMESTAMP()", s"TIMESTAMP '$at'"))
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.split('.').last == view).map(_.stepName)
+    steps should contain("range_input_groups_apply")
+    steps should not contain "range_input_groups_rebaseline"
+  }
+
   it("updates the range inputs from CDF without freezing a statement clock or losing downstream changes") {
     sql("CREATE TABLE segments_live (k STRING, a INT, b INT) USING DELTA")
     sql("CREATE TABLE entries_live (k STRING) USING DELTA")
