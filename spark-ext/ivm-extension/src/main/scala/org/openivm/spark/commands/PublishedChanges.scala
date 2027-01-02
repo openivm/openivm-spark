@@ -189,10 +189,10 @@ private[commands] object PublishedChanges {
             // Without deletion vectors, rewrite only files holding the requested copies, not the whole table.
             val counts = observed("publish_read") {
               selected
-              .groupBy(col(File))
-              .agg(first(col(File)).as("path"), count(lit(1)).as("copies"))
-              .select("path", "copies")
-              .collect()
+                .groupBy(col(File))
+                .agg(first(col(File)).as("path"), count(lit(1)).as("copies"))
+                .select("path", "copies")
+                .collect()
             }
             if (counts.iterator.map(_.getLong(1)).sum != stats.getLong(1)) throw new MissingPublishedCopies
             val paths = counts.iterator.map(r => new Path(java.net.URI.create(r.getString(0))).toUri.getPath).toSet
