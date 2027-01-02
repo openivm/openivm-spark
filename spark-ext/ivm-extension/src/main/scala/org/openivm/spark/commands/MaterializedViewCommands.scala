@@ -5922,6 +5922,12 @@ case class CreateMaterializedViewCommand(
     )
     lazy val createCompileRequest   = originalCreateCompileRequest.copy(viewSql = expressionBridge.nativeSql)
     var authoritativeClassification = Option.empty[EffectiveClassification]
+    def strictCreateReads: Boolean = {
+      val conf = spark.sessionState.conf
+      !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles
+    }
+    var strictGroupedLoad   = strictCreateReads
+    var losslessGroupedLoad = false
     val clocked =
       if (sourceRules.nonEmpty)
         Some(
@@ -7889,6 +7895,7 @@ case class CreateMaterializedViewCommand(
                         else spark.sql(initialQuery).queryExecution.analyzed
                       val sizing = WriteSizing.loadConf(spark, dataTableProps, loaded)
                       val load = MvCommandHelper.withSessionConf(spark, sizing) {
+                        strictGroupedLoad = strictGroupedLoad && strictCreateReads
                         if (skipCreate) {
                           require(
                             unclaimedCreateData(spark, name, dataIdent, dataLocation, includeNested = true),
@@ -8262,6 +8269,8 @@ case class CreateMaterializedViewCommand(
           // a `DeltaTable.history` read would submit a Spark job that has to
           // queue behind the concurrent Delta data writes for a task slot.
           val target = DeltaTableVersion.requireSnapshot(spark, dataLocation)
+          losslessGroupedLoad = clocked.exists(_.proveGroups) && strictGroupedLoad &&
+            ExactTextCdf.losslessGroupLoad(spark, physicalInitialPlan, target)
           val managedBase =
             plainTarget
               .map(_.version)
@@ -8342,9 +8351,30 @@ case class CreateMaterializedViewCommand(
                   .filterNot(_ => reusedDeltaPath)
                   .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
             )
+            val groupedRows = for {
+              plan     <- clocked if plan.proveGroups && !plan.plan.isInstanceOf[ClockWindow.Recompute]
+              captured <- cdfCreateSnapshots
+              clock    <- builtMeta.properties.get(ClockedCdf.Property)
+              if freshCdf && cdfInitialView.nonEmpty && losslessGroupedLoad &&
+                groupedInitial.isEmpty && rangeBaseline.isEmpty && requiredColumns.isEmpty && !orReplace &&
+                !preexistingDeltaPath && !reusedDeltaPath && recoveredLoad.isEmpty && recovering.isEmpty &&
+                stagedRecovery.isEmpty && !readerRebuild && !reclaimedLoad && !rebuildReserved && !discardedStaleLoad
+              if version == 0L && target.version == version &&
+                createReceipt.exists(r => r.tableId == target.metadata.id && r.commits.size == 1)
+              proof <- new ExactTextCdf.ClockedWindow(
+                spark,
+                builtMeta,
+                captured,
+                clock,
+                builtMeta.properties.get(DeltaSourcePolicy.Property),
+                durableGroups = true,
+                definition = Some(analyzed)
+              ).groupedEvidence(target, fromCreate = true)
+            } yield proof
+            val provedMeta = builtMeta.copy(properties = builtMeta.properties ++ groupedRows)
             val boundMeta =
-              if (reusedDeltaPath || recovering.nonEmpty) builtMeta
-              else BoundRestatement.record(spark, this, builtMeta, analyzed)
+              if (reusedDeltaPath || recovering.nonEmpty) provedMeta
+              else BoundRestatement.record(spark, this, provedMeta, analyzed)
             val publishedMeta =
               replaceJournal
                 .filterNot(_ => inPlace)
@@ -8411,7 +8441,7 @@ case class CreateMaterializedViewCommand(
         if (
           cdfInitialView.nonEmpty && groupedInitial.isEmpty && !reusedDeltaPath && recovering.isEmpty &&
           !spark.sessionState.conf.ignoreMissingFiles && !spark.sessionState.conf.ignoreCorruptFiles &&
-          clocked.exists(_.proveGroups) && requiredColumns.isEmpty &&
+          losslessGroupedLoad && requiredColumns.isEmpty &&
           createReceipt.exists(_.ctasRowsIntact(spark, dataLocation, published.lastVersion))
         ) {
           for (captured <- cdfCreateSnapshots; clock <- published.properties.get(ClockedCdf.Property)) {
