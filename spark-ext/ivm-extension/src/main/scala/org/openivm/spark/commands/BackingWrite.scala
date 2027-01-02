@@ -1,17 +1,21 @@
 package org.openivm.spark.commands
 
 import org.apache.hadoop.fs.Path
-import org.apache.spark.sql.{DataFrame, Dataset, SparkSession}
-import org.apache.spark.sql.delta.{DeltaLog, DeltaOptions, OptimisticTransaction}
-import org.apache.spark.sql.delta.actions.FileAction
+import org.apache.spark.sql.{DataFrame, Dataset, SaveMode, SparkSession}
+import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, DeltaOptions, OptimisticTransaction, Snapshot}
+import org.apache.spark.sql.delta.actions.{Action, FileAction}
 import org.apache.spark.sql.delta.constraints.Constraint
 import org.apache.spark.sql.delta.hooks.{AutoCompact, PostCommitHook}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.types.StructType
 import org.openivm.spark.analyzer.DeltaWriteTransactions
 import org.openivm.spark.common.{DeltaSourcePolicy, MvMetadata, StatementSnapshots}
 
-/** A write of a view's own table that orders its rows by the view's cluster keys, refuses an empty text partition key
-  * (see [[EmptyTextPartitions]]), or both.
+/** A transaction that replaces the rows of NULL text partition keys itself, after its own change files. */
+private[spark] trait FencedWrite
+
+/** A write of a view's own table that orders its rows by the view's cluster keys, replaces or refuses the rows of an
+  * empty text partition key (see [[EmptyTextPartitions]]), or both.
   */
 private[spark] trait BackingWrite extends OptimisticTransaction {
   private val keys    = BackingWrite.keys(this)
@@ -19,6 +23,9 @@ private[spark] trait BackingWrite extends OptimisticTransaction {
 
   abstract override def registerPostCommitHook(hook: PostCommitHook): Unit =
     if (keys.isEmpty || (hook ne AutoCompact)) super.registerPostCommitHook(hook)
+
+  override protected def prepareCommit(actions: Seq[Action], op: DeltaOperations.Operation): Seq[Action] =
+    super.prepareCommit(if (this.isInstanceOf[FencedWrite]) actions else BackingWrite.replaced(this, actions), op)
 
   // Fabric 4.1 MERGE calls this overload directly. Its fast copy bypasses ordering and the check.
   def writeFiles(data: Dataset[_], fastCopy: Boolean): Seq[FileAction] = writeFiles(data)
@@ -51,6 +58,7 @@ private[spark] object BackingWrite {
   private final class Layout(target: => Path, val columns: Seq[String], refusing: => Option[String]) {
     lazy val path: Path              = target
     lazy val refuses: Option[String] = refusing
+    var replacement: Option[EmptyTextPartitions.Replacement] = None
   }
   private val active = new ThreadLocal[Layout]
 
@@ -59,12 +67,41 @@ private[spark] object BackingWrite {
 
   def keys(txn: OptimisticTransaction): Seq[String] = layout(txn).fold(Seq.empty[String])(_.columns)
 
-  def refuses(txn: OptimisticTransaction): Option[String] =
-    layout(txn)
-      .filter(_ => EmptyTextPartitions.columns(txn.snapshot.metadata.partitionSchema).nonEmpty)
-      .flatMap(_.refuses)
+  // A view whose refresh doesn't repair an empty text partition key by itself.
+  private def unrepaired(txn: OptimisticTransaction): Option[Layout] =
+    layout(txn).filter { view =>
+      EmptyTextPartitions.columns(txn.snapshot.metadata.partitionSchema).nonEmpty && view.refuses.nonEmpty
+    }
 
-  def applies(txn: OptimisticTransaction): Boolean = keys(txn).nonEmpty || refuses(txn).nonEmpty
+  def refuses(txn: OptimisticTransaction): Option[String] =
+    unrepaired(txn).filter(_.replacement.isEmpty).flatMap(_.refuses)
+
+  def applies(txn: OptimisticTransaction): Boolean = keys(txn).nonEmpty || unrepaired(txn).nonEmpty
+
+  def replaced(txn: OptimisticTransaction, actions: Seq[Action]): Seq[Action] =
+    unrepaired(txn).flatMap(_.replacement).fold(actions)(_.apply(txn, actions))
+
+  /** Commits what `replacing` would add to a write of `target`, which had none. */
+  def replace(target: Snapshot): Unit = {
+    target.deltaLog.withNewTransaction(None, Some(target)) { txn =>
+      txn.commit(Nil, DeltaOperations.Write(SaveMode.Append))
+    }
+    ()
+  }
+
+  /** Lets this refresh's later writes of its view's table replace the rows of an empty text partition key by
+    * `replacement`, if the view needs it, or refuse such rows with `None`.
+    */
+  def replacing(
+      partitions: StructType,
+      replacement: => Option[EmptyTextPartitions.Replacement]
+  ): Option[EmptyTextPartitions.Replacement] = {
+    val view = Option(active.get()).filter { layout =>
+      EmptyTextPartitions.columns(partitions).nonEmpty && layout.refuses.nonEmpty
+    }
+    view.foreach(_.replacement = replacement)
+    view.flatMap(_.replacement)
+  }
 
   val settings: Map[String, String] = Map(
     WriteSizing.OptimizedWrite                  -> "false",

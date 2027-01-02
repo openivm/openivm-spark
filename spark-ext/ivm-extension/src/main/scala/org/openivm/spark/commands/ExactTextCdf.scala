@@ -563,6 +563,8 @@ private[commands] object ExactTextCdf {
         case None => ()
       }
       val rows = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = targetVersion))
+      // The definition's rows compare in the form the view's table can hold them (#819).
+      lazy val target = DeltaTableVersion.requireSnapshot(spark, meta.location)
       // Spark adds the values of a FLOAT or DOUBLE SUM or AVG in no fixed order, so CREATE, a refresh that sums a
       // changed group again and this derivation can each store other last digits (#563). Such a value of a group of n
       // values whose magnitudes sum to S need only lie within 2 * g(n - 1) * S of the derived one, what two orders of
@@ -590,7 +592,7 @@ private[commands] object ExactTextCdf {
             Seq(DistinctPresence.CountColumn),
             PublicOutputNames.of(meta.properties)
           )
-          (counts, held, None)
+          (NetProjection.asStored(counts, target, PublicOutputNames.of(meta.properties).publicName), held, None)
         case a: Aggregate
             if inputs.size == 1 && meta.usesBackingDataTable && !a.groupingExpressions.exists(textAttribute) =>
           // Public rows can hide a derived group key or its count. Replay CREATE's physical projection.
@@ -599,7 +601,7 @@ private[commands] object ExactTextCdf {
             throw new IllegalArgumentException("Unverifiable historical CDF text cut: missing grouping state")
           )
           val (physical, floating) = derived(spark.sql(sql).queryExecution.analyzed)
-          (physical, rows, floating)
+          (NetProjection.asStored(physical, target), rows, floating)
         case _ =>
           val (definition, floating) = derived(query)
           val names                  = PublicOutputNames.of(meta.properties)
@@ -615,14 +617,15 @@ private[commands] object ExactTextCdf {
                 SparkExpressionPrepass.RestoredInitialLoadProperty,
                 throw new IllegalArgumentException("Unverifiable historical CDF text cut: missing count state")
               )
-              val physical = prior.initialRows(spark, spark.sql(sql).queryExecution.analyzed)
+              val physical =
+                NetProjection.asStored(prior.initialRows(spark, spark.sql(sql).queryExecution.analyzed), target)
               val columns = (proof.keys.map(k => names.physical(k.name)) ++ counts).distinct
                 .map(n => col(DistinctPresence.quote(n)))
               if (ClockedCdf.differs(rows.select(columns: _*), physical.select(columns: _*)))
                 throw new StoredRowsChanged(targetVersion)
             }
           }
-          (definition, held, floating)
+          (NetProjection.asStored(definition, target, names.publicName), held, floating)
       }
       val changed = floating.fold(ClockedCdf.differs(stored, expected))(FloatingSums.differs(stored, expected, _))
       if (changed) throw new StoredRowsChanged(targetVersion)

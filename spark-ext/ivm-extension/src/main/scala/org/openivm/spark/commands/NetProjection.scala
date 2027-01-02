@@ -6,7 +6,7 @@ import org.apache.spark.sql.catalyst.expressions.{Cast, ReplicateRows}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Generate, LogicalPlan}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{col, coalesce, count, first, instr, lit, max, min, raise_error, sum, when}
 import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
@@ -27,6 +27,14 @@ private[commands] object NetProjection {
       val value = col(quote(name))
       df.withColumn(name, when(org.apache.spark.sql.functions.octet_length(value) === 0, lit(null)).otherwise(value))
     }
+
+  /** `rows`, which a definition gives, as Delta stores them in `target`, whose columns `rows` names by `named`. */
+  def asStored(rows: DataFrame, target: Snapshot, named: String => String = identity): DataFrame = {
+    val partitions = target.metadata.partitionSchema.fields.toSeq
+      .filter(_.dataType.isInstanceOf[StringType])
+      .map(field => named(field.name))
+    storedPartitions(rows, rows.columns.filter(c => partitions.exists(_.equalsIgnoreCase(c))).toSet)
+  }
 
   def changeWeight: org.apache.spark.sql.Column = {
     val kind = col("_change_type")

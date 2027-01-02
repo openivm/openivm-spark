@@ -1877,6 +1877,21 @@ private[commands] object DeltaInputRefresh extends Logging {
         cut.recoveryReason.foreach(node.put(Recovery, _))
         val intent = json.writeValueAsString(node)
         val txn    = next.getOrElse(legacyMarker(intent))
+        // What this write leaves with a NULL text partition key, where its plan can miss stored rows (#819).
+        val nullPartitions = BackingWrite.replacing(
+          ready.metadata.partitionSchema, {
+            val written = program.plan.frozen.output.map(a => a.name -> a.dataType)
+            val columns = ready.schema.fields.toSeq.map(f => f.name -> f.dataType)
+            if (!RecomputeDiff.supports(ready.schema) || !ClockedCdf.sameColumns(columns, written)) None
+            else
+              Some(
+                new EmptyTextPartitions.Replacement(
+                  EmptyTextPartitions.held(meta.properties, tableId),
+                  cut.pinned.initialRows(spark, program.plan.frozen)
+                )
+              )
+          }
+        )
         RetainedDeltaRows.prepare(spark, view, intent)
         profile.timeStep(update.step) {
           CommandLocalState.withDmlBypass {
@@ -1893,6 +1908,10 @@ private[commands] object DeltaInputRefresh extends Logging {
         val after = target.update()
         val proven = after.metadata.id == tableId && (after.version == base ||
           provesTargetInterval(target, base, after.version, Some(txn)))
+        require(
+          !nullPartitions.exists(_.pending),
+          s"The refresh of $view committed nothing, but must replace the rows of an empty text partition key"
+        )
         if (!proven) OpenIvmStateSync.checkWriterAfterWriteFailure(spark)
         require(proven, "Delta subscription write has no unique transaction proof")
         cut.pinned.verify(spark)
@@ -1910,7 +1929,8 @@ private[commands] object DeltaInputRefresh extends Logging {
                 ExactTextCdf.clockWindowRows(spark, meta, tableId, after.version, clock, program.definition)
             )
           else meta
-        result(spark, nextMeta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
+        val recorded = nextMeta.copy(properties = nextMeta.properties ++ nullPartitions.flatMap(_.record(tableId)))
+        result(spark, recorded, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
     }
     exact.foreach(_.remember(completed.meta.lastVersion))
     // A quiet subscription need not read the target, but cannot certify it for the next active cut.

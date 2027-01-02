@@ -309,4 +309,51 @@ class StoredRowsProofReuseCdfSpec extends IvmParitySpecBase("stored-rows-proof-r
     refresh(view)._3 should startWith("outcome=reused;from=recorded")
     assertMvCorrect(view, changed)
   }
+
+  Seq(
+    "projection"   -> ((src: String) => s"SELECT id AS dim_key, UPPER(name) AS name, x, g FROM $src"),
+    "grouped view" -> ((src: String) => s"SELECT COUNT(*) AS n, SUM(x) AS x, g FROM $src GROUP BY g"),
+    "calendar view" -> ((src: String) =>
+      s"""SELECT *, ROW_NUMBER() OVER (PARTITION BY g ORDER BY stale, name) AS pos FROM
+         |(SELECT *, COALESCE(DATEDIFF(CURRENT_DATE(), seen) > 2, TRUE) AS stale FROM
+         |(SELECT g, name, SUM(x) AS x, MAX(DATE_ADD(DATE'2026-12-01', CAST(id AS INT))) AS seen
+         |FROM $src GROUP BY g, name))""".stripMargin
+    )
+  ).foreach { case (shape, query) =>
+    it(s"accepts on a new build what a $shape stores of empty text partition keys, and nothing else") {
+      val name = shape.takeWhile(_ != ' ')
+      val src  = s"pra_$name"
+      val view = s"${src}_mv"
+      seed(src, 20)
+      sql(s"INSERT INTO $src VALUES (101, 'e', '', 1), (102, 'f', '', 2), (103, 'n', NULL, 3)")
+      sql(
+        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"PARTITIONED BY (g) REFRESH POLICY INCREMENTAL STRICT AS ${query(src)}"
+      )
+      def night(id: Int): Unit = {
+        newDriver()
+        sql(
+          s"INSERT INTO $src VALUES ($id, 'late', '', $id), (${id + 1}, 'late', NULL, $id), (${id + 2}, 'late', 'g1', 5)"
+        )
+        refresh(view)._1 shouldBe "incremental_executed"
+        val stored = NetProjection.storedPartitions(spark.sql(query(src)), Set("g"))
+        val held   = spark.table(view).selectExpr(stored.columns.toSeq: _*)
+        held.exceptAll(stored).count() shouldBe 0L
+        stored.exceptAll(held).count() shouldBe 0L
+      }
+      night(201)
+      withBuild("replaced") {
+        night(301)
+        CommandLocalState.withDmlBypass {
+          sql(s"UPDATE delta.`${meta(view).location}` SET x = x + 1 WHERE g IS NULL").collect()
+        }
+        acknowledge(view)
+        val version = backingVersion(view)
+        withBuild("later") {
+          intercept[Exception](night(401)).getMessage should include regex "the rows it stores|historical CDF text cut"
+        }
+        backingVersion(view) shouldBe version
+      }
+    }
+  }
 }

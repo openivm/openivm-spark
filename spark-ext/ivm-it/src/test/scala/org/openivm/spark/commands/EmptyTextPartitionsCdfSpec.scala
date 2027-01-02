@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.Row
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -47,52 +48,97 @@ class EmptyTextPartitionsCdfSpec extends IvmParitySpecBase("empty-text-partition
     ()
   }
 
-  private def state(view: String): (Map[String, _], Long, Seq[Row]) = {
+  private def newDriver(): Unit = ExactTextCdf.forgetProofsForTesting()
+
+  private def holdsEmpty(view: String): Option[Boolean] = {
     val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
-    (meta.changeWatermarks, mvDataVersion(view), spark.table(view).collect().toSeq.sortBy(_.toString))
+    val id   = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.id
+    meta.properties.get(EmptyTextPartitions.Property).map(_ == id)
   }
 
-  private def refused(view: String): Unit = {
-    ExactTextCdf.forgetProofsForTesting()
-    val before = state(view)
-    val error  = intercept[Exception](refreshMv(view)).getMessage
-    error should startWith("MATERIALIZED_VIEW_EMPTY_PARTITION_KEY")
-    error should include("NULLIF(..., '')")
-    error should include("`k`")
-    state(view) shouldBe before
+  /** Refreshes `view` on a new driver and compares it, and its change feed, with what Delta stores of a recompute. */
+  private def exact(view: String, query: String): Unit = {
+    newDriver()
+    val (before, location) = (mvDataVersion(view), mvDataLocation(view))
+    refreshMv(view)
+    val stored = NetProjection.storedPartitions(spark.sql(query.replace(subscribed, "")), Set("k"))
+    val names  = stored.columns.toSeq
+    val held   = spark.table(view).selectExpr(names: _*)
+    withClue(s"${held.collect().mkString} instead of ${stored.collect().mkString}: ") {
+      held.exceptAll(stored).count() shouldBe 0L
+      stored.exceptAll(held).count() shouldBe 0L
+    }
+    val after = mvDataVersion(view)
+    if (after > before) {
+      def rows(version: Long) =
+        spark.read.format("delta").option("versionAsOf", version).load(location).selectExpr(names: _*)
+      val feed = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", before + 1L)
+        .load(location)
+      def side(kinds: String*) = feed.where(feed("_change_type").isin(kinds: _*)).selectExpr(names: _*)
+      val (from, to) = (
+        rows(before).unionAll(side("insert", "update_postimage")),
+        rows(after).unionAll(side("delete", "update_preimage"))
+      )
+      from.exceptAll(to).count() shouldBe 0L
+      to.exceptAll(from).count() shouldBe 0L
+    }
   }
 
-  shapes.zipWithIndex.foreach { case ((shape, query), i) =>
-    it(s"refuses an empty text partition key in a $shape and keeps its rows") {
+  private val clocked = "view that reads the clock" -> ((p: String) =>
+    s"SELECT *, COALESCE(DATEDIFF(CURRENT_DATE(), seen) > 2, TRUE) AS stale FROM (SELECT k, j, SUM(v) AS total, " +
+      s"MAX(DATE_ADD(DATE'2026-12-01', id)) AS seen FROM ${p}_s GROUP BY k, j)"
+  )
+
+  (shapes :+ clocked).zipWithIndex.foreach { case ((shape, query), i) =>
+    it(s"replaces the stored rows of empty and NULL text partition keys together in a $shape") {
       val p    = s"etp$i"
       val body = query(p)
       val view = create(p, body, "'k'", "NULL")
-      def exact(): Unit = {
-        ExactTextCdf.forgetProofsForTesting()
-        refreshMv(view)
-        assertMvCorrect(view, body.replace(subscribed, ""))
-      }
-      // NULL keys alone are no empty ones.
       insert(p, 3, "NULL")
-      exact()
+      exact(view, body)
+      // NULL keys alone are stored as they are, and cost a refresh nothing.
+      holdsEmpty(view) shouldBe None
       insert(p, 4, "''")
-      refused(view)
-      insert(p, 5, "'k'")
-      refused(view)
-      // A view that skips changes never reads the delete, so its input can't take the key back.
+      insert(p, 5, "NULL")
+      exact(view, body)
+      holdsEmpty(view) shouldBe Some(true)
+      insert(p, 6, "''")
+      exact(view, body)
       if (!body.contains(subscribed)) {
-        sql(s"DELETE FROM ${p}_s WHERE k = ''")
-        exact()
+        Seq(
+          s"UPDATE ${p}_s SET k = '' WHERE id = 1",
+          s"UPDATE ${p}_s SET k = 'k' WHERE id = 4",
+          s"INSERT INTO ${p}_s VALUES (7, 70, 'x', 'k')",
+          s"DELETE FROM ${p}_s WHERE k = ''"
+        ).foreach { change =>
+          sql(change)
+          withClue(s"$change: ")(exact(view, body))
+        }
+        holdsEmpty(view) shouldBe Some(false)
       }
     }
+  }
+
+  it("repairs the rows of a refresh that stopped after it wrote them") {
+    val p    = "etpk"
+    val body = shapes.head._2(p)
+    val view = create(p, body, "'k'", "NULL")
+    insert(p, 3, "''")
+    intercept[Exception] {
+      CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("stopped"))(refreshMv(view))
+    }
+    exact(view, body)
+    holdsEmpty(view) shouldBe Some(true)
+    sql(s"UPDATE ${p}_s SET k = 'k' WHERE k = ''")
+    exact(view, body)
   }
 
   it("refuses a CREATE whose first load has an empty text partition key") {
     val error = intercept[Exception](create("etpc", shapes.head._2("etpc"), "'k'", "''")).getMessage
     error should startWith("MATERIALIZED_VIEW_EMPTY_PARTITION_KEY")
     spark.catalog.tableExists("etpc_mv") shouldBe false
-    sql("DELETE FROM etpc_s WHERE k = ''")
-    sql(s"CREATE MATERIALIZED VIEW etpc_mv PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS ${shapes.head._2("etpc")}")
-    assertMvCorrect("etpc_mv", shapes.head._2("etpc"))
   }
 }
