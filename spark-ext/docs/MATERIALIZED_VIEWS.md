@@ -82,6 +82,13 @@ table but not a Spark view. Set `openivm.publish.table` to serve the view's publ
 columns under a second name in the same schema. Without this property there is
 no second table and no publication work.
 
+The view's backing table defaults to 16 MiB Parquet row groups. A
+`parquet.block.size` set on the view takes precedence. An existing backing table
+without a size gets the default after its next successful refresh, without
+rewriting any files. This default is not applied to the published table.
+Set `spark.openivm.delta.smallParquetRowGroups.enabled=false` to stop applying it;
+existing table properties are unchanged.
+
 ```sql
 CREATE MATERIALIZED VIEW dbo.daily_totals_mv
 TBLPROPERTIES ('openivm.publish.table' = 'daily_totals',

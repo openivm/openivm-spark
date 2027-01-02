@@ -277,6 +277,10 @@ object FeatureGate {
     */
   val DeltaExtendedStatsExistingKey: String = "spark.openivm.delta.disableExtendedStats.existingViews"
 
+  val SmallParquetRowGroupsKey: String  = "spark.openivm.delta.smallParquetRowGroups.enabled"
+  val ParquetRowGroupProperty: String   = "parquet.block.size"
+  val SmallParquetRowGroupBytes: String = "16777216"
+
   /** Fabric's table property that gives the optimizer the extended statistics collected as the table is written. */
   val StatsInjectProperty: String = "delta.stats.extended.inject"
 
@@ -1030,6 +1034,12 @@ object FeatureGate {
   def autoCompactEnabled(spark: SparkSession): Boolean =
     boolConf(SparkSessionAccess.contextConf(spark), DeltaAutoCompactKey, default = true)
 
+  def smallParquetRowGroupsEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(SmallParquetRowGroupsKey)
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(SmallParquetRowGroupsKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
   def extendedStatsDisabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(DeltaExtendedStatsKey)
@@ -1547,6 +1557,8 @@ object FeatureGate {
       props += "delta.autoOptimize.autoCompact" -> "true"
     if (ChangePropagationFactory.forSession(spark).requiresMvCdf)
       props += "delta.enableChangeDataFeed" -> "true"
+    if (smallParquetRowGroupsEnabled(spark))
+      props += ParquetRowGroupProperty -> SmallParquetRowGroupBytes
     props.toMap
   }
 

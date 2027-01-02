@@ -31,6 +31,47 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
   private def adopt(name: String, table: String, query: String): String =
     publish(name, table, query, s",'openivm.publish.takeover'='${guard(table)}'")
 
+  it("sets Parquet row groups only on the backing table and keeps a declared size") {
+    val key   = FeatureGate.ParquetRowGroupProperty
+    val query = "SELECT k FROM pub_groups_src"
+    sql("CREATE TABLE pub_groups_src (k INT) USING DELTA")
+    sql("INSERT INTO pub_groups_src VALUES (1)")
+    sql(publish("pub_groups_default", "pub_groups_default_out", query))
+    sql(publish("pub_groups_explicit", "pub_groups_explicit_out", query, s",'$key'='67108864'"))
+    refreshMv("pub_groups_explicit")
+    def backing(view: String) = DeltaLog.forTable(spark, mvDataLocation(view)).update().metadata.configuration
+    backing("pub_groups_default").get(key) shouldBe Some("16777216")
+    backing("pub_groups_explicit").get(key) shouldBe Some("67108864")
+    head("pub_groups_default_out").metadata.configuration.get(key) shouldBe None
+    head("pub_groups_explicit_out").metadata.configuration.get(key) shouldBe None
+  }
+
+  it("stamps Parquet row groups on the first refresh of an older backing table without rewriting it") {
+    val name   = "pub_groups_legacy"
+    val query  = "SELECT k FROM pub_groups_legacy_src"
+    val key    = FeatureGate.ParquetRowGroupProperty
+    val switch = FeatureGate.SmallParquetRowGroupsKey
+    sql("CREATE TABLE pub_groups_legacy_src (k INT) USING DELTA")
+    sql("INSERT INTO pub_groups_legacy_src VALUES (1)")
+    spark.conf.set(switch, "false")
+    try sql(publish(name, "pub_groups_legacy_out", query))
+    finally spark.conf.unset(switch)
+    val backing = DeltaLog.forTable(spark, mvDataLocation(name))
+    val before  = backing.update()
+    before.metadata.configuration.get(key) shouldBe None
+    refreshMv(name)
+    val stamped = backing.update()
+    stamped.version shouldBe before.version + 1L
+    stamped.metadata.configuration.get(key) shouldBe Some("16777216")
+    stamped.allFiles.collect().toSet shouldBe before.allFiles.collect().toSet
+    refreshMv(name)
+    backing.update().version shouldBe stamped.version
+    sql("INSERT INTO pub_groups_legacy_src VALUES (2)")
+    refreshMv(name)
+    assertMvCorrect(name, query)
+    head("pub_groups_legacy_out").metadata.configuration.get(key) shouldBe None
+  }
+
   Seq("append", "copy", "dv").foreach { layout =>
     it(s"#829 proves $layout publication and downstream readers across VACUUM") {
       val input  = s"pub829_${layout}_src"

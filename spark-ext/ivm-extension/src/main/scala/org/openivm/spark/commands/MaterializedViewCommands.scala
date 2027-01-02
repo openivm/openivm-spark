@@ -9561,6 +9561,7 @@ case class RefreshMaterializedViewCommand(
                       .lookupForRelation(cloned, name)
                       .foreach { view =>
                         ViewExtendedStats.stamp(cloned, view)
+                        BackingRowGroups.stamp(cloned, view)
                         if (view.properties.contains(PublishedTable.Table)) publication = Some(view)
                       }
                     refreshed
