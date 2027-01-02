@@ -1354,6 +1354,12 @@ key, and the view's own surrogate key `ROW_NUMBER() OVER (ORDER BY <key>,
 struct(*))` renumbers by it. `EXPLAIN` takes the property and counts the key as
 CREATE would.
 
+If a recorded upstream key is insufficient to prove a window's order, the
+statement checks the upstream definitions once without using recorded keys.
+It does not rewrite any upstream registration. An absent key still cannot
+justify an ambiguous order; an error reading registration state reports the
+read error instead of asking for a SQL tie-breaker.
+
 To declare a key on an existing view, restate it with the property. A CREATE
 OR REPLACE, or a CREATE IF NOT EXISTS, with the same definition checks the
 view's current rows and records the key without rebuilding the view, also
