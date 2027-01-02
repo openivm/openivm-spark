@@ -11,6 +11,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   CaseWhen,
   Cast,
   Coalesce,
+  Concat,
   DateAdd,
   DateSub,
   EqualNullSafe,
@@ -43,7 +44,17 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{BooleanType, DataType, DateType, LongType, StringType, StructType, TimestampType}
+import org.apache.spark.sql.types.{
+  BinaryType,
+  BooleanType,
+  DataType,
+  DateType,
+  IntegerType,
+  LongType,
+  StringType,
+  StructType,
+  TimestampType
+}
 import scala.util.control.NonFatal
 
 /** Derive repair keys for UNION ALL queries and joined window partitions.
@@ -930,7 +941,49 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     }
   }
 
-  def restrict(current: DataFrame, keys: DataFrame, exclude: Boolean = false): DataFrame = {
+  // The staged tuple can contain both a digest and its inputs. Move the entire null-safe match, never
+  // invert the digest. Moving it past a filter must not evaluate a partial expression on rejected rows.
+  private def restrictPartitions(plan: LogicalPlan, terms: Seq[Expression], keys: LogicalPlan): Option[LogicalPlan] = {
+    def safe(e: Expression): Boolean = e match {
+      case _: Attribute | _: Literal        => true
+      case _: Md5 | _: Coalesce | _: Concat => e.children.forall(safe)
+      case c: Cast =>
+        val from = c.child.dataType
+        val to   = c.dataType
+        (from == to || (from == StringType && to == BinaryType) ||
+          ((from == IntegerType || from == LongType) && to == StringType)) && safe(c.child)
+      case _ => false
+    }
+    def descend(node: LogicalPlan, on: Seq[Expression]): Option[LogicalPlan] = node match {
+      case p: Project if on.forall(_.references.forall(a => p.output.count(_.exprId == a.exprId) == 1)) =>
+        descend(p.child, on.map(through(_, p.output, p.projectList))).map(child => p.copy(child = child))
+      case a: SubqueryAlias                       => descend(a.child, on).map(child => a.copy(child = child))
+      case f: Filter if f.condition.deterministic => descend(f.child, on).map(child => f.copy(child = child))
+      case j: Join if j.joinType == LeftOuter && on.forall(_.references.subsetOf(j.left.outputSet)) =>
+        descend(j.left, on).map(left => j.copy(left = left))
+      case w: Window
+          if on.forall(e =>
+            safe(e) && e.references.subsetOf(w.child.outputSet) &&
+              partitionLocal(w, e, expandProject = false)
+          ) && w.child.outputSet.intersect(keys.outputSet).isEmpty =>
+        // A lag may cross days. Continue to an inner rank only if the same tuple also preserves its partitions.
+        Some(w.copy(child = descend(w.child, on).getOrElse(matchKeys(w.child, on, keys, exclude = false))))
+      case _ => None
+    }
+    descend(plan, terms)
+  }
+
+  private def matchKeys(plan: LogicalPlan, terms: Seq[Expression], keys: LogicalPlan, exclude: Boolean): LogicalPlan = {
+    val conditions = terms.zip(keys.output).map { case (term, key) => EqualNullSafe(term, key): Expression }
+    Join(plan, keys, if (exclude) LeftAnti else LeftSemi, Some(conditions.reduce(And(_, _))), JoinHint.NONE)
+  }
+
+  def restrict(
+      current: DataFrame,
+      keys: DataFrame,
+      exclude: Boolean = false,
+      rankedLookup: Boolean = false
+  ): DataFrame = {
     val plan = current.queryExecution.analyzed
     val raw  = keys.queryExecution.analyzed
     // A key grouped from current can still have its output ID. Give it a distinct
@@ -939,12 +992,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       if (raw.output.exists(plan.outputSet.contains)) Project(raw.output.map(a => Alias(a, a.name)()), raw)
       else raw
     val resolve = current.sparkSession.sessionState.conf.resolver
-    val conditions = changePlan.output.map { key =>
-      val output = plan.output.find(a => resolve(a.name, key.name)).get
-      EqualNullSafe(output, key): Expression
-    }
-    val replacement =
-      Join(plan, changePlan, if (exclude) LeftAnti else LeftSemi, Some(conditions.reduce(And(_, _))), JoinHint.NONE)
-    StreamingDatasetAccess.ofRows(current.sparkSession, replacement)
+    val terms   = changePlan.output.map(key => plan.output.find(a => resolve(a.name, key.name)).get)
+    val pushed  = if (rankedLookup && !exclude) restrictPartitions(plan, terms, changePlan) else None
+    StreamingDatasetAccess.ofRows(current.sparkSession, pushed.getOrElse(matchKeys(plan, terms, changePlan, exclude)))
   }
 }

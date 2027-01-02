@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.catalyst.plans.logical.Window
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.{
@@ -29,6 +30,47 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
       .map(_.getAs[String]("step_name"))
     steps.count(_ == step) shouldBe rounds
     steps should not contain "execute_full_refresh_writer"
+  }
+
+  it("restricts the input of a digest rank without splitting the history read by a lag") {
+    val input = """SELECT * FROM VALUES ('a',1,10),('a',1,20),('a',2,30),('z',1,40),(NULL,1,50)
+                  | AS events(owner, version, stamp)""".stripMargin
+    val ranked = s"""SELECT owner, version, stamp FROM (
+                    | SELECT *, row_number() OVER (PARTITION BY owner, version ORDER BY stamp DESC) AS rn
+                    | FROM ($input)) r WHERE rn = 1""".stripMargin
+    def query(history: String) = sql(
+      s"""SELECT md5(cast(concat(coalesce(f.owner, 'missing'), '-',
+         | coalesce(cast(f.version AS STRING), 'missing')) AS STRING)) AS digest,
+         | f.owner, f.version, f.stamp, d.label
+         |FROM ($history) f LEFT JOIN (VALUES ('a','x'),('a','y')) d(id,label) ON f.owner = d.id
+         |LEFT JOIN (VALUES (1), (2)) o(k) ON f.version = o.k""".stripMargin
+    )
+    val keys = sql(
+      "SELECT md5('a-1') digest, 'a' owner, 1 version UNION ALL SELECT md5('missing-1'), NULL, 1 " +
+        "UNION ALL SELECT md5('a-1'), 'z', 1"
+    )
+    val current  = query(ranked)
+    val selected = UnionRepairKeys.restrict(current, keys, rankedLookup = true)
+    val expected = current.where("version = 1 AND (owner = 'a' OR owner IS NULL)")
+    selected.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(selected).count() shouldBe 0L
+    def rankInput(rows: org.apache.spark.sql.DataFrame): Long = {
+      val child = rows.queryExecution.analyzed.collect { case w: Window => w.child }.last
+      StreamingDatasetAccess.ofRows(spark, child).count()
+    }
+    rankInput(selected) shouldBe 3L
+
+    val history = query(s"""SELECT owner, version, lag(stamp) OVER (PARTITION BY owner ORDER BY version) AS stamp
+                           | FROM ($ranked)""".stripMargin)
+    val byOwner = UnionRepairKeys.restrict(history, sql("SELECT 'a' owner"), rankedLookup = true)
+    val days    = history.where("owner = 'a'")
+    byOwner.exceptAll(days).count() shouldBe 0L
+    days.exceptAll(byOwner).count() shouldBe 0L
+    rankInput(byOwner) shouldBe 3L
+    val byDay = UnionRepairKeys.restrict(history, sql("SELECT 'a' owner, 2 version"), rankedLookup = true)
+    val last  = days.where("version = 2")
+    byDay.exceptAll(last).count() shouldBe 0L
+    last.exceptAll(byDay).count() shouldBe 0L
   }
 
   it("repairs a non-null fact key when a dimension also deletes unmatched NULL keys") {

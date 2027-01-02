@@ -782,7 +782,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
                 keepDistinct = grid.isDefined || expanded,
                 exactCalendar = exactCalendar
               ) { staged =>
-                UnionRepairKeys.restrict(rows, staged)
+                UnionRepairKeys.restrict(rows, staged, rankedLookup = ranked && reason == "digest_key_repair")
               }
             } { o =>
               val moved = groupDelta(sources, sourceOf).exists {
