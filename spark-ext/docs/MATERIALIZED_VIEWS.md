@@ -1832,6 +1832,14 @@ those inputs:
   win over its stored winner, so the state pays off only where appended rows
   often don't.
 
+For summarized repairs, partition columns derived solely from the leftmost
+aggregate can bound the target scan to the reached keys' old and new locations.
+The old locations come from summary state at the view's accepted input cut,
+never a newer generation left by an interrupted refresh. Missing state,
+partition expressions that also depend on a joined summary, or bounds above
+1,024 locations or 128 KiB per cut retain the unbounded incremental repair.
+A changed winner's new date or region alone never bounds removal of its old row.
+
 The view must not read the clock, and CREATE must have found it tie-free, as
 `INCREMENTAL STRICT` requires (`tie_dependent` is `false` in refresh evidence).
 Its keys must have an exact type: not `FLOAT` or `DOUBLE`, a collated string
