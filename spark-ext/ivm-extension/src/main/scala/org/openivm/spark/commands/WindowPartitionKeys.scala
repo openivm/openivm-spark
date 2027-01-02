@@ -4938,7 +4938,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     )
 
   // Determinism alone does not make a predicate safe on transient change images.
-  private def safeProbe(e: Expression): Boolean = candidateProbe(e, jsonKey = false)
+  private[commands] def safeProbe(e: Expression): Boolean = candidateProbe(e, jsonKey = false)
 
   private def candidateProbe(e: Expression, jsonKey: Boolean): Boolean = e match {
     // Only the discovery projection may decode a JSON key. Never move a

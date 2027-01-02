@@ -87,6 +87,8 @@ private[commands] object ClockedCdf {
     def changes(input: Inputs): Option[Result]
   }
 
+  final case class RankChanges(read: CdfChangeBatch => DataFrame, stage: DataFrame => DataFrame)
+
   final case class Inputs(
       spark: SparkSession,
       meta: MvMetadata,
@@ -118,7 +120,8 @@ private[commands] object ClockedCdf {
       rowsProven: Boolean = false,
       calendarFeedTarget: Option[Snapshot] = None,
       // Only a verified cut without rewrites, metadata drift or skipped mutations can supply these rows.
-      appended: Option[CdfChangeBatch => DataFrame] = None
+      appended: Option[CdfChangeBatch => DataFrame] = None,
+      rankChanges: Option[RankChanges] = None
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
