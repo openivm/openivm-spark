@@ -9,9 +9,11 @@ import org.openivm.spark.common.{DeltaSourceChanges, DeltaTableVersion, FeatureG
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class ForeignAdaptiveOverwriteControl extends IvmParitySpecBase("foreign-adaptive-control") with CdfMode {
-  override protected def extraSparkConf = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+  override protected def extraSparkConf = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.ProfileRefreshKey -> "true", LeftJoinAffectedKeys.EnabledKey -> "true",
+    NestedLeftJoinAffectedKeys.PhysicalKeysEnabled -> "true", AppendOnlyProjection.EnabledKey -> "true")
 
-  for (cdf <- Seq(true, false); adaptive <- Seq(false, true); shape <- Seq("project", "grouped", "clocked")) {
+  for (shape <- Seq("left", "project", "grouped", "clocked"); cdf <- Seq(true, false); adaptive <- Seq(false,true)) {
     it(s"reads an unsigned overwrite (CDF=$cdf, adaptive=$adaptive, $shape)") {
       EvaluationClock.withFixedClock(Instant.parse("2026-03-10T10:30:00Z")) {
         val hash = "02710271027102710271027102710271"
@@ -21,12 +23,24 @@ class ForeignAdaptiveOverwriteControl extends IvmParitySpecBase("foreign-adaptiv
         val from = s"$src$options"
         sql(s"CREATE TABLE $src (d DATE,v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='$cdf')")
         sql(s"INSERT INTO $src VALUES (DATE '2026-03-03',10),(DATE '2026-03-03',10),(DATE '2026-03-01',30)")
+        val dim = s"${name}_labels"
+        val lookup = s"${name}_lookup"
+        if (shape == "left") {
+          sql(s"CREATE TABLE $dim (v INT, label STRING) USING DELTA")
+          sql(s"INSERT INTO $dim VALUES (10,'a'),(10,'a'),(20,'b')")
+          sql(s"CREATE MATERIALIZED VIEW $lookup REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM $dim")
+        }
         val body = shape match {
+          case "left" => s"SELECT f.d,f.v,l.label FROM $from f LEFT JOIN $lookup l ON f.v=l.v"
           case "project" => s"SELECT d,v FROM $from"
           case "grouped" => s"SELECT d,COUNT(*) AS n,SUM(v) AS v FROM $from GROUP BY d"
           case "clocked" => s"SELECT d,COUNT(*) AS n,SUM(v) AS v FROM $from WHERE d >= date_sub(current_date(),7) GROUP BY d"
         }
         sql(s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT AS $body")
+        if (shape == "left") {
+          sql(s"INSERT INTO $dim VALUES (20,'c')")
+          refreshMv(lookup)
+        }
         val input = DeltaTableVersion.registeredDeltaLogOption(spark,src).get
         val txn = input.startTransaction(None,None)
         txn.metadata.configuration("delta.enableChangeDataFeed") shouldBe cdf.toString
@@ -41,8 +55,9 @@ class ForeignAdaptiveOverwriteControl extends IvmParitySpecBase("foreign-adaptiv
         val info = actions.collectFirst { case i: CommitInfo => i }.get
         info.operation shouldBe "WRITE"
         info.userMetadata.forall(_.isEmpty) shouldBe true
-        sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome") shouldBe "incremental_executed"
+        val outcome = sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome")
         assertMvCorrect(name,body.replace(from,src).replace("current_date()","DATE '2026-03-10'"))
+        outcome shouldBe (if (cdf) "incremental_executed" else "correctness_repair_executed")
       }
     }
   }
