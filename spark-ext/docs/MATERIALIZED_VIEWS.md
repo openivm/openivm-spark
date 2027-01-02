@@ -4536,7 +4536,9 @@ rather than running an upstream join again to measure it. At least 1,048,576 row
 and a reader larger than twice the target average are required; the target leaves
 about 65,536 rows per task. Only whole-reducer reads through deterministic
 projections are eligible. Local or already split shuffle reads, filters, unknown
-statistics and refused builds retain their existing execution. The
+statistics and refused builds retain their existing execution. Rebalancing also
+requires `spark.sql.execution.sortBeforeRepartition=true`, so replay does not
+depend on an unordered probe's original iteration order. The
 `row-balanced probe partitions` metric reports when the extra round-robin shuffle
 is used.
 
@@ -4547,8 +4549,11 @@ plans hundreds of file splits. For its own batch statements, OpenIVM can distrib
 such input rows before a native Cartesian or supported broadcast nested-loop join.
 It leaves user queries and streaming plans unchanged.
 
-Complete Delta file row counts nominate large, concentrated scans through
-deterministic projections and filters. Where Delta has stripped those statistics,
+Complete Delta file row counts from an already prepared scan nominate large,
+concentrated inputs through deterministic projections and filters. Unprepared
+indexes, changed prepared filters and filters containing subqueries are left
+unchanged; nomination never asks Delta to list or reselect files.
+Where Delta has stripped those statistics,
 at least 16 MiB of selected file bytes and a concentrated file nominate the scan
 instead; no new metadata query or snapshot read is required. A counts-only scan
 then measures the actual rows per partition. Inputs below 1,048,576 rows, or whose
@@ -4558,6 +4563,8 @@ Spark's round-robin shuffle spreads them over at most Spark's default parallelis
 least about 65,536 rows per target task. This adds one narrow scan pass for a
 nominated input, not a second evaluation of an arbitrary join or aggregate. A
 Cartesian join is eligible only when its other input has one partition.
+When `spark.sql.execution.sortBeforeRepartition=false`, neither the counts pass
+nor the rebalancing shuffle is added.
 
 ## Skewed existence joins
 

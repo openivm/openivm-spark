@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, RoundRobinPar
 import org.apache.spark.sql.execution.{RDDScanExec, SparkPlan, SQLExecution, UnaryExecNode}
 import org.apache.spark.sql.execution.exchange.{REPARTITION_BY_NUM, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
+import org.apache.spark.sql.internal.SQLConf
 
 /** Split rows, not file ranges: a large Parquet row group can leave most file-split tasks empty. */
 case class BalancedJoinInputExec(child: SparkPlan, maxPartitions: Int) extends UnaryExecNode {
@@ -20,6 +21,7 @@ case class BalancedJoinInputExec(child: SparkPlan, maxPartitions: Int) extends U
   )
 
   override protected def doExecute(): RDD[InternalRow] = {
+    if (!SQLConf.get.sortBeforeRepartition) return child.execute()
     val rows = child.execute()
     val (count, largest) = rows
       .mapPartitions { input =>

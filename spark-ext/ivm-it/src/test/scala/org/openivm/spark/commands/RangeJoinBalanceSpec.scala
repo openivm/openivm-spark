@@ -10,12 +10,19 @@ import org.apache.spark.sql.catalyst.plans.physical.UnknownPartitioning
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
-import org.apache.spark.sql.execution.joins.{BalancedJoinInputExec, BroadcastNestedLoopJoinExec, CartesianProductExec}
+import org.apache.spark.sql.execution.exchange.ValidateRequirements
+import org.apache.spark.sql.execution.joins.{
+  BalancedJoinInputExec,
+  BroadcastNestedLoopJoinExec,
+  CartesianProductExec,
+  SortMergeJoinExec
+}
+import org.apache.spark.sql.execution.window.WindowExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common.FeatureGate
-import org.openivm.spark.optimizer.BalanceRangeJoinInputs
+import org.openivm.spark.optimizer.{BalanceRangeJoinInputs, BroadcastBoundedSides}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.jdk.CollectionConverters._
@@ -45,6 +52,7 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
     val source = spark
       .range(0L, rowCount, 1L, 1)
       .selectExpr(
+        "id AS uid",
         "CAST(CASE WHEN id % 16 < 2 THEN NULL ELSE id DIV 2 END AS INT) AS k",
         "CAST(CASE WHEN id % 32 < 4 THEN NULL ELSE (id DIV 2) % 7 END AS INT) AS payload",
         "xxhash64(id) AS ballast",
@@ -303,6 +311,58 @@ class RangeJoinBalanceSpec extends IvmParitySpecBase("range-join-balance") with 
         inputs.foreach(_.metrics("balancedPartitions").value should be > 1L)
         val keys = actual.collect().map(row => if (row.isNullAt(0)) Int.MaxValue else row.getInt(0)).toSeq
         keys shouldBe keys.sorted
+      }
+    }
+
+    it("adds neither a count pass nor an exchange when round-robin input sorting is disabled") {
+      val settings = Map("spark.sql.execution.sortBeforeRepartition" -> "false")
+      val query = s"""SELECT /*+ BROADCAST(b) */ s.uid, s.k, b.lo
+                     |FROM $skewed s LEFT JOIN $bounds b ON s.k >= b.lo AND s.k <= b.hi""".stripMargin
+      check(query, settings) { (_, before, after, plan) =>
+        before.sum should be >= rowCount
+        after shouldBe before
+        wrappers(plan) shouldBe empty
+      }
+      owned(settings) { session =>
+        val scan = nodes(session.table(skewed).queryExecution.executedPlan)
+          .collectFirst { case file: FileSourceScanExec => file }
+          .getOrElse(fail("missing Delta scan"))
+        val original = scan.execute()
+        val input    = BalancedJoinInputExec(scan, 4)
+        input.execute() should be theSameInstanceAs original
+        input.metrics.values.foreach(_.value shouldBe 0L)
+      }
+    }
+
+    it("retains window ordering and co-partitioning above an outer range join and a forced merge join") {
+      val query =
+        s"""WITH ranged AS (
+           |  SELECT /*+ BROADCAST(b) */ s.uid, s.k, s.payload, b.lo
+           |  FROM $skewed s LEFT JOIN $bounds b ON s.k >= b.lo AND s.k <= b.hi
+           |), ranked AS (
+           |  SELECT k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY uid, lo) AS rn FROM ranged
+           |), totals AS (
+           |  SELECT k, COUNT(*) AS n, SUM(rn) AS rank_sum FROM ranked GROUP BY k
+           |), lookup AS (
+           |  SELECT /*+ REPARTITION(7, k) */ CAST(id AS INT) AS k FROM range(0, ${rowCount / 2}, 1, 9)
+           |)
+           |SELECT /*+ MERGE(t, d) */ t.k, t.n, t.rank_sum
+           |FROM totals t JOIN lookup d ON t.k = d.k""".stripMargin
+      check(
+        query,
+        Map(
+          "spark.sql.adaptive.enabled"                    -> "true",
+          "spark.sql.adaptive.coalescePartitions.enabled" -> "true",
+          "spark.sql.adaptive.skewJoin.enabled"           -> "true",
+          BroadcastBoundedSides.BudgetKey                 -> "0"
+        )
+      ) { (_, _, _, plan) =>
+        wrappers(plan) should not be empty
+        wrappers(plan).foreach(_.metrics("balancedPartitions").value should be > 1L)
+        nodes(plan).exists(_.isInstanceOf[WindowExec]) shouldBe true
+        val merges = nodes(plan).collect { case join: SortMergeJoinExec => join }
+        merges should not be empty
+        merges.foreach(join => ValidateRequirements.validate(join) shouldBe true)
       }
     }
   }

@@ -170,7 +170,7 @@ case class BudgetedHashJoinExec(
   /** Use completed shuffle statistics, never another evaluation of an upstream join or aggregate. */
   private def balancedProbe(plan: SparkPlan, input: RDDScanExec): SparkPlan = {
     if (
-      !FeatureGate.enabled(session) || !condition.forall(_.deterministic) ||
+      !FeatureGate.enabled(session) || !SQLConf.get.sortBeforeRepartition || !condition.forall(_.deterministic) ||
       !SQLConf.get.getConfString(FeatureGate.TextScanGuardScopeKey, "false").equalsIgnoreCase("true")
     ) return input
     val candidate = probeShuffle(plan).flatMap { read =>

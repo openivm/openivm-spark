@@ -1,6 +1,7 @@
 package org.apache.spark.sql.execution.joins
 
 import org.apache.spark.rdd.RDD
+import org.apache.spark.ShuffleDependency
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{
   Add,
@@ -123,6 +124,12 @@ class BudgetedHashJoinBalanceSpec extends IvmParitySpecBase("budgeted-join-balan
       .collect()
       .toSeq
 
+  private def shuffleIds(rows: RDD[_]): Set[Int] =
+    rows.dependencies.flatMap {
+      case dependency: ShuffleDependency[_, _, _] => shuffleIds(dependency.rdd) + dependency.shuffleId
+      case dependency                             => shuffleIds(dependency.rdd)
+    }.toSet
+
   private def check(
       probe: SparkPlan,
       kind: JoinType = Inner,
@@ -177,10 +184,12 @@ class BudgetedHashJoinBalanceSpec extends IvmParitySpecBase("budgeted-join-balan
     try {
       val after        = partitionCounts(actualRows)
       val expectedRows = native.execute().map(_.copy())
-      val before       = partitionCounts(expectedRows)
-      val schema       = StructType(join.output.map(a => StructField(a.name, a.dataType, a.nullable)))
-      val actual       = StreamingDatasetAccess.fromInternalRows(spark, actualRows, schema)
-      val expected     = StreamingDatasetAccess.fromInternalRows(spark, expectedRows, schema)
+      if (settings.get("spark.sql.execution.sortBeforeRepartition").contains("false"))
+        shuffleIds(actualRows) shouldBe shuffleIds(expectedRows)
+      val before   = partitionCounts(expectedRows)
+      val schema   = StructType(join.output.map(a => StructField(a.name, a.dataType, a.nullable)))
+      val actual   = StreamingDatasetAccess.fromInternalRows(spark, actualRows, schema)
+      val expected = StreamingDatasetAccess.fromInternalRows(spark, expectedRows, schema)
       actual.exceptAll(expected).count() shouldBe 0L
       expected.exceptAll(actual).count() shouldBe 0L
       before.sum should be > 0L
@@ -247,6 +256,11 @@ class BudgetedHashJoinBalanceSpec extends IvmParitySpecBase("budgeted-join-balan
 
   it("leaves ordinary, disabled, nondeterministic and unmeasured probes on their original reader tasks") {
     check(reader(largeStage), balanced = false, settings = Map(FeatureGate.TextScanGuardScopeKey -> "false"))
+    check(
+      reader(largeStage),
+      balanced = false,
+      settings = Map("spark.sql.execution.sortBeforeRepartition" -> "false")
+    )
     val conf     = SparkSessionAccess.contextConf(spark)
     val previous = conf.getOption(FeatureGate.EnabledKey)
     try {

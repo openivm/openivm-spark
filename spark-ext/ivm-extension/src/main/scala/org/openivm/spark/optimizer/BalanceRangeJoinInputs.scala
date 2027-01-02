@@ -1,10 +1,11 @@
 package org.openivm.spark.optimizer
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.expressions.{ExpressionSet, PlanExpression}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.delta.files.TahoeFileIndex
+import org.apache.spark.sql.delta.stats.PreparedDeltaFileIndex
 import org.apache.spark.sql.execution.{
   ColumnarToRowExec,
   FileSourceScanExec,
@@ -34,18 +35,23 @@ final class BalanceRangeJoinInputs(session: SparkSession) extends Rule[SparkPlan
 
   private def candidate(plan: SparkPlan, cores: Int): Boolean =
     scan(plan).exists { scan =>
+      val filters = scan.partitionFilters ++ scan.dataFilters
       scan.relation.location match {
-        case index: TahoeFileIndex =>
-          val files  = index.matchingFiles(scan.partitionFilters, scan.dataFilters)
-          val counts = files.map(_.numLogicalRecords)
-          // Delta normally strips row statistics from prepared scans. File bytes can nominate
-          // a counts pass without another metadata query or an unpinned snapshot read.
-          val (sizes, minimum) =
-            if (counts.forall(_.isDefined))
-              (counts.flatten.map(BigInt(_)), BigInt(BalancedJoinInputExec.MinRows))
-            else (files.map(f => BigInt(f.size)), BigInt(16L << 20))
-          val total = sizes.sum
-          sizes.nonEmpty && sizes.forall(_ >= 0) && total >= minimum && sizes.max > (total / cores) * 2
+        case index: PreparedDeltaFileIndex if !filters.exists(_.exists(_.isInstanceOf[PlanExpression[_]])) =>
+          val prepared = index.preparedScan
+          val current  = ExpressionSet(filters)
+          (current == prepared.allFilters || current == prepared.filtersUsedForSkipping) && {
+            // matchingFiles can reselect files or evaluate an unfinished pruning subquery.
+            val files  = prepared.files.distinct
+            val counts = files.map(_.numLogicalRecords)
+            // Delta normally strips row statistics from prepared scans; bytes only nominate a counts pass.
+            val (sizes, minimum) =
+              if (counts.forall(_.isDefined))
+                (counts.flatten.map(BigInt(_)), BigInt(BalancedJoinInputExec.MinRows))
+              else (files.map(f => BigInt(f.size)), BigInt(16L << 20))
+            val total = sizes.sum
+            sizes.nonEmpty && sizes.forall(_ >= 0) && total >= minimum && sizes.max > (total / cores) * 2
+          }
         case _ => false
       }
     }
@@ -66,7 +72,7 @@ final class BalanceRangeJoinInputs(session: SparkSession) extends Rule[SparkPlan
 
   override def apply(plan: SparkPlan): SparkPlan = {
     if (
-      !FeatureGate.enabled(session) ||
+      !FeatureGate.enabled(session) || !SQLConf.get.sortBeforeRepartition ||
       !SQLConf.get.getConfString(FeatureGate.TextScanGuardScopeKey, "false").equalsIgnoreCase("true") ||
       plan.exists(_.logicalLink.exists(_.isStreaming))
     ) return plan
