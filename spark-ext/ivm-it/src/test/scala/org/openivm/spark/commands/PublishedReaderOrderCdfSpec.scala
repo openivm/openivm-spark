@@ -141,6 +141,51 @@ class PublishedReaderOrderCdfSpec extends IvmParitySpecBase("published-reader-or
     }
   }
 
+  it("binds named joins and groups by Delta path across a published middle column") {
+    sql("CREATE TABLE pro_join_src USING DELTA AS SELECT 1 AS k,7 AS extra,9 AS v")
+    sql("CREATE TABLE pro_join_dim USING DELTA AS SELECT 1 AS k,0 AS extra UNION ALL SELECT 2,8")
+    sql(
+      "CREATE TABLE pro_join_out USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS SELECT k,v FROM pro_join_src"
+    )
+    val readers = Seq(
+      "pro_join_direct" -> "WITH d AS (SELECT k FROM pro_join_dim) SELECT t.k,t.v FROM pro_join_out t JOIN d ON t.k=d.k",
+      "pro_join_cte" -> "WITH q AS (SELECT * FROM pro_join_out) SELECT q.k,q.v FROM q JOIN pro_join_dim d ON q.k=d.k",
+      "pro_join_sum" -> "WITH q AS (SELECT * FROM pro_join_out) SELECT k,SUM(v) AS total FROM q GROUP BY k"
+    )
+    readers.foreach { case (reader, query) =>
+      sql(s"""CREATE MATERIALIZED VIEW $reader TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')
+             |REFRESH POLICY INCREMENTAL STRICT AS $query""".stripMargin)
+    }
+    val log   = DeltaTableVersion.registeredDeltaLogOption(spark, "pro_join_out").get
+    val start = log.update()
+    sql("INSERT INTO pro_join_src VALUES (2,8,10)")
+    publish("pro_join", "k,extra,v")
+    val end     = log.update()
+    val encoded = "__fabric_encoded__pro_7d1f.pro_join_out"
+    val dim     = "default.pro_join_dim"
+    val lookup  = DeltaTableVersion.registeredDeltaLogOption(spark, dim).get.update()
+    def check(query: String): Unit =
+      SourceFingerprint.requirePublicationOrder(
+        spark,
+        meta("pro_join_cte").copy(querySql = query),
+        Map(encoded -> end.schema, dim                       -> lookup.schema),
+        Map(encoded -> start.version, dim                    -> lookup.version),
+        Map(encoded -> end, dim                              -> lookup),
+        Map(encoded -> start.schema.fieldNames.toVector, dim -> lookup.schema.fieldNames.toVector)
+      )
+    val table = "spark_catalog.default.pro_join_out"
+    intercept[AnalysisException](check(s"SELECT k,v FROM $table NATURAL JOIN pro_join_dim")).getMessage should include(
+      "INCOMPATIBLE_VIEW_SCHEMA_CHANGE"
+    )
+    readers.foreach { case (reader, query) =>
+      withClue(reader) {
+        check(query.replace("pro_join_out", table))
+        refresh(reader) shouldBe "incremental_executed"
+        assertMvCorrect(reader, query)
+      }
+    }
+  }
+
   it("keeps a named CTE incremental after an ordinary source gains an unread leading column") {
     sql("CREATE TABLE pro_ordinary USING DELTA AS SELECT 1 AS k,9 AS v")
     val body = "WITH q AS (SELECT k FROM pro_ordinary) SELECT k FROM q"
