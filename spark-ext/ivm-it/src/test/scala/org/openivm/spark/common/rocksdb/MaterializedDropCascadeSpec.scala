@@ -74,10 +74,10 @@ abstract class MaterializedDropCascadeScenarios extends IvmParitySpecBase("mv-dr
     try {
       discovered.await(30, TimeUnit.SECONDS) shouldBe true
       drop("b") shouldBe Seq(s"spark_catalog.$db.shared")
-      drop("shared") shouldBe empty
-      intercept[AnalysisException](
-        sql(s"DROP MATERIALIZED VIEW $db.shared RESTRICT").collect()
-      ).getSqlState shouldBe "42P01"
+      for (behaviour <- Seq("CASCADE", "RESTRICT"))
+        intercept[AnalysisException](
+          sql(s"DROP MATERIALIZED VIEW $db.shared $behaviour").collect()
+        ).getSqlState shouldBe "42P01"
       resume.countDown()
       first.get(90, TimeUnit.SECONDS) shouldBe Seq(s"spark_catalog.$db.only_a")
       assertMvCorrect(s"$db.keep", "SELECT 1 AS id")

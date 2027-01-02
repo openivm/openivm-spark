@@ -194,6 +194,10 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
       )(sql(reclaim))
     }.getMessage should include("stop reclaim")
     refusesSecondPublisher("pubclaim_second", out, next)
+    // An unrelated view that an earlier build registered without its table's ID doesn't keep others from publishing.
+    sql("CREATE MATERIALIZED VIEW pubclaim_legacy AS SELECT k FROM pubclaim_src")
+    val legacy = meta("pubclaim_legacy")
+    MvCatalog.upsert(spark, legacy.copy(properties = legacy.properties - MvMetadata.TargetDeltaTableIdKey))
     sql(reclaim)
     assertMvCorrect(out, next)
   }

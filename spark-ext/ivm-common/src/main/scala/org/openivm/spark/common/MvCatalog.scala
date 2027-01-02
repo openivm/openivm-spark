@@ -2128,12 +2128,6 @@ object MvCatalog {
   def listReadOnly(spark: SparkSession): Seq[MvMetadata] =
     committedCatalog(spark).fold(backend(spark).listReadOnly(spark))(_.views)
 
-  /** The Delta table ID a registration names, which every registration records. */
-  private[spark] def generation(meta: MvMetadata): String =
-    meta.properties.get(MvMetadata.TargetDeltaTableIdKey).filter(_.nonEmpty).getOrElse {
-      throw new IllegalStateException(s"Missing Delta generation for ${meta.name}")
-    }
-
   /** Whether no registration matches, proven from every one of them: an unreadable registration fails. */
   private[spark] def noneRegistered(spark: SparkSession)(matches: MvMetadata => Boolean): Boolean =
     if (FeatureGate.deltaCatalogEnabled(spark)) DeltaMvCatalogBackend.noneRegistered(spark, matches)

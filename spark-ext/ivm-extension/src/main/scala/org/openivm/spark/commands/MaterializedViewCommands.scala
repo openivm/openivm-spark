@@ -11909,7 +11909,7 @@ case class RefreshMaterializedViewCommand(
           held,
           inputCut -- held.keySet
         )
-        new ExactTextCdf.Cut(meta, captured)
+        new ExactTextCdf.Cut(meta, captured, refreshStartHeads.head(meta.location))
       }
       // The stored rows of the recorded version, read where proven maintenance kept them after log cleanup (#315).
       lazy val textTargetVersion = MvStateLag.readVersion(meta, refreshStartHeads.head(meta.location))
@@ -24977,14 +24977,13 @@ case class DropMaterializedViewCommand(
             case None if retainedRemoval.nonEmpty =>
               outcome = "drop_unpublished_retained_input"
               retainedRemoval.get
-            case None if allowCascade && !MvCatalog.relationExists(spark, sqlIdent(name)) && candidate.forall {
+            case None if allowCascade && !MvCatalog.relationExists(spark, sqlIdent(name)) && candidate.exists {
                   case (meta, _, _) =>
                     val path = new Path(meta.location)
                     !path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path) &&
                     (!meta.usesBackingDataTable || !MvCatalog.relationExists(spark, sqlIdent(dataTableId(name))))
                 } =>
               outcome = "drop_missing_ignored"
-              if (ifExists && candidate.isEmpty) reclaimInterruptedCreates(spark, name)
               OpenIvmStateSync.retryDropBackup(spark)
             case None if ifExists =>
               outcome = "drop_missing_ignored"

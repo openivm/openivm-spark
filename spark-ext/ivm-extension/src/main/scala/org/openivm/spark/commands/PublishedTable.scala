@@ -113,7 +113,7 @@ private[commands] object PublishedTable {
     val released = meta.properties.contains(Previous)
     require(
       MvCatalog.noneRegistered(spark) { other =>
-        def is(id: String) = MvCatalog.generation(other) == id
+        def is(id: String) = other.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(id)
         def waits          = owner.forall(id => Seq(Prior, RetiredOwner).exists(other.properties.get(_).contains(id)))
         !is(own) && (if (owner.exists(is)) !released else intendsDestination(other, path) && waits)
       },

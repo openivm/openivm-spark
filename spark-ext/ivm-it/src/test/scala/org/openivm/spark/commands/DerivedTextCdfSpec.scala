@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.FeatureGate
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class DerivedTextCdfSpec extends IvmParitySpecBase("derived-text-cdf") with CdfMode {
@@ -57,6 +58,28 @@ class DerivedTextCdfSpec extends IvmParitySpecBase("derived-text-cdf") with CdfM
       sql(s"DELETE FROM $src WHERE id IN (4,5)")
       check()
       queries.foreach { case (kind, _) => sql(s"DROP MATERIALIZED VIEW dtc_${label}_$kind") }
+    }
+  }
+
+  it("refreshes derived text of a view registered without its table ID") {
+    sql("CREATE TABLE dtl_src (id INT, v STRING) USING DELTA")
+    sql("CREATE TABLE dtl_peer (id INT, v STRING) USING DELTA")
+    for (t <- Seq("dtl_src", "dtl_peer")) sql(s"INSERT INTO $t VALUES (1,'a'),(2,NULL)")
+    val queries = Seq(
+      "join"  -> "SELECT upper(s.v) AS u FROM dtl_src s JOIN dtl_peer d ON s.id = d.id",
+      "union" -> "SELECT v FROM dtl_src WHERE id<2 UNION ALL SELECT v FROM dtl_src WHERE id>=2"
+    )
+    for ((kind, query) <- queries; policy <- Seq("AUTO", "INCREMENTAL STRICT")) {
+      val mv = s"dtl_${kind}_${policy.takeRight(6).toLowerCase}"
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY $policy AS $query")
+      val meta = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+      MvCatalog.upsert(spark, meta.copy(properties = meta.properties - MvMetadata.TargetDeltaTableIdKey))
+    }
+    sql("INSERT INTO dtl_src VALUES (1,'b'),(3,'c')")
+    ExactTextCdf.forgetProofsForTesting()
+    for ((kind, query) <- queries; policy <- Seq("auto", "strict")) withClue(s"$kind/$policy: ") {
+      refreshMv(s"dtl_${kind}_$policy")
+      assertMvCorrect(s"dtl_${kind}_$policy", query)
     }
   }
 }
