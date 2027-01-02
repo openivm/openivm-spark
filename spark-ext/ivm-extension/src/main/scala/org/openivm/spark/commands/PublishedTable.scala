@@ -9,6 +9,7 @@ import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, OptimisticTransact
 import org.apache.spark.sql.delta.actions.{Action, Metadata}
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.common.{
+  DeltaCommitClassifier,
   DeltaSourceChanges,
   DeltaSourcePolicy,
   DeltaTableVersion,
@@ -449,11 +450,14 @@ private[commands] object PublishedTable {
           }
           replaceable(spark, meta, head, retired)
         }
-        val net = first || fresh || PublishedChanges.comparable(schema) && (retake || attached && !rebuild)
+        val net =
+          first || fresh || PublishedChanges.comparable(schema) && attached && !retake && !rebuild
+        val tag = if (net) DeltaSourceChanges.NetPublication else DeltaSourceChanges.WholePublication
         val operation = DeltaOperations.Write(
           SaveMode.Overwrite,
           Some(txn.metadata.partitionColumns),
-          userMetadata = Some(if (net) DeltaSourceChanges.NetPublication else DeltaSourceChanges.WholePublication)
+          userMetadata =
+            Some((Seq(tag) ++ spark.conf.getOption(DeltaCommitClassifier.CommitUserMetadataKey)).mkString(";"))
         )
         val version = txn.commit(actions, operation)
         CommandConcurrencyInjection.publicationCommit(committed = true)
