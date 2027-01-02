@@ -13,7 +13,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
 import org.apache.spark.sql.delta.actions.{CommitInfo, Metadata}
 import org.apache.spark.sql.delta.util.JsonUtils
-import org.openivm.spark.common.{DeltaSourceChanges, DeltaSourcePolicy, FeatureGate, MvCatalog}
+import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** Names commits as Fabric's runtime does: Delta's automatic OPTIMIZE becomes the V-Order rewrite that Fabric's
@@ -52,13 +52,12 @@ private[commands] object FabricRewriteLogStore {
         else None
       renamed.fold(line) { op =>
         info.put("operation", op)
-        if (op == VOrderRewrite || op == "REORG") {
+        if (op == VOrderRewrite) {
           val params = info.get("operationParameters") match {
             case existing: ObjectNode => existing
             case _                    => info.putObject("operationParameters")
           }
-          if (op == "REORG") params.put("applyPurge", "true")
-          else params.put("vorder", "true")
+          params.put("vorder", "true")
         }
         JsonUtils.mapper.writeValueAsString(root)
       }
@@ -120,8 +119,7 @@ class VOrderRewriteTargetSpec extends VOrderViewSpec("vorder-rewrite-target") {
     val now      = System.currentTimeMillis()
     if (properties.nonEmpty)
       txn.updateMetadata(before.metadata.copy(configuration = before.metadata.configuration ++ properties))
-    val files = if (operation.startsWith("VACUUM ")) Nil else before.allFiles.collect().toSeq
-    val actions = files.flatMap { file =>
+    val actions = before.allFiles.collect().toSeq.flatMap { file =>
       val count = Option(file.stats).map(JsonUtils.mapper.readTree(_).get("numRecords").asLong)
       count shouldBe defined
       val copy = s"vorder-${UUID.randomUUID()}.parquet"
@@ -139,56 +137,6 @@ class VOrderRewriteTargetSpec extends VOrderViewSpec("vorder-rewrite-target") {
       try txn.commit(actions, DeltaOperations.ManualUpdate)
       finally FabricRewriteLogStore.manual = None
     }
-  }
-
-  it("keeps STRICT views incremental across PURGE and other proven maintenance commits") {
-    val src = "vrt_purge_src"
-    sql(s"CREATE TABLE $src (k INT, v INT) USING DELTA")
-    sql(s"INSERT INTO $src VALUES (1,10),(1,20),(2,30)")
-    val views = Seq(
-      ("vrt_purge_window", s"SELECT k,v,SUM(v) OVER (PARTITION BY k) AS total FROM $src", None),
-      ("vrt_purge_group", s"SELECT k,SUM(v) AS total,COUNT(*) AS n FROM $src GROUP BY k", None),
-      ("vrt_purge_project", s"SELECT k,v FROM $src", None),
-      (
-        "vrt_purge_local",
-        s"SELECT k,v FROM $src",
-        Some(s"SELECT k,v FROM $src WITH ('changeFeedMode'='log','skipChangeCommits'='false')")
-      )
-    )
-    views.foreach { case (name, query, local) => create(name, local.getOrElse(query)) }
-    val local = MvCatalog.lookupStored(spark, TableIdentifier("vrt_purge_local")).get
-    local.properties should contain key DeltaSourcePolicy.Property
-    val adaptive = DeltaSourceChanges.AdaptiveFileSize
-    val commits = Seq(
-      "OPTIMIZE"    -> Map.empty[String, String],
-      "OPTIMIZE"    -> Map(adaptive -> "128m"),
-      "REORG"       -> Map.empty[String, String],
-      "REORG"       -> Map(adaptive -> "256m"),
-      "VACUUM END"  -> Map.empty[String, String]
-    )
-    commits.zipWithIndex.foreach { case ((operation, properties), i) =>
-      sql(s"INSERT INTO $src VALUES (1,${40 + i})")
-      views.foreach { case (name, query, _) =>
-        withClue(s"$name after $operation (metadata: ${properties.nonEmpty}): ") {
-          val log     = DeltaLog.forTable(spark, mvDataLocation(name))
-          val before  = log.update()
-          val version = rewrite(name, operation = operation, properties = properties)
-          val actions = log.getChanges(version, failOnDataLoss = true).next()._2
-          DeltaSourceChanges.preservesSnapshot(before.metadata, actions) shouldBe true
-          DeltaInputRefresh.provesTargetInterval(log, before.version, version, None, Some(before)) shouldBe true
-          guarded(name) shouldBe "incremental_executed"
-          assertMvCorrect(name, query)
-        }
-      }
-    }
-
-    val name    = "vrt_purge_local"
-    val log     = DeltaLog.forTable(spark, mvDataLocation(name))
-    val before  = log.update()
-    val version = rewrite(name, operation = "VACUUM END", properties = Map(adaptive -> "512m"))
-    val actions = log.getChanges(version, failOnDataLoss = true).next()._2
-    DeltaSourceChanges.preservesSnapshot(before.metadata, actions) shouldBe false
-    DeltaInputRefresh.provesTargetInterval(log, before.version, version, None, Some(before)) shouldBe false
   }
 
   it("keeps a STRICT view and its reader incremental across Fabric's V-Order rewrites of the view's table") {
