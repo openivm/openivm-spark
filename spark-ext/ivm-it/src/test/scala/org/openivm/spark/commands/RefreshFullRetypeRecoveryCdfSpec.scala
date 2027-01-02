@@ -41,6 +41,37 @@ class RefreshFullRetypeRecoveryCdfSpec extends IvmParitySpecBase("refresh-full-r
 
   private def types(view: String) = spark.table(view).schema.fields.toSeq.map(f => f.name -> f.dataType)
 
+  it("rebuilds a strict star view after a publisher reorders its source columns") {
+    val source = "rfr_star_src"
+    val out    = "rfr_star_out"
+    val view   = "rfr_star_view"
+    val query  = s"SELECT * FROM $out"
+    sql(s"CREATE TABLE $source USING DELTA AS SELECT 1 AS a, 10 AS b, 100 AS c")
+    sql(
+      s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS SELECT * FROM $source"
+    )
+    sql(
+      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+    )
+    sql(
+      "CREATE MATERIALIZED VIEW rfr_star_publisher " +
+        s"TBLPROPERTIES ('openivm.publish.table'='$out', 'openivm.publish.replace'='true') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS SELECT c, b, a FROM $source"
+    )
+    intercept[AnalysisException](sql(s"REFRESH MATERIALIZED VIEW $view")).getMessage should include(
+      "INCOMPATIBLE_VIEW_SCHEMA_CHANGE"
+    )
+    sql(s"REFRESH MATERIALIZED VIEW $view FULL")
+    spark.table(view).columns.toSeq shouldBe Seq("c", "b", "a")
+    assertMvCorrect(view, query)
+    sql(s"INSERT INTO $source VALUES (2, 20, 200)")
+    refreshMv("rfr_star_publisher")
+    sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome") shouldBe
+      "incremental_executed"
+    assertMvCorrect(view, query)
+  }
+
   private def widened(table: String): Unit = {
     sql(s"CREATE TABLE $table (id INT, g STRING, a SMALLINT) USING DELTA")
     sql(s"INSERT INTO $table VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30)")
