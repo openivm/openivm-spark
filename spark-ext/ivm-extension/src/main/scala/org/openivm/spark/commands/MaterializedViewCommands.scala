@@ -5161,7 +5161,7 @@ case class CreateMaterializedViewCommand(
     if (published != name) return copy(name = published).run(spark)
     // Leave incomplete cold CREATE stores to the existing receipt-recovery guards.
     if (ifNotExists || orReplace)
-      MvCatalog.lookupStoredPublished(spark, name).foreach(MaterializedViewLifecycle.requireFeatureLevel)
+      MvCatalog.lookupPublished(spark, name).foreach(MaterializedViewLifecycle.requireFeatureLevel)
     require(
       !properties.keys.exists(_.equalsIgnoreCase(MaterializedViewLifecycle.FeatureLevelKey)),
       s"Reserved CREATE property ${MaterializedViewLifecycle.FeatureLevelKey}"

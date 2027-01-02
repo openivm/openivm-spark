@@ -68,13 +68,16 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     val newer = meta(mv)
     MvCatalog.updateProperties(spark, newer.name, newer.properties + (key -> (supported + 1).toString))
     val before = (meta(mv), mvDataVersion(mv), head(out).version)
-    sql(s"INSERT INTO $src VALUES (4)")
     def refuse(action: => Any): Unit = {
       val error = intercept[IllegalStateException](action)
       error.getMessage should include(s"requires OpenIVM feature level ${supported + 1}")
       error.getMessage should include("Use the newer OpenIVM JAR, or DROP and CREATE")
       (meta(mv), mvDataVersion(mv), head(out).version) shouldBe before
     }
+    Seq(mv, s"${spark.catalog.currentDatabase}.$mv").foreach { name =>
+      refuse(sql(cine.replace(s"EXISTS $mv ", s"EXISTS $name ")).collect())
+    }
+    sql(s"INSERT INTO $src VALUES (4)")
     refuse(sql(cine).collect())
     refuse(refreshMv(mv))
     refuse(PublishedTable.publish(spark, newer.name, None, "future-feature-level", rebuild = false))
