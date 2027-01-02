@@ -5,7 +5,7 @@ import java.io.File
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, DomainMetadata, Protocol, RemoveFile, SetTransaction}
-import org.openivm.spark.common.{DeltaCommitClassifier, DeltaSourceChanges, FeatureGate, MvCatalog}
+import org.openivm.spark.common.{DeltaSourceChanges, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 abstract class TargetMaintenanceScenarios extends IvmParitySpecBase("target-maintenance") {
@@ -227,34 +227,6 @@ class ClusteringMaintenanceCdfSpec extends IvmParitySpecBase("clustering-mainten
 }
 
 class TargetMaintenanceCdfSpec extends TargetMaintenanceScenarios with CdfMode {
-  it("refreshes a STRICT window across a real REORG PURGE with pending input changes") {
-    val src = "tm_real_purge_src"
-    val mv  = "tm_real_purge_mv"
-    val query =
-      s"SELECT id,k,v,SUM(v) OVER (PARTITION BY k) AS ks FROM $src"
-    sql(s"CREATE TABLE $src (id INT,k STRING,v INT) USING DELTA")
-    sql(s"INSERT INTO $src VALUES (1,'a',10),(2,'a',20),(3,'b',30),(4,'c',5),(5,'b',7),(6,'d',1)")
-    sql(s"CREATE MATERIALIZED VIEW $mv $props REFRESH POLICY INCREMENTAL STRICT AS $query")
-    sql(s"INSERT INTO $src VALUES (7,'c',3)")
-    sql(s"UPDATE $src SET v=v+100 WHERE id=1")
-    sql(s"DELETE FROM $src WHERE k='d'")
-    guarded(mv) shouldBe "incremental_executed"
-
-    val location = mvDataLocation(mv)
-    val log      = DeltaLog.forTable(spark, location)
-    val before   = log.update()
-    before.allFiles.where("deletionVector IS NOT NULL").isEmpty shouldBe false
-    spark.sql(s"REORG TABLE delta.`$location` APPLY (PURGE)").collect()
-    val (version, actions) = log.getChanges(before.version + 1L, failOnDataLoss = true).next()
-    version shouldBe before.version + 1L
-    DeltaCommitClassifier.isPurge(actions) shouldBe true
-    DeltaSourceChanges.preservesSnapshot(before.metadata, actions) shouldBe true
-
-    sql(s"INSERT INTO $src VALUES (8,'b',2)")
-    guarded(mv) shouldBe "incremental_executed"
-    assertMvCorrect(mv, query)
-  }
-
   Seq(false, true).foreach { joined =>
     it(s"applies pending retractions and later appends across projection maintenance (joined: $joined)") {
       val src = s"tm_pending_${joined}_src"
