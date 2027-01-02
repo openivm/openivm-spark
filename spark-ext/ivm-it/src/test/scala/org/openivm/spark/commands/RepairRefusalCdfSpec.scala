@@ -113,15 +113,17 @@ class RepairRefusalCdfSpec extends IvmParitySpecBase("repair-refusal") with CdfM
     refuses()
   }
 
-  it("records a joined-group trial under its repair family") {
-    sql("CREATE TABLE rrt_os (machine STRING, os STRING) USING DELTA")
+  it("records a grouped trial under its repair family") {
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map("spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true")
+    ) {
     sql("CREATE TABLE rrt_cores (machine STRING, cores INT) USING DELTA")
-    sql("INSERT INTO rrt_os VALUES ('a', 'x'), ('b', 'y')")
     sql("INSERT INTO rrt_cores VALUES ('a', 1), ('b', 2)")
     val view = "rrt_systems"
     val body =
-      "SELECT o.os, COUNT(*) AS n, MAX(c.cores) AS cores " +
-        "FROM rrt_os o JOIN rrt_cores c ON o.machine = c.machine GROUP BY o.os"
+      "SELECT machine, COUNT(DISTINCT cores) AS n, MAX(cores) AS hi, MIN(cores) AS lo " +
+        "FROM rrt_cores GROUP BY machine"
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
     val stored = MvCatalog.lookup(spark, identifier(view)).get
     stored.refreshType shouldBe org.openivm.spark.common.RefreshTypeCode.GroupRecompute
@@ -143,6 +145,7 @@ class RepairRefusalCdfSpec extends IvmParitySpecBase("repair-refusal") with CdfM
     trial.head.detail should include(";compute_ms=600000")
     trial.head.detail.split("repair_ms=", 2)(1).takeWhile(_ != ';').toLong should be > 0L
     added.exists(_.stepName == "window_repair_limit") shouldBe false
+    }
   }
 
   it("computes a joined group view whose repair refuses") {
