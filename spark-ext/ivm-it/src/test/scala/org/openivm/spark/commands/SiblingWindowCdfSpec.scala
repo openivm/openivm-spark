@@ -24,7 +24,89 @@ class SiblingWindowCdfSpec extends IvmParitySpecBase("sibling-window") with CdfM
       .head()
       .getAs[String]("plan")
 
-  it("accepts a struct(*) tiebreak beside a sibling window at CREATE, EXPLAIN and ALTER, and still refuses ties") {
+  it("uses one winner for a ranked CTE read both directly and through an aggregate") {
+    sql("CREATE TABLE ssk_shared (k INT, g INT, y INT, h INT, a STRING) USING DELTA")
+    sql("INSERT INTO ssk_shared VALUES (1,1,8,2,'b'),(1,1,8,2,'a'),(1,2,9,2,'c')")
+    val query =
+      """WITH r AS (
+        |  SELECT k,g,a,y FROM (
+        |    SELECT *, row_number() OVER (PARTITION BY k,g ORDER BY y DESC,h DESC) rn FROM (
+        |      SELECT *, CAST(concat('x',a) AS INT) unused FROM ssk_shared
+        |    ) s
+        |  ) ranked WHERE rn=1
+        |)
+        |SELECT x.k,x.g,x.a,z.m FROM r x LEFT JOIN (SELECT k,max(y) m FROM r GROUP BY k) z ON x.k=z.k""".stripMargin
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "true")) {
+      val view = "ssk_shared_mv"
+      explained(view, query) should include("The Materialized View can be incrementally refreshed.")
+      create(view, "INCREMENTAL STRICT", query)
+      assertMvCorrect(view, "SELECT * FROM VALUES (1,1,'a',9),(1,2,'c',9) t(k,g,a,m)")
+      sql("INSERT INTO ssk_shared VALUES (1,1,11,2,'z'),(1,1,11,2,'d')")
+      refresh(view).getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect(view, "SELECT * FROM VALUES (1,1,'d',11),(1,2,'c',11) t(k,g,a,m)")
+    }
+  }
+
+  it("uses a prior winner's key instead of forcing derived values in a nested shared window") {
+    sql("CREATE TABLE ssk_nested(k INT, id INT, t INT, v STRING) USING DELTA")
+    sql("INSERT INTO ssk_nested VALUES (1,1,8,'7'),(1,1,8,'5'),(1,2,8,'3')")
+    val query = """WITH one AS (
+      |  SELECT k,id,t,CAST(v AS INT) amount FROM (
+      |    SELECT *,row_number() OVER (PARTITION BY k,id ORDER BY t DESC) n FROM ssk_nested
+      |  ) a WHERE n=1
+      |), picked AS (
+      |  SELECT k,id,t,amount FROM (
+      |    SELECT *,row_number() OVER (PARTITION BY k ORDER BY t DESC) n FROM one
+      |  ) b WHERE n=1
+      |)
+      |SELECT x.k,x.amount,z.m FROM picked x JOIN (SELECT k,max(t) m FROM picked GROUP BY k) z ON x.k=z.k
+      |""".stripMargin
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "true")) {
+      create("ssk_nested_mv", "INCREMENTAL STRICT", query)
+      assertMvCorrect("ssk_nested_mv", "SELECT * FROM VALUES (1,5,8) t(k,amount,m)")
+      sql("INSERT INTO ssk_nested VALUES (1,2,9,'6')")
+      refresh("ssk_nested_mv").getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect("ssk_nested_mv", "SELECT * FROM VALUES (1,6,9) t(k,amount,m)")
+    }
+  }
+
+  it("does not order a shared winner by an upstream identity the query never reads") {
+    sql("CREATE TABLE ssk_identity(k INT, stamp INT, t INT, v STRING) USING DELTA")
+    sql("INSERT INTO ssk_identity VALUES (1,2,5,'4'),(1,1,5,'9')")
+    sql("""CREATE MATERIALIZED VIEW ssk_keyed TBLPROPERTIES ('openivm.contract.uniqueKey'='["stamp"]')
+      |REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM ssk_identity""".stripMargin)
+    val query = """WITH r AS (
+      |  SELECT k,t,amount FROM (
+      |    SELECT *,row_number() OVER (PARTITION BY k ORDER BY t) n
+      |    FROM (SELECT *,CAST(v AS INT) amount FROM ssk_keyed) s
+      |  ) ranked WHERE n=1
+      |)
+      |SELECT x.k,x.amount,z.m FROM (SELECT k,max(t) m FROM r GROUP BY k) z JOIN r x ON z.k=x.k""".stripMargin
+    create("ssk_identity_mv", "INCREMENTAL STRICT", query)
+    assertMvCorrect("ssk_identity_mv", "SELECT * FROM VALUES (1,4,5) t(k,amount,m)")
+    sql("UPDATE ssk_identity SET stamp=3 WHERE stamp=1")
+    refreshMv("ssk_keyed")
+    refresh("ssk_identity_mv")
+    assertMvCorrect("ssk_identity_mv", "SELECT * FROM VALUES (1,4,5) t(k,amount,m)")
+  }
+
+  it("refuses a shared winner when omitting a pruned cast leaves an observable tie") {
+    sql("CREATE TABLE ssk_partial(k INT, t INT, v STRING) USING DELTA")
+    val query = """WITH r AS (
+      |  SELECT k,t,amount FROM (
+      |    SELECT *,row_number() OVER (PARTITION BY k ORDER BY t) n
+      |    FROM (SELECT k,t,CAST(v AS INT) amount FROM ssk_partial) s
+      |  ) ranked WHERE n=1
+      |)
+      |SELECT x.k,x.amount,z.m FROM (SELECT k,max(t) m FROM r GROUP BY k) z JOIN r x ON z.k=x.k""".stripMargin
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "true")) {
+      intercept[AnalysisException](create("ssk_partial_mv", "INCREMENTAL STRICT", query)).getMessage should include(
+        "NONDETERMINISTIC_WINDOW_ORDER"
+      )
+    }
+  }
+
+  it("completes tied sibling-window orders at CREATE and EXPLAIN but never rewrites an existing view at ALTER") {
     sql("CREATE TABLE ssk_s (k STRING, t TIMESTAMP, v INT, x STRING) USING DELTA")
     sql("CREATE TABLE ssk_f (k STRING, t TIMESTAMP, v INT, x STRING) USING DELTA")
     sql(
@@ -53,17 +135,15 @@ class SiblingWindowCdfSpec extends IvmParitySpecBase("sibling-window") with CdfM
         sql(s"ALTER MATERIALIZED VIEW ${view}_auto SET REFRESH POLICY INCREMENTAL STRICT")
       }
     }
-    // Rows that still tie are refused alike.
     Seq(
-      "ssk_tied"   -> single("t DESC"),
-      "ssk_subset" -> single("t DESC, STRUCT(k, t)"),
-      "ssk_halves" -> joined("STRUCT(c.k, c.t, c.v)")
-    ).foreach { case (view, query) =>
+      ("ssk_tied", single("t DESC"), single("t DESC, STRUCT(*)")),
+      ("ssk_subset", single("t DESC, STRUCT(k, t)"), single("t DESC, STRUCT(k, t), STRUCT(*)")),
+      ("ssk_halves", joined("STRUCT(c.k, c.t, c.v)"), joined("STRUCT(c.k, c.t, c.v), STRUCT(*)"))
+    ).foreach { case (view, query, expected) =>
       withClue(s"$view: ") {
-        explained(view, query) should include("- NONDETERMINISTIC_WINDOW_ORDER:")
-        intercept[AnalysisException](create(view, "INCREMENTAL STRICT", query)).getMessage should include(
-          s"`$view` cannot use INCREMENTAL STRICT: NONDETERMINISTIC_WINDOW_ORDER"
-        )
+        explained(view, query) should include("The Materialized View can be incrementally refreshed.")
+        create(view, "INCREMENTAL STRICT", query)
+        assertMvCorrect(view, expected)
         create(s"${view}_auto", "AUTO", query)
         intercept[AnalysisException](
           sql(s"ALTER MATERIALIZED VIEW ${view}_auto SET REFRESH POLICY INCREMENTAL STRICT")

@@ -17,7 +17,6 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
   private val hash      = "0123456789abcdef0123456789abcdef"
   private val Violation = "MATERIALIZED_VIEW_UNIQUE_KEY_VIOLATED"
   private val ReliedOn  = "MATERIALIZED_VIEW_UNIQUE_KEY_RELIED_ON"
-  private val Tied      = "NONDETERMINISTIC_WINDOW_ORDER"
 
   private def create(
       view: String,
@@ -74,11 +73,22 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
   private def ranked(prefix: String, owner: String): String =
     numbered(prefix, owner).replace("ORDER BY l.k, STRUCT(*)", "ORDER BY l.k")
 
-  private def eligible(view: String, query: String): Boolean =
+  private def writtenFindings(query: String): Seq[Finding] =
+    TieOrder.findings(spark, sql(query).queryExecution.analyzed)
+
+  private def tiedOrder(query: String): String = {
+    val findings = writtenFindings(query)
+    findings.map(_.code) shouldBe Seq(TieOrder.WindowCode)
+    findings.head.message
+  }
+
+  private def assertProved(view: String, query: String): Unit = {
+    writtenFindings(query) shouldBe empty
     sql(s"EXPLAIN CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
       .head()
       .getAs[String]("explain")
-      .contains("\"eligible\":true")
+      .contains("\"eligible\":true") shouldBe true
+  }
 
   private def tables(prefix: String): Unit = {
     sql(s"CREATE TABLE ${prefix}_events (k INT, alias STRING, v INT) USING DELTA")
@@ -89,13 +99,15 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
     sql(s"INSERT INTO ${prefix}_seed VALUES ('ann', 'red'), ('bob', 'blue')")
   }
 
-  it("relies on a declared key it verifies for a fact that joins the view, and refuses the fact without it") {
+  it("proves the written order only with a verified declared key and completes it otherwise") {
     tables("duk_a")
     create("duk_a_owner_plain", owners("duk_a"))
     create("duk_a_owner", owners("duk_a"), Some("""["alias"]"""))
-    val refused = intercept[AnalysisException](create("duk_a_fact_plain", ranked("duk_a", "duk_a_owner_plain")))
-    refused.getMessage should include(s"cannot use INCREMENTAL STRICT: $Tied")
-    eligible("duk_a_fact_ranked", ranked("duk_a", "duk_a_owner")) shouldBe true
+    val plain = ranked("duk_a", "duk_a_owner_plain")
+    tiedOrder(plain)
+    create("duk_a_fact_plain", plain)
+    assertMvCorrect("duk_a_fact_plain", numbered("duk_a", "duk_a_owner_plain"))
+    assertProved("duk_a_fact_ranked", ranked("duk_a", "duk_a_owner"))
     val fact = numbered("duk_a", "duk_a_owner")
     create("duk_a_fact", fact)
     assertMvCorrect("duk_a_fact", fact)
@@ -250,7 +262,7 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
     create("duk_f_reader", "SELECT alias, team FROM duk_f_owner", policy = "AUTO")
     val id   = tableId("duk_f_owner")
     val fact = numbered("duk_f", "duk_f_owner")
-    intercept[AnalysisException](create("duk_f_fact", ranked("duk_f", "duk_f_owner"))).getMessage should include(Tied)
+    tiedOrder(ranked("duk_f", "duk_f_owner"))
     // Rows that repeat the key leave the view undeclared.
     sql("INSERT INTO duk_f_seed VALUES ('cy', 'gray'), ('cy', 'pink')")
     refreshMv("duk_f_owner")
@@ -263,7 +275,7 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
     tableId("duk_f_owner") shouldBe id
     val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("duk_f_owner")).get
     meta.properties.get("openivm.contract.uniqueKey") shouldBe Some("""["alias"]""")
-    eligible("duk_f_fact", ranked("duk_f", "duk_f_owner")) shouldBe true
+    assertProved("duk_f_fact", ranked("duk_f", "duk_f_owner"))
     create("duk_f_fact", fact)
     assertMvCorrect("duk_f_fact", fact)
     intercept[AnalysisException](
@@ -284,7 +296,7 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
     // Another definition, or a statement without the key, leaves the view as it is.
     create("IF NOT EXISTS duk_g_owner", owners("duk_g") + " WHERE a.alias IS NOT NULL", Some("""["alias"]"""))
     create("IF NOT EXISTS duk_g_owner", owners("duk_g"))
-    intercept[AnalysisException](create("duk_g_fact", ranked("duk_g", "duk_g_owner"))).getMessage should include(Tied)
+    tiedOrder(ranked("duk_g", "duk_g_owner"))
     sql("INSERT INTO duk_g_seed VALUES ('cy', 'gray'), ('cy', 'pink')")
     refreshMv("duk_g_owner")
     intercept[AnalysisException](
@@ -294,7 +306,7 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
     refreshMv("duk_g_owner")
     create("IF NOT EXISTS duk_g_owner", owners("duk_g"), Some("""["alias"]"""))
     tableId("duk_g_owner") shouldBe id
-    eligible("duk_g_fact", ranked("duk_g", "duk_g_owner")) shouldBe true
+    assertProved("duk_g_fact", ranked("duk_g", "duk_g_owner"))
     create("duk_g_fact", fact)
     assertMvCorrect("duk_g_fact", fact)
     maintains(
@@ -374,14 +386,14 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
     refreshMv("duk_h_owner")
     val meta = MvCatalog.lookup(spark, id).get
     MvCatalog.updateProperties(spark, id, meta.properties + ("openivm.contract.uniqueKey" -> """["alias"]"""))
-    intercept[AnalysisException](create("duk_h_fact", ranked("duk_h", "duk_h_owner"))).getMessage should include(Tied)
+    tiedOrder(ranked("duk_h", "duk_h_owner"))
     intercept[AnalysisException](
       create("IF NOT EXISTS duk_h_owner", owners("duk_h"), Some("""["alias"]"""))
     ).getMessage should include("so the key was not declared and the view is unchanged")
     sql("DELETE FROM duk_h_seed WHERE team = 'pink'")
     refreshMv("duk_h_owner")
     create("IF NOT EXISTS duk_h_owner", owners("duk_h"), Some("""["alias"]"""))
-    eligible("duk_h_fact", ranked("duk_h", "duk_h_owner")) shouldBe true
+    assertProved("duk_h_fact", ranked("duk_h", "duk_h_owner"))
     create("duk_h_fact", fact)
     assertMvCorrect("duk_h_fact", fact)
   }
@@ -426,21 +438,16 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
       "SELECT rid, aid, MAX(grp) AS grp, MAX(step) AS step, MAX(code) AS code FROM duk_i_raw " +
         "GROUP BY rid, aid"
     )
-    val fact    = coalescedFact("duk_i", "duk_i_facts")
-    val advice  = dims.map { case (view, _, key) => s"'openivm.contract.uniqueKey'='$key' on `default`.`$view`" }
-    val refused = intercept[AnalysisException](create("duk_i_fact", fact)).getMessage
-    refused should include("NONDETERMINISTIC_WINDOW_ORDER: row_number() OVER (ORDER BY rid, aid)")
-    refused should include("reach the output only through an expression")
-    refused should not include "to its ORDER BY"
-    val explained =
-      sql(s"EXPLAIN CREATE MATERIALIZED VIEW duk_i_fact REFRESH POLICY INCREMENTAL STRICT AS $fact")
-        .head()
-        .getAs[String]("plan")
-    advice.foreach { declaration =>
-      refused should include(declaration)
-      explained should include(declaration)
+    val fact   = coalescedFact("duk_i", "duk_i_facts")
+    val advice = tiedOrder(fact)
+    advice should include("row_number() OVER (ORDER BY rid, aid)")
+    advice should include("reach the output only through an expression")
+    advice should not include "to its ORDER BY"
+    dims.foreach { case (view, _, key) =>
+      advice should include(s"'openivm.contract.uniqueKey'='$key' on `default`.`$view`")
     }
     dims.foreach { case (view, query, key) => create(s"IF NOT EXISTS $view", query, Some(key)) }
+    assertProved("duk_i_fact", fact)
     create("duk_i_fact", fact)
     assertMvCorrect("duk_i_fact", fact)
     maintains(
@@ -456,9 +463,9 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
 
   it("keeps the append advice when keys on the joined views would still leave the order tied") {
     dimensions("duk_j")
-    val refused = intercept[AnalysisException](create("duk_j_fact", coalescedFact("duk_j", "duk_j_raw"))).getMessage
-    refused should include("NONDETERMINISTIC_WINDOW_ORDER: row_number() OVER (ORDER BY rid, aid)")
-    refused should include("to its ORDER BY: ORDER BY rid, aid, ")
-    refused should not include "openivm.contract.uniqueKey"
+    val advice = tiedOrder(coalescedFact("duk_j", "duk_j_raw"))
+    advice should include("row_number() OVER (ORDER BY rid, aid)")
+    advice should include("to its ORDER BY: ORDER BY rid, aid, ")
+    advice should not include "openivm.contract.uniqueKey"
   }
 }
