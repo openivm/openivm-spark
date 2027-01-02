@@ -10,7 +10,6 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression,
   AnyValue,
   Average,
-  BloomFilterAggregate,
   Complete,
   Count,
   First,
@@ -61,7 +60,6 @@ import org.apache.spark.sql.types.{
   UserDefinedType
 }
 import org.apache.spark.storage.StorageLevel
-import org.apache.spark.util.sketch.BloomFilter
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.SparkTimeTravelSql
 import org.openivm.spark.optimizer.{BroadcastBoundedSides, PrefixRangeMin}
@@ -806,13 +804,6 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   private val KeyCount = TreeNodeTag[Long]("openivm.window.keyCount")
 
-  // The filter of more keys than this would itself be megabytes.
-  private val MaxFilterKeys = 4000000L
-  // Each task that builds part of a filter sends all of its bits to the one task that merges them.
-  private val KeysPerFilterTask = 250000L
-  // Microsoft Spark 3.5 writes partial filters in words but restores only complete 256-bit blocks.
-  private val FilterBlockBits = 256L
-
   /** A staged key set too large to broadcast, with its row count for the filter that stands in for the broadcast. */
   private def unmeasuredKeys(frame: DataFrame, count: Long): DataFrame = {
     frame.queryExecution.analyzed match {
@@ -1286,13 +1277,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private val shared                  = mutable.Map.empty[LogicalPlan, LogicalPlan]
     private def rows(plan: LogicalPlan) = StreamingDatasetAccess.ofRows(spark, filterProbes(plan))
 
-    private lazy val maxFilterBlocks =
-      spark.sessionState.conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS) / FilterBlockBits
-
     /** The row count of a staged key set that is too large to broadcast and small enough to filter by. */
     private def filterable(keys: LogicalPlan): Option[Long] =
-      if (!spark.sessionState.conf.runtimeFilterBloomFilterEnabled || broadcastable(keys) || maxFilterBlocks < 1L) None
-      else keyCount(keys).filter(n => n > 0L && n <= MaxFilterKeys)
+      if (!spark.sessionState.conf.runtimeFilterBloomFilterEnabled || broadcastable(keys)) None
+      else keyCount(keys).filter(n => n > 0L && n <= KeyFilter.MaxKeys)
 
     /** Drops most rows no key matches ahead of the shuffle that joins an input to a key set too large to broadcast. The
       * join still decides every row, so a false positive only costs its shuffle.
@@ -1304,17 +1292,23 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               if term.references.nonEmpty && term.references.subsetOf(input.outputSet) && safeProbe(term) =>
             term -> key
         }
+        // The filter is OpenIVM's own expression, built and evaluated in the JVM: a native engine probing a filter
+        // the JVM built fails, and a hash it computed could differ. The join reads its keys through the same filter.
         filterable(keys).filter(_ => pairs.nonEmpty).fold[LogicalPlan](j) { count =>
-          val blocks = (BloomFilter.optimalNumOfBits(count, 0.03) + FilterBlockBits - 1L) / FilterBlockBits
-          val bits   = blocks.min(maxFilterBlocks) * FilterBlockBits
-          val bloom  = new BloomFilterAggregate(new XxHash64(pairs.map(_._2)), Literal(count), Literal(bits))
-          val tasks  = ((count - 1L) / KeysPerFilterTask + 1L).toInt
-          val built = Aggregate(
-            Nil,
-            Seq(Alias(bloom.toAggregateExpression(), "openivm_key_filter")()),
-            Repartition(tasks, shuffle = false, keys)
-          )
-          j.copy(left = Filter(BloomFilterMightContain(ScalarSubquery(built), new XxHash64(pairs.map(_._1))), input))
+          val unfit =
+            if (!pairs.forall { case (term, key) => KeyFilter.matches(term, key) }) Some("types")
+            else if (!KeyFilter.keepsValues(input)) Some("values")
+            else None
+          unfit.fold[LogicalPlan] {
+            val held = KeyFilter.of(spark, keys, pairs.map(_._2), count, "window_probe")
+            j.copy(
+              left = Filter(KeyFilter(held, pairs.map(_._1)), input),
+              right = Filter(KeyHeld(held, pairs.map(_._2)), keys)
+            )
+          } { reason =>
+            KeyFilter.skipped("window_probe", reason)
+            j
+          }
         }
     }
 

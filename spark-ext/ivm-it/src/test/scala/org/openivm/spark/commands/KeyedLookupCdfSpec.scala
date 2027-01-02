@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.catalyst.plans.logical.Window
+import org.apache.spark.sql.catalyst.plans.LeftSemi
+import org.apache.spark.sql.catalyst.plans.logical.{Join, Window}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.{
@@ -34,7 +35,8 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
 
   it("restricts the input of a digest rank without splitting the history read by a lag") {
     val input = """SELECT * FROM VALUES ('a',1,10),('a',1,20),('a',2,30),('z',1,40),(NULL,1,50)
-                  | AS events(owner, version, stamp)""".stripMargin
+                  | AS events(owner, version, stamp)
+                  | UNION ALL SELECT 'other', CAST(id AS INT), 0 FROM range(4096)""".stripMargin
     val ranked = s"""SELECT owner, version, stamp FROM (
                     | SELECT *, row_number() OVER (PARTITION BY owner, version ORDER BY stamp DESC) AS rn
                     | FROM ($input)) r WHERE rn = 1""".stripMargin
@@ -49,8 +51,16 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
       "SELECT md5('a-1') digest, 'a' owner, 1 version UNION ALL SELECT md5('missing-1'), NULL, 1 " +
         "UNION ALL SELECT md5('a-1'), 'z', 1"
     )
-    val current  = query(ranked)
-    val selected = UnionRepairKeys.restrict(current, keys, rankedLookup = true)
+    val current = query(ranked)
+    val selected = MvCommandHelper.withSessionConf(spark, Map(UnionRepairKeys.PrefilterInputBytesKey -> "1")) {
+      keys.persist()
+      try UnionRepairKeys.restrict(current, keys, rankedLookup = true)
+      finally keys.unpersist(blocking = true)
+    }
+    val probe      = selected.queryExecution.analyzed.collect { case Join(left, _, LeftSemi, _, _) => left }.head
+    val candidates = StreamingDatasetAccess.ofRows(spark, probe)
+    candidates.count() should be < 512L
+    candidates.where("owner = 'z'").count() shouldBe 1L
     val expected = current.where("version = 1 AND (owner = 'a' OR owner IS NULL)")
     selected.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(selected).count() shouldBe 0L

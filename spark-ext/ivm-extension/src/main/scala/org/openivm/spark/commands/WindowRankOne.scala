@@ -21,8 +21,10 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, Project, SubqueryAlias, View, Window}
+import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types._
+import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common.StatementSnapshots
 
 import java.util.Locale
@@ -387,25 +389,38 @@ private[commands] object WindowRankOne {
   // Keep the full null-safe comparison below. A false positive can only
   // admit an extra stored row to the join, never an extra winner.
   def filterStored(stored: DataFrame, incoming: DataFrame, shape: Shape): DataFrame = {
-    import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, ScalarSubquery, XxHash64}
-    import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
-    import org.apache.spark.sql.catalyst.plans.logical.Aggregate
-
     val current                 = stored.queryExecution.analyzed
     val batch                   = incoming.queryExecution.analyzed
     def keys(plan: LogicalPlan) = shape.keys.flatMap(k => plan.output.filter(_.name == k))
     val sourceKeys              = keys(batch)
     val targetKeys              = keys(current)
     if (
-      sourceKeys.size != shape.keys.size || targetKeys.size != shape.keys.size ||
+      shape.keys.isEmpty || sourceKeys.size != shape.keys.size || targetKeys.size != shape.keys.size ||
       sourceKeys.map(_.dataType) != targetKeys.map(_.dataType)
     ) return stored
-    val bloom = new BloomFilterAggregate(new XxHash64(sourceKeys)).toAggregateExpression()
-    val sub   = ScalarSubquery(Aggregate(Nil, Seq(Alias(bloom, "openivm_rank_filter")()), batch))
-    StreamingDatasetAccess.ofRows(
-      stored.sparkSession,
-      Filter(BloomFilterMightContain(sub, new XxHash64(targetKeys)), current)
-    )
+    // The filter is OpenIVM's own expression, built and evaluated in the JVM, never partly in a native engine. It is
+    // built from the staged changes, which the join later reads too: a lost block of them is computed again from the
+    // refresh's own staging table, which no other writer changes during the refresh. Unstaged changes are not read
+    // three times (count, filter, check): leave their stored rows unfiltered.
+    val staged = batch.collectLeaves().forall {
+      case leaf: LogicalRDD => leaf.rdd.getStorageLevel != StorageLevel.NONE
+      case _                => false
+    }
+    val unfit =
+      if (!staged) Some("uncached")
+      else if (!sourceKeys.zip(targetKeys).forall { case (source, target) => KeyFilter.matches(target, source) })
+        Some("types")
+      else if (!KeyFilter.keepsValues(current)) Some("values")
+      else None
+    lazy val count = incoming.count()
+    unfit.orElse(Some(s"keys=$count").filter(_ => count == 0L || count > KeyFilter.MaxKeys)) match {
+      case Some(reason) =>
+        KeyFilter.skipped("rank_stored", reason)
+        stored
+      case None =>
+        val held = KeyFilter.of(stored.sparkSession, batch, sourceKeys, count, "rank_stored")
+        StreamingDatasetAccess.ofRows(stored.sparkSession, Filter(KeyFilter(held, targetKeys), current))
+    }
   }
 
   // The change input already contains only the top rows of each incoming partition, including ties.
