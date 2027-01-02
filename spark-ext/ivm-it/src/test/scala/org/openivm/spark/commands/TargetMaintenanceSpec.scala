@@ -187,6 +187,8 @@ class ClusteringMaintenanceCdfSpec extends IvmParitySpecBase("clustering-mainten
   }
 
   it("refreshes skip-listed and path inputs after enabling source clustering for the first time") {
+    if (spark.version.startsWith("3.5"))
+      cancel("Pinned Delta 3.2 does not allow ALTER CLUSTER BY on an unclustered table")
     MvCommandHelper.withSessionConf(spark, Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")) {
       val src = "cluster_first_enable_src"
       spark

@@ -1550,6 +1550,8 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
       existing.foreach(head(out).metadata.id shouldBe _)
       if (kind == "partitioned") head(out).metadata.partitionColumns shouldBe Seq("k")
       assertMvCorrect(out, query)
+      if (kind == "partitioned")
+        sql(s"CREATE MATERIALIZED VIEW ${view}_reader REFRESH POLICY INCREMENTAL STRICT AS SELECT k,total FROM $out")
 
       sql(probe).head().getAs[String]("status") shouldBe "eligible"
       sql(s"INSERT INTO $src VALUES (1,1),(4,40)")
