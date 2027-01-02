@@ -195,13 +195,15 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
           sql(s"CREATE MATERIALIZED VIEW $mv $layout REFRESH POLICY INCREMENTAL STRICT AS $body")
         }
         val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
-        meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe false
+        // The view's own writes keep microseconds, so its stored rows need no comparison.
+        val exact = kind == "millis"
+        meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe exact
         ExactTextCdf.forgetProofsForTesting()
         val refresh = scala.util.Try(EvaluationClock.withFixedClock(start.plusSeconds(3600)) { refreshMv(mv) })
         RefreshProfileCatalog
           .scanAll(spark)
-          .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof") shouldBe 1
-        if (kind == "partition" || kind == "millis") {
+          .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof") shouldBe (if (exact) 0 else 1)
+        if (kind == "partition") {
           refresh.isFailure shouldBe true
           MvCatalog.lookup(spark, meta.name).get.changeWatermarks shouldBe meta.changeWatermarks
         } else refresh.get

@@ -1714,16 +1714,16 @@ private[commands] object MvCommandHelper {
   ): Map[String, String] = {
     val key = s"spark.databricks.delta.$operation.deletionVectors.persistent"
     if (spark.sessionState.conf.getAllConfs.contains(key)) return Map.empty
-    val smallTarget =
-      try {
-        val snapshot = pinned.getOrElse(DeltaLog.forTable(spark, new Path(targetLocation)).unsafeVolatileSnapshot)
-        // The commit's checksum file records the size. Without one Delta runs a job over the whole log for it.
-        snapshot.version >= 0 &&
-        snapshot.checksumOpt.fold(snapshot.sizeInBytes)(_.tableSizeBytes) <= CopyOnWriteMaxBytes
-      } catch { case NonFatal(_) => false }
-    if (smallTarget) Map(key -> "false")
+    val small =
+      try smallTarget(pinned.getOrElse(DeltaLog.forTable(spark, new Path(targetLocation)).unsafeVolatileSnapshot))
+      catch { case NonFatal(_) => false }
+    if (small) Map(key -> "false")
     else Map.empty
   }
+
+  // The commit's checksum file records the size. Without one Delta runs a job over the whole log for it.
+  def smallTarget(snapshot: Snapshot): Boolean =
+    snapshot.version >= 0 && snapshot.checksumOpt.fold(snapshot.sizeInBytes)(_.tableSizeBytes) <= CopyOnWriteMaxBytes
 
   val SnapshotPartitionsKey     = SnapshotReplayPartitions.Key
   val RefreshSnapshotPartitions = SnapshotReplayPartitions.Small.toString
@@ -15980,8 +15980,7 @@ case class RefreshMaterializedViewCommand(
           } yield (detail, grid.fold(rows)(_.rows), target)
       def storedBytes: Option[Long] =
         DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().sizeInBytes)
-      // The repair of a grid is as compact as its load. A computation follows only one that took longer.
-      computed(RepairLimit.computeFirst(spark, meta, compiledProgram || grid.isDefined, storedBytes)) match {
+      def computeView(found: Option[(String, DataFrame, StructType)]): Option[Seq[Row]] = found match {
         case Some((costs, rows, target)) =>
           profile.appendStep(
             s"${WindowPartitionKeys.kind(meta.refreshType)}_repair_limit",
@@ -15990,26 +15989,28 @@ case class RefreshMaterializedViewCommand(
           )
           val started = System.nanoTime()
           try
-            return applyBoundedCdf(
-              cdfChangeBatches,
-              WindowPartitionKeys.kind(meta.refreshType) +
-                (if (new RepairLimit.Costs(spark, meta).refused.nonEmpty) "_repair_refused" else "_recompute_diff"),
-              RepairLimit.measured(spark, meta, whole = true, started, profile)
-            ) {
-              withSessionConf(
-                spark,
-                Map(
-                  DeltaCommitClassifier.CommitUserMetadataKey ->
-                    DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+            Some(
+              applyBoundedCdf(
+                cdfChangeBatches,
+                WindowPartitionKeys.kind(meta.refreshType) +
+                  (if (new RepairLimit.Costs(spark, meta).refused.nonEmpty) "_repair_refused" else "_recompute_diff"),
+                RepairLimit.measured(spark, meta, whole = true, started, profile)
+              ) {
+                withSessionConf(
+                  spark,
+                  Map(
+                    DeltaCommitClassifier.CommitUserMetadataKey ->
+                      DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+                  )
+                )(
+                  writeRecomputeDiff(
+                    rows,
+                    target,
+                    accepts = changed => !floatSums || !RecomputeDiff.mayBeRounding(changed, target)
+                  )
                 )
-              )(
-                writeRecomputeDiff(
-                  rows,
-                  target,
-                  accepts = changed => !floatSums || !RecomputeDiff.mayBeRounding(changed, target)
-                )
-              )
-            }
+              }
+            )
           catch {
             // Nothing was written. The repair leaves the rows alone whose inputs did not change.
             case RepairLimit.Exceeded =>
@@ -16019,8 +16020,16 @@ case class RefreshMaterializedViewCommand(
                 "decision=repair;limit=sums_round",
                 0L
               )
+              None
           }
-        case None => ()
+        case None => None
+      }
+      // The repair of a grid is as compact as its load. A computation follows only one that took longer.
+      computeView(
+        computed(RepairLimit.computeFirst(spark, meta, compiledProgram || grid.isDefined, storedBytes))
+      ) match {
+        case Some(rows) => return rows
+        case None       => ()
       }
       if (keyRepaired || compiledProgram) {
         repairStarted = Some(System.nanoTime())
@@ -16810,6 +16819,18 @@ case class RefreshMaterializedViewCommand(
         preparedSourceAdvance.isEmpty && (compiled.refreshType == RefreshTypeCode.FullRefresh || compiled.sql.trim.isEmpty)
       )
         return executeFull("runtime_incremental_program_unavailable")
+      // Such a program computes the view and compares it with the stored rows several times, where once is enough.
+      if (compiledProgram && RepairLimit.computesView(compiled.sql)) {
+        val costs = new RepairLimit.Costs(spark, meta)
+        if (costs.computable && storedBytes.exists(_ <= RepairLimit.MaxComparedBytes)) {
+          val started = repairStarted
+          repairStarted = None
+          computeView(computed(Some(s"program=computes_view;${costs.detail}"))) match {
+            case Some(rows) => return rows
+            case None       => repairStarted = started
+          }
+        }
+      }
       // The program applies a change to a deduplicated lookup wrongly unless it counts the lookup's membership. The
       // paths above that maintain such a view have returned, so recompute it when such a lookup changed.
       val unmaintainedLookups =

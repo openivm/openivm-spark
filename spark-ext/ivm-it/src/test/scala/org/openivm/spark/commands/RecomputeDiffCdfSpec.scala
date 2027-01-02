@@ -150,6 +150,69 @@ class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfM
     }
   }
 
+  Seq(0, 20).foreach { added =>
+    it(s"removes a few rows of a large view and adds $added in one read of it") {
+      val path = new java.io.File(warehouseDir, s"diff_located_$added").getAbsolutePath
+      val rows = 300000L
+      // Stored as 0.0 beside -0.0, twice, and NULL: a removal must tell them apart and take every copy.
+      val stored = spark
+        .range(0L, rows, 1L, 4)
+        .selectExpr(
+          Seq(
+            "id - id % 2 AS k",
+            "CASE WHEN id % 7 = 0 THEN NULL WHEN id % 7 = 1 THEN -0.0D ELSE 0.0D END AS d"
+          ) ++ (1 to 5).map(i => s"md5(concat('$i-', id - id % 2)) AS s$i"): _*
+        )
+      stored.write
+        .format("delta")
+        .option("delta.enableDeletionVectors", "true")
+        .option("delta.enableChangeDataFeed", "true")
+        .save(path)
+      val log = org.apache.spark.sql.delta.DeltaLog.forTable(spark, path)
+      log.update().sizeInBytes should be > 16L * 1024 * 1024
+      val version = log.update().version
+      val prior   = spark.read.format("delta").option("versionAsOf", version).load(path)
+      val current = prior
+        .where("NOT (k IN (14, 20, 28) AND d <=> 0.0D AND cast(d AS string) = '0.0') AND NOT (k = 42 AND d IS NULL)")
+        .union(
+          spark.range(added).selectExpr(Seq("-id AS k", "-0.0D AS d") ++ (1 to 5).map(i => s"'n' AS s$i"): _*)
+        )
+      val diff = RecomputeDiff.changes(current, prior, prior.schema).persist()
+      try {
+        diff.count() should be > 0L
+        val read = new java.util.concurrent.atomic.AtomicLong()
+        val listener = new org.apache.spark.scheduler.SparkListener {
+          override def onTaskEnd(end: org.apache.spark.scheduler.SparkListenerTaskEnd): Unit =
+            Option(end.taskMetrics).foreach(m => read.addAndGet(m.inputMetrics.recordsRead))
+        }
+        org.apache.spark.OpenIvmCostCountBus.drain(spark.sparkContext)
+        spark.sparkContext.addSparkListener(listener)
+        try {
+          RecomputeDiff.write(spark, path, diff, prior.schema)._2 shouldBe added.toLong
+          org.apache.spark.OpenIvmCostCountBus.drain(spark.sparkContext)
+        } finally spark.sparkContext.removeSparkListener(listener)
+        read.get() should be < 2L * rows
+      } finally diff.unpersist()
+      log.update().version shouldBe version + 1L
+      def bits(frame: org.apache.spark.sql.DataFrame) =
+        frame.select(prior.schema.fields.toSeq.map(CdfNetChangeGrouping.key(_)): _*)
+      def same(left: org.apache.spark.sql.DataFrame, right: org.apache.spark.sql.DataFrame): Unit = {
+        bits(left).exceptAll(bits(right)).count() shouldBe 0L
+        bits(right).exceptAll(bits(left)).count() shouldBe 0L
+      }
+      same(spark.read.format("delta").load(path), current)
+      val feed = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", version + 1L)
+        .load(path)
+      def images(kind: String) = feed.where(s"_change_type = '$kind'").select(prior.columns.toSeq.map(feed.col): _*)
+      same(prior.unionByName(images("insert")), current.unionByName(images("delete")))
+      images("insert").count() shouldBe added.toLong
+      images("delete").count() should be > 0L
+    }
+  }
+
   it("keeps a small deletion-vector diff and the next append to one new data file each") {
     val path = new java.io.File(warehouseDir, "diff_writers").getAbsolutePath
     val settings = Map(
