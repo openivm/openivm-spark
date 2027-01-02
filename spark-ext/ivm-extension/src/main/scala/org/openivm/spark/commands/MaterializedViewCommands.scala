@@ -13167,12 +13167,7 @@ case class RefreshMaterializedViewCommand(
       if (
         noWriteOutcome.nonEmpty && cdfChangeBatches.forall { batch =>
           feedEnds.get(batch.baseTable).exists { end =>
-            !end.metadata.configuration.contains(PublishedTable.Receipt) && batch.hasBaseline &&
-            StatementSnapshots
-              .at(end.deltaLog, batch.startVersionExclusive)
-              .schema
-              .fieldNames
-              .sameElements(end.schema.fieldNames)
+            batch.hasBaseline && !SourceFingerprint.publicationInCut(end, batch.startVersionExclusive)
           }
         }
       ) return skipUnchanged()
@@ -14655,7 +14650,7 @@ case class RefreshMaterializedViewCommand(
           // the definition over them gives it, which the rebuilt table must store. A definition that no longer outputs
           // the view's columns refuses here, before anything is written (#491).
           val definitionSchema =
-            if (sourcesRetyped) DefinitionTypes.published(spark, viewLabel, meta.querySql, publicSchema)
+            if (sourcesRetyped) DefinitionTypes.published(spark, viewLabel, meta.querySql, publicSchema, publicNames)
             else publicSchema
           if (sourcesRetyped && meta.properties.contains(PublishedTable.Table))
             PublishedTable.schemaMatches(name, publicSchema, definitionSchema)

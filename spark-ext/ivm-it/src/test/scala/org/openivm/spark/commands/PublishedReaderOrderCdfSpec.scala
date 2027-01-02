@@ -118,6 +118,17 @@ class PublishedReaderOrderCdfSpec extends IvmParitySpecBase("published-reader-or
     assertMvCorrect(named, s"SELECT k FROM $out")
   }
 
+  it("keeps a named CTE incremental after an ordinary source gains an unread leading column") {
+    sql("CREATE TABLE pro_ordinary USING DELTA AS SELECT 1 AS k,9 AS v")
+    val body = "WITH q AS (SELECT k FROM pro_ordinary) SELECT k FROM q"
+    sql(s"CREATE MATERIALIZED VIEW pro_ordinary_reader REFRESH POLICY INCREMENTAL STRICT AS $body")
+    sql("ALTER TABLE pro_ordinary ADD COLUMNS (extra INT FIRST)")
+    refreshMv("pro_ordinary_reader")
+    sql("INSERT INTO pro_ordinary VALUES (7,2,8)")
+    refreshMv("pro_ordinary_reader")
+    assertMvCorrect("pro_ordinary_reader", body)
+  }
+
   it("refuses a positional Delta subscription after the publication receipt is removed") {
     sql("CREATE TABLE pro_skip_src USING DELTA AS SELECT 1 AS k,9 AS v")
     sql(

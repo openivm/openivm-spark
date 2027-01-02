@@ -205,6 +205,34 @@ private[commands] object SourceFingerprint {
       .contains(true)
   }.getOrElse(false)
 
+  // UNSET can remove a publication receipt without restoring the old column order. Only inspect history
+  // for a changed layout, so an unrelated ADD COLUMN FIRST is not mistaken for a takeover.
+  def publicationInCut(end: Snapshot, start: Long): Boolean = {
+    if (end.metadata.configuration.contains(PublishedTable.Receipt)) return true
+    if (
+      start >= end.version || StatementSnapshots
+        .at(end.deltaLog, start)
+        .schema
+        .fieldNames
+        .sameElements(end.schema.fieldNames)
+    )
+      return false
+    val commits = end.deltaLog.getChanges(start + 1L, failOnDataLoss = true)
+    var version = start
+    while (version < end.version) {
+      if (!commits.hasNext) return true
+      val (next, actions) = commits.next()
+      if (
+        next != version + 1L || actions.exists {
+          case m: org.apache.spark.sql.delta.actions.Metadata => m.configuration.contains(PublishedTable.Receipt)
+          case _                                              => false
+        }
+      ) return true
+      version = next
+    }
+    false
+  }
+
   // A positional alias can move to an unread column even when the projected fingerprint is identical.
   def requirePublicationOrder(
       spark: SparkSession,
@@ -215,8 +243,11 @@ private[commands] object SourceFingerprint {
     lazy val named = bindsByName(spark, meta)
     ends.foreach { case (source, end) =>
       if (
-        (cursors.get(source).exists(_ < end.version) ||
-          !cursors.contains(source) && end.metadata.configuration.contains(PublishedTable.Receipt)) && !named
+        !named && cursors
+          .get(source)
+          .fold(end.metadata.configuration.contains(PublishedTable.Receipt))(start =>
+            start < end.version && publicationInCut(end, start)
+          )
       ) {
         val previous = cursors.get(source).map(start => StatementSnapshots.at(end.deltaLog, start).schema.fieldNames)
         if (!previous.exists(names => end.schema.fieldNames.startsWith(names)))
