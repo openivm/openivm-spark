@@ -37,6 +37,7 @@ import org.openivm.spark.common.{
   DeltaTableVersion,
   MvCatalog,
   MvMetadata,
+  OwnTableReads,
   PublicOutputNames,
   SessionCatalogLookup
 }
@@ -259,7 +260,7 @@ private[commands] object MvColumnContract {
       names: PublicOutputNames,
       outcome: String
   )(onViolation: AnalysisException => Unit): (String, String) = {
-    val stored = spark.read.format("delta").option("versionAsOf", head.version).load(head.deltaLog.dataPath.toString)
+    val stored = OwnTableReads.load(spark, head.deltaLog.dataPath.toString, "versionAsOf" -> head.version.toString)
     // Rewriting much of the table makes one aggregate of every row cheaper than counting the written keys.
     val written =
       if (!proves(checked, key, base) || head.metadata.id != base.metadata.id || head.schema != base.schema) None

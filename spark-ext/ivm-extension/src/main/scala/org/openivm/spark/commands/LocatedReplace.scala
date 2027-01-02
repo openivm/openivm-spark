@@ -27,7 +27,7 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRela
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.functions.{array, col, count, explode, lit}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.SnapshotFacts
+import org.openivm.spark.common.{OwnTableReads, SnapshotFacts}
 
 /** Replaces stored rows whose positions a refresh already knows.
   *
@@ -108,12 +108,7 @@ private[commands] object LocatedReplace extends PredicateHelper {
       head: Snapshot,
       filter: Option[String] = None
   ): DataFrame = {
-    val rows = spark.read
-      .format("delta")
-      .option("ignoreMissingFiles", "false")
-      .option("ignoreCorruptFiles", "false")
-      .option("versionAsOf", head.version)
-      .load(location)
+    val rows = OwnTableReads.at(spark, location, head.version)
     filter match {
       case Some(predicate)                    => candidates(rows, head, predicate)
       case None if spark.sparkContext.isLocal => LockedDeltaScan.pinned(rows, head.version)

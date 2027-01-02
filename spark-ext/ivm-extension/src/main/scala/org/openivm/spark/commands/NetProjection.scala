@@ -11,7 +11,7 @@ import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{col, coalesce, count, first, instr, lit, max, min, raise_error, sum, when}
 import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
 import org.apache.spark.sql.types.{BinaryType, DataType, LongType, StringType}
-import org.openivm.spark.common.DeltaCommitClassifier
+import org.openivm.spark.common.{DeltaCommitClassifier, OwnTableReads}
 
 import scala.util.control.NonFatal
 
@@ -164,7 +164,7 @@ private[commands] object NetProjection {
       read: => DataFrame
   ): Option[DataFrame] = try {
     val plan   = InlineCTE(alwaysInline = true)(query)
-    val target = spark.read.format("delta").load(path)
+    val target = OwnTableReads.load(spark, path)
     if (
       plan.exists(_.isInstanceOf[Generate]) ||
       target.schema.fields.map(f => f.name -> f.dataType).toSeq != plan.output.map(a => a.name -> a.dataType)
@@ -251,7 +251,7 @@ private[commands] object NetProjection {
         val bytes = BigInt(stats.getLong(2)) * EstimationUtils.getSizePerRow(inserts.queryExecution.analyzed.output)
         commit { WriteSizing.sized(inserts, bytes, computed = true).write.format("delta").mode("append").save(path) }
       } else {
-        lazy val old = spark.read.format("delta").option("versionAsOf", version).load(path)
+        lazy val old = OwnTableReads.load(spark, path, "versionAsOf" -> version.toString)
         def affected(keys: DataFrame): DataFrame = {
           val matches =
             old.columns.map(name => col("t." + quote(name)).eqNullSafe(col("d." + quote(name)))).reduce(_ && _)

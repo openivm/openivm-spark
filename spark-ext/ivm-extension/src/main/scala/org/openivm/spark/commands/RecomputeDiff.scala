@@ -30,7 +30,8 @@ import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeWatermark,
   DeltaTableVersion,
-  MvMetadata
+  MvMetadata,
+  OwnTableReads
 }
 
 /** Refreshes a projection by recomputing it and writing only the rows that differ.
@@ -360,7 +361,7 @@ private[commands] object RecomputeDiff {
           commit {
             MvCommandHelper.withSessionConf(
               spark,
-              WriteSizing.mergeConf(spark, spark.read.format("delta").load(location), sourceBytes)
+              WriteSizing.mergeConf(spark, OwnTableReads.load(spark, location), sourceBytes)
             ) {
               if (
                 targetScope.nonEmpty || !LocatedReplace.mixed(location, shrunk.drop(Delete), deleted, count, None)(_ =>

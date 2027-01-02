@@ -14375,7 +14375,7 @@ case class RefreshMaterializedViewCommand(
                 excludePublicationHaving =
                   publishesHaving(meta.refreshType, meta.properties.contains("_ivm_having_pred"))
               )
-              val targetSchema = spark.read.format("delta").load(meta.location).schema
+              val targetSchema = OwnTableReads.load(spark, meta.location).schema
               // Keep each DECIMAL AVG the view stores exactly in Spark's arithmetic (#343), and each column a ranking
               // function feeds at the definition's type where its table stores that type (#468, #480).
               val bound = RankingCasts.rewriteInitialLoad(
@@ -14954,7 +14954,7 @@ case class RefreshMaterializedViewCommand(
                               (policyChange.nonEmpty || rederivedProjection.nonEmpty || sourcesRetyped) &&
                                 (meta.usesBackingDataTable || sourcesRetyped) && !DataType.equalsIgnoreNullability(
                                   df.schema,
-                                  spark.read.format("delta").load(meta.location).schema
+                                  OwnTableReads.load(spark, meta.location).schema
                                 )
                             // Delta's schema overwrite drops a layout the backing table keeps, so such a table
                             // changes its column types in a commit that keeps it (#451).
@@ -15243,7 +15243,7 @@ case class RefreshMaterializedViewCommand(
           output: MvStateLag.ProjectionTarget = new MvStateLag.ProjectionTarget(spark, name, meta),
           accepts: DataFrame => Boolean = _ => true
       ): Unit = {
-        val prior = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
+        val prior = OwnTableReads.load(spark, meta.location, "versionAsOf" -> output.readVersion.toString)
         // A Dataset cache holds a lock while it computes the view, which every other view's write and clean-up needs.
         val budget = math.max(0L, spark.sessionState.conf.autoBroadcastJoinThreshold)
         WindowRankOne.withStagedChanges(RecomputeDiff.changes(current, prior, target), budget) { changed =>
@@ -15267,7 +15267,7 @@ case class RefreshMaterializedViewCommand(
             state.updated(RangeAggregateState.Property, update.stamp)
           ) {
             pinned.verify(spark)
-            val target = spark.read.format("delta").load(meta.location).schema
+            val target = OwnTableReads.load(spark, meta.location).schema
             val moved = for {
               program <- clockedProgram
               before  <- ClockedCdf.recordedInstant(meta)
@@ -15309,7 +15309,7 @@ case class RefreshMaterializedViewCommand(
                     }
                 }
                 lazy val stored =
-                  spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
+                  OwnTableReads.load(spark, meta.location, "versionAsOf" -> output.readVersion.toString)
                 val domain =
                   if (sameClock)
                     update.outputDomain.map(region =>
@@ -15708,7 +15708,7 @@ case class RefreshMaterializedViewCommand(
                   !query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
                 inserts <- projectionAppends(batch)(readCdfAppends(batch, log, log.update().metadata.id))
                 rows    <- AppendOnlyProjection.projectCdfAppends(spark, query, batch.baseTable, inserts, lookups)
-                target = spark.read.format("delta").load(meta.location).schema
+                target = OwnTableReads.load(spark, meta.location).schema
                 if rows.schema.fields.map(f => f.name -> f.dataType).toSeq ==
                   target.fields.map(f => f.name -> f.dataType).toSeq
               } yield batch -> rows
@@ -15871,7 +15871,7 @@ case class RefreshMaterializedViewCommand(
                   AppendOnlyProjection
                     .projectCdfUnionAppends(spark, query, meta.sourceTables, inputs.toMap, lookups)
                     .filter { rows =>
-                      val target = spark.read.format("delta").load(meta.location).schema
+                      val target = OwnTableReads.load(spark, meta.location).schema
                       rows.schema.fields.map(f => f.name -> f.dataType).toSeq ==
                         target.fields.map(f => f.name -> f.dataType).toSeq
                     }
@@ -15969,7 +15969,7 @@ case class RefreshMaterializedViewCommand(
       ) return applyBoundedCdf(cdfChangeBatches, "window_empty_input_skip") { () }
 
       def recomputeDiffPlan(detail: String): Option[(DataFrame, StructType)] = {
-        val target = spark.read.format("delta").load(meta.location).schema
+        val target = OwnTableReads.load(spark, meta.location).schema
         val physical =
           if (
             target.fieldNames.contains("openivm_left_key") ||
@@ -16093,7 +16093,7 @@ case class RefreshMaterializedViewCommand(
         if (
           !((keyRepaired && requireCommittedCut) || compiledProgram) ||
           (meta.usesBackingDataTable && !(partitionedWindow && repairInitialLoad.nonEmpty) &&
-            !spark.read.format("delta").load(meta.location).schema.fieldNames.contains("openivm_left_key")) ||
+            !OwnTableReads.load(spark, meta.location).schema.fieldNames.contains("openivm_left_key")) ||
           filteredBackingCascade || policyChange.nonEmpty || preparedSourceAdvance.nonEmpty ||
           executionSnapshotPinsByQualified.nonEmpty || layoutBatches.nonEmpty || agedFeeds.nonEmpty ||
           wrapperResets.nonEmpty || staticSettingsChanged || replaceBatch || !cdfAppendAllowed || meta.lastVersion < 0L ||
@@ -16176,7 +16176,7 @@ case class RefreshMaterializedViewCommand(
         nullableInputs.values.forall(_ > 0) && wrapperResets.isEmpty && policyChange.isEmpty &&
         cdfRebaselineReasons.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
         meta.usesBackingDataTable && meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty) &&
-        spark.read.format("delta").load(meta.location).schema.fieldNames.contains("openivm_left_key")
+        OwnTableReads.load(spark, meta.location).schema.fieldNames.contains("openivm_left_key")
       lazy val compositeLookup =
         strictLookup && changeBatches.exists(b => nullableInputs.get(b.baseTable).exists(_ > 1)) && keyedLookupRows
       def applyScopedKeys(
@@ -16623,7 +16623,7 @@ case class RefreshMaterializedViewCommand(
         try {
           val repair = profile.timeStep("left_join_typed_repair_plan") {
             Try {
-              val target = spark.read.format("delta").load(meta.location).schema
+              val target = OwnTableReads.load(spark, meta.location).schema
               val physical =
                 if (target.fieldNames.contains("openivm_left_key"))
                   meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
@@ -16729,7 +16729,7 @@ case class RefreshMaterializedViewCommand(
             val guardStart = System.nanoTime()
             val guard = Try {
               LeftJoinKeyedRepairGuard.evaluate(
-                spark.read.format("delta").load(meta.location),
+                OwnTableReads.load(spark, meta.location),
                 plan.targetKey,
                 plan.keys
               )(cacheKeys())
@@ -18892,7 +18892,7 @@ case class RefreshMaterializedViewCommand(
               ) { (keys, current) =>
                 def visible(): DataFrame = {
                   val version = DeltaTableVersion.requireLatest(spark, meta.location)
-                  val raw     = spark.read.format("delta").option("versionAsOf", version).load(meta.location)
+                  val raw     = OwnTableReads.load(spark, meta.location, "versionAsOf" -> version.toString)
                   MvProjectionSource.project(UnionRepairKeys.restrict(raw, keys), schema, names = names)
                 }
                 val old         = if (signedLookupCascade) Some(visible()) else None
@@ -20735,7 +20735,7 @@ case class RefreshMaterializedViewCommand(
                       meta.lastVersion
                     )
                     .flatMap { case (snapshot, _, _) =>
-                      val target  = spark.read.format("delta").load(meta.location).schema
+                      val target  = OwnTableReads.load(spark, meta.location).schema
                       val current = spark.sql(snapshot.body)
                       if (
                         current.schema.map(f => f.name -> f.dataType) == target.map(f => f.name -> f.dataType) &&
@@ -20771,7 +20771,7 @@ case class RefreshMaterializedViewCommand(
               } else if (groupDiff.isDefined) {
                 val (current, target) = groupDiff.get
                 val output            = new MvStateLag.ProjectionTarget(spark, name, meta)
-                val prior = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
+                val prior = OwnTableReads.load(spark, meta.location, "versionAsOf" -> output.readVersion.toString)
                 // Caching plans the recomputation: the optimizer lists each input's files.
                 val changed = profile.timeStep("recompute_diff_plan") {
                   NetProjection.cacheWithAdaptivePartitioning(RecomputeDiff.changes(current, prior, target))

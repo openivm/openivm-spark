@@ -32,6 +32,7 @@ import org.openivm.spark.common.{
   FloatingPointBits,
   LakehouseRoots,
   OpenIvmInputRebaselineRequiredException,
+  OwnTableReads,
   RewriteLineage
 }
 
@@ -199,12 +200,7 @@ private[commands] object SkippedCompensation {
   /** The rows of `generation`, from its own version or a later one that only rewrote its files. */
   def read(spark: SparkSession, generation: Generation, view: String = ""): DataFrame = {
     val latest = checked(spark, generation).fold(detail => throw modified(view, generation, detail), identity)
-    val rows = spark.read
-      .format("delta")
-      .option("ignoreMissingFiles", "false")
-      .option("ignoreCorruptFiles", "false")
-      .option("versionAsOf", latest.version)
-      .load(generation.path)
+    val rows = OwnTableReads.at(spark, generation.path, latest.version)
     CdfCreateSnapshots.verifyRead(
       rows,
       "skipped-change compensation",

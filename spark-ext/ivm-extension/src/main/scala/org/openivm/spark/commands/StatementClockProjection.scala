@@ -16,7 +16,14 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.functions.current_timestamp
 import org.apache.spark.sql.types.TimestampType
-import org.openivm.spark.common.{CdfChangeBatch, DeltaTableVersion, MvMetadata, MvProjectionSource, RewriteLineage}
+import org.openivm.spark.common.{
+  CdfChangeBatch,
+  DeltaTableVersion,
+  MvMetadata,
+  MvProjectionSource,
+  OwnTableReads,
+  RewriteLineage
+}
 
 import scala.util.Try
 
@@ -28,12 +35,7 @@ private[commands] object StatementClockProjection {
   val Property = "_ivm_statement_clock_snapshot"
 
   def previousRows(spark: SparkSession, meta: MvMetadata): DataFrame = {
-    val old = spark.read
-      .format("delta")
-      .option("ignoreMissingFiles", "false")
-      .option("ignoreCorruptFiles", "false")
-      .option("versionAsOf", meta.lastVersion)
-      .load(meta.location)
+    val old = OwnTableReads.at(spark, meta.location, meta.lastVersion)
     val id = meta.properties(MvMetadata.TargetDeltaTableIdKey)
     CdfCreateSnapshots.verifyRead(old, meta.name.table, meta.location, id, meta.lastVersion)
     old
