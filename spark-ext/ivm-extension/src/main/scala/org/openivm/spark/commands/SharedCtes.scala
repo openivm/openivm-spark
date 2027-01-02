@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.{SparkException, SparkThrowable}
+import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -47,7 +49,7 @@ import scala.util.control.NonFatal
   * rows some reference can use: the disjunction of the filters the optimizer pushes onto each reference, found with
   * the references replaced by opaque rows. A CTE read once, or one that only filters and projects, stays inlined.
   */
-private[spark] object SharedCtes extends PredicateHelper {
+private[spark] object SharedCtes extends PredicateHelper with Logging {
 
   /** Runs `use` over `rows` with its repeatedly evaluated CTEs evaluated once, for as long as `use` runs. */
   def withShared[A](rows: DataFrame)(use: DataFrame => A): A = {
@@ -60,7 +62,8 @@ private[spark] object SharedCtes extends PredicateHelper {
         case p if p.expressions.exists(_.containsPattern(TreePattern.CURRENT_LIKE)) => p
       }.nonEmpty
       val shared =
-        if (clocked) plan else plan.transformDownWithSubqueries { case w: WithCTE => share(spark, w, staged) }
+        if (clocked) plan
+        else plan.transformDownWithSubqueries { case w: WithCTE => share(spark, w, choose(w), staged) }
       use(if (staged.isEmpty) rows else StreamingDatasetAccess.ofRows(spark, shared))
     } finally staged.foreach(_.unpersist(blocking = false))
   }
@@ -93,8 +96,29 @@ private[spark] object SharedCtes extends PredicateHelper {
     chosen.toSet
   }
 
-  private def share(spark: SparkSession, w: WithCTE, staged: mutable.Buffer[RDD[InternalRow]]): LogicalPlan = {
-    val chosen = choose(w)
+  private object CalculationFailure {
+    private val conditions = Set("CAST_INVALID_INPUT", "ARITHMETIC_OVERFLOW", "DIVIDE_BY_ZERO", "USER_RAISED_EXCEPTION")
+
+    @scala.annotation.tailrec
+    def unapply(error: Throwable): Option[String] = error match {
+      case typed: SparkThrowable =>
+        SparkCommandCompat.errorCondition(typed) match {
+          case None
+              if error.getClass == classOf[SparkException] && error.getCause != null && (error.getCause ne error) =>
+            unapply(error.getCause)
+          case condition => condition.filter(conditions)
+        }
+      case _ => None
+    }
+  }
+
+  @scala.annotation.tailrec
+  private def share(
+      spark: SparkSession,
+      w: WithCTE,
+      chosen: Set[Long],
+      staged: mutable.Buffer[RDD[InternalRow]]
+  ): LogicalPlan = {
     if (chosen.isEmpty) return w
     val output = w.cteDefs.map(d => d.id -> d.output).toMap
     // Per chosen definition, the filter at each of its references: None where a reference can use every row.
@@ -154,14 +178,31 @@ private[spark] object SharedCtes extends PredicateHelper {
     } catch {
       case NonFatal(_) => return w
     }
+    val start   = staged.size
     val current = mutable.LinkedHashMap.empty[Long, CTERelationDef]
-    w.cteDefs.foreach { d =>
-      current(d.id) =
-        if (chosen(d.id) && sites(d.id).nonEmpty)
-          d.copy(child = stage(spark, restrict(d), d.output, columns(d.id), needed(d.child, current), staged))
-        else d
+    val defs    = w.cteDefs.iterator
+    var failed  = Option.empty[Long]
+    while (defs.hasNext && failed.isEmpty) {
+      val d = defs.next()
+      if (chosen(d.id) && sites(d.id).nonEmpty) {
+        try {
+          val rows = stage(spark, restrict(d), d.output, columns(d.id), needed(d.child, current), staged)
+          current(d.id) = d.copy(child = rows)
+        } catch {
+          case CalculationFailure(condition) =>
+            logWarning(s"[openivm] Inlining CTE ${d.id} after $condition in its shared projection")
+            failed = Some(d.id)
+        }
+      } else current(d.id) = d
     }
-    w.copy(cteDefs = current.values.toSeq)
+    failed match {
+      case Some(id) =>
+        // Inlining changes the demands on earlier definitions. Don't reuse rows or stand-in columns from this attempt.
+        staged.drop(start).foreach(_.unpersist(blocking = false))
+        staged.remove(start, staged.size - start)
+        share(spark, w, chosen - id, staged)
+      case None => w.copy(cteDefs = current.values.toSeq)
+    }
   }
 
   // The conjuncts of a filter on opaque rows `read` that hold for the definition's own `output` columns.
