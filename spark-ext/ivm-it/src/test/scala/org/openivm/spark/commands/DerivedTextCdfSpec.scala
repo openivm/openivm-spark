@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata}
+import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog, MvMetadata}
 import org.openivm.spark.compiler.SparkExpressionPrepass
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -86,6 +86,28 @@ class DerivedTextCdfSpec extends IvmParitySpecBase("derived-text-cdf") with CdfM
     )
     sql("UPDATE dtc_skip_input SET unused=1 WHERE id=1")
     sql("INSERT INTO dtc_skip_input VALUES (2,map('tag',CAST(X'FF' AS STRING)),-2,0)")
+    sql(s"REFRESH MATERIALIZED VIEW dtc_skip_group EXPECT QUERY HASH '$hash' IF EXISTS")
+      .head()
+      .getAs[String]("outcome") shouldBe "incremental_executed"
+    val meta    = MvCatalog.lookup(spark, TableIdentifier("dtc_skip_group")).get
+    val cut     = meta.properties(DeltaSourcePolicy.Property)
+    val plan    = sql(query).queryExecution.analyzed
+    val schemas = MvCommandHelper.collectSourceSchemas(plan)._2
+    val end     = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan)
+    def reopen(encoded: String) = DeltaInputs.recorded(
+      spark,
+      MvCommandHelper.metaName(meta.name),
+      plan,
+      DeltaInputs.recordedReads(meta, plan),
+      end,
+      encoded,
+      DeltaInputs.definition(meta.properties)
+    )
+    reopen(cut)
+    intercept[IllegalArgumentException](
+      reopen(cut.replace("openivm_accepted_bytes_v1:", "openivm_accepted_v1:"))
+    ).getMessage should include("Delta input definition changed")
+    sql("INSERT INTO dtc_skip_input VALUES (3,map('tag',CAST(X'80' AS STRING)),7,0)")
     sql(s"REFRESH MATERIALIZED VIEW dtc_skip_group EXPECT QUERY HASH '$hash' IF EXISTS")
       .head()
       .getAs[String]("outcome") shouldBe "incremental_executed"

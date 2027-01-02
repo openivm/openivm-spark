@@ -955,6 +955,7 @@ private[commands] object DeltaInputs extends Logging {
         throw new NoInputPlan
       }
 
+  private val RawCopyProof  = "openivm_accepted_bytes_v1:"
   private val WinnerDecoder = "latest_distinct_cdf_decoder"
   private val RawWinner     = "bytes_v1"
   // A snapshot input whose appends its view takes as a feed. An engine that reads snapshot inputs only for views that
@@ -1007,7 +1008,8 @@ private[commands] object DeltaInputs extends Logging {
       pruned: Option[Long] = None,
       raisedFrom: Option[(Long, Long)] = None,
       since: Option[Long] = None,
-      held: Boolean = false
+      held: Boolean = false,
+      rawCopy: Boolean = false
   ) {
     val name: String = source.name
     require(
@@ -1031,10 +1033,19 @@ private[commands] object DeltaInputs extends Logging {
       )
     )
     def identity: String = sha256Utf8(s"$signature:$baseline")
+    // Maps cannot use snapshot compensation. Bind their decoder to the retained scan so a legacy reader
+    // refuses a byte-exact copy and an upgrade never switches decoders on an existing chain.
+    def needsRawCopy: Boolean = {
+      val schema = rule.projection.get.schema(source.schema)
+      rule.policy.mode == "cdf" && !SkippedCompensation.supports(schema) && WindowPartitionKeys.containsText(schema)
+    }
+    def newCopy: Point      = copy(rawCopy = needsRawCopy)
+    def rawAppends: Boolean = rawWinner || rawCopy
     def proof(view: String): String =
       if (held) "openivm_view_v1:" + sha256Utf8(s"$view:$identity:${source.version}:${since.get}")
       else if (snapshot)
         "openivm_snapshot_v1:" + sha256Utf8(s"$view:$identity:${source.version}:${compensation.fold("")(_.key)}")
+      else if (rawCopy) RawCopyProof + sha256Utf8(s"$RawCopyProof$view:$identity:${source.version}:${head.get.digest}")
       else "openivm_accepted_v1:" + sha256Utf8(s"$view:$identity:${source.version}:${head.get.digest}")
 
     // Bind the decoder to this cut, not merely the table. Keep the segment identity so a
@@ -1112,7 +1123,7 @@ private[commands] object DeltaInputs extends Logging {
         require(replay.overwrites.isEmpty, "Retained input baseline predates the last reset")
         if (replay.accepted.isEmpty) seed
         else {
-          val changes = replay.read(spark, byteExact = rawWinner, collected = replay.agedFeed)
+          val changes = replay.read(spark, byteExact = rawAppends, collected = replay.agedFeed)
           seed.unionByName(projection.select(acceptedInserts(changes)))
         }
       }
@@ -1473,10 +1484,12 @@ private[commands] object DeltaInputs extends Logging {
       snapshot = snapshot,
       since = since,
       held = held,
+      rawCopy = state.nonEmpty && node.path("retained_scan").asText().startsWith(RawCopyProof),
       compensation = if (snapshot) SkippedCompensation.recorded(node) else None,
       pruned =
         Some(node.path("compensation_floor_micros")).filter(_ => snapshot).filter(_.isIntegralNumber).map(_.asLong())
     )
+    if (result.rawCopy) require(result.needsRawCopy, "Incompatible retained CDF decoder")
     val marked = node.has(WinnerDecoder)
     if (marked)
       require(raw && node.path(WinnerDecoder).asText() == RawWinner, "Incompatible latest-distinct CDF decoder")
@@ -1648,7 +1661,8 @@ private[commands] object DeltaInputs extends Logging {
         val base = Point(source, rule.copy(projection = frozen), source.version, None)
         if (rule.policy.skip) {
           beforeCapture()
-          base.retain(view, CdfCreateSnapshots.readSnapshot(spark, source), source.version)
+          val seed = if (decoded.contains(source.name)) base else base.newCopy
+          seed.retain(view, CdfCreateSnapshots.readSnapshot(spark, source), source.version)
         } else base
       }
     }
@@ -1733,7 +1747,7 @@ private[commands] object DeltaInputs extends Logging {
         base.migrated(spark, meta.location, projection.select(rows(name))).copy(pruned = pruned)
       } else {
         val kept = projection.copy(floor = projection.floor.map(_.copy(raised = true, counted = None)))
-        base.copy(rule = rules(name).copy(projection = Some(kept))).retain(view, rows(name), source.version)
+        base.copy(rule = rules(name).copy(projection = Some(kept))).newCopy.retain(view, rows(name), source.version)
       }
       val entry = p.entry(view, prior.versions(name), None, fed = kind == FedSnapshot)
       if (name == receipt.get("input").asText()) entry.set[JsonNode]("accepted_schema_change", receipt)
@@ -1760,7 +1774,7 @@ private[commands] object DeltaInputs extends Logging {
     val state = json.createObjectNode()
     state.put("definition", scope.digest)
     state.putNull("previous_clock_micros")
-    val entry = point.retain(view, rows, source.version).entry(view, start, None)
+    val entry = point.newCopy.retain(view, rows, source.version).entry(view, start, None)
     entry.set[JsonNode]("accepted_schema_change", receipt)
     state.putArray("sources").add(entry)
     cutJson.writeValueAsString(state)
@@ -1992,7 +2006,7 @@ private[commands] object DeltaInputs extends Logging {
           require(plan.overwrites.isEmpty, "Cannot reconstruct a raised copy across a reset")
           plan.accepted.lastOption.map { interval =>
             require(interval._2 == expect.version, "Accepted interval differs from the raised copy")
-            acceptedInserts(plan.read(spark, byteExact = p.rawWinner, collected = plan.agedFeed))
+            acceptedInserts(plan.read(spark, byteExact = p.rawAppends, collected = plan.agedFeed))
           }
         }
       val rebuilt = old
@@ -3312,9 +3326,9 @@ private[commands] object DeltaInputs extends Logging {
             (appended(name, change) && !(old(name).snapshot && recomputes) &&
               (old(name).rule.policy.skip || !replaced(name))) =>
         val p = old(name)
-        // A snapshot input's appends must read as its snapshot does: as their files hold them.
-        val byteExact = p.rawWinner || exactText || p.snapshot ||
-          (p.rule.policy.mode == "cdf" && WindowPartitionKeys.containsText(p.source.schema))
+        // A retained copy must use the same decoder as Point.accepted when replaying its history.
+        val byteExact = p.rawAppends || exactText || p.snapshot ||
+          (!p.rule.policy.skip && p.rule.policy.mode == "cdf" && WindowPartitionKeys.containsText(p.source.schema))
         try {
           val rows = MvProjectionSource.project(
             change.read(spark, byteExact = byteExact, collected = aged(name)),

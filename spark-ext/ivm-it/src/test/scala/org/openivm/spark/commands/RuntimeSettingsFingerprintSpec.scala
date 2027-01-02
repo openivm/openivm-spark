@@ -53,8 +53,37 @@ package org.openivm.spark.commands {
       val renamed = under(alternative, "LEGACY")
       renamed should not be before
       renamed shouldBe under(rebase, "LEGACY")
-      under("spark.sql.files.supportSecondOffsetFormat", "true") shouldBe before
-      under("spark.sql.files.supportSecondOffsetFormat", "false") should not be before
+      val changing = Seq(
+        "files.supportSecondOffsetFormat"                                   -> false,
+        "optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled" -> true,
+        "optimizer.metadataOnly"                                            -> true
+      ) ++ (if (!spark.version.startsWith("4.")) Nil
+            else
+              Seq(
+                "optimizer.decorrelateExistsSubqueryLegacyIncorrectCountHandling.enabled" -> true,
+                "optimizer.decorrelateSubqueryPreventConstantHoldingForCountBug.enabled"  -> false,
+                "optimizer.decorrelateUnionOrSetOpUnderLimit.enabled"                     -> false
+              ))
+      changing.foreach { case (key, changed) =>
+        withClue(s"$key: ") {
+          under(s"spark.sql.$key", (!changed).toString) shouldBe before
+          under(s"spark.sql.$key", changed.toString) should not be before
+        }
+      }
+    }
+
+    it("recomputes a FULL view after a correlated COUNT changes its result") {
+      val flag = "spark.sql.optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled"
+      sql("CREATE TABLE rsf_outer USING DELTA AS SELECT * FROM VALUES (1),(2) AS t(k)")
+      sql("CREATE TABLE rsf_inner USING DELTA AS SELECT 1 AS k")
+      val query =
+        "SELECT t.k,(SELECT count(*) FROM rsf_inner s WHERE s.k=t.k GROUP BY s.k) AS n FROM rsf_outer t"
+      MvCommandHelper.withSessionConf(spark, Map(flag -> "true"))(
+        sql(s"CREATE MATERIALIZED VIEW rsf_count REFRESH POLICY FULL AS $query")
+      )
+      assertMvCorrect("rsf_count", "SELECT * FROM VALUES (1,1L),(2,0L) AS t(k,n)")
+      refreshMv("rsf_count")
+      assertMvCorrect("rsf_count", "SELECT * FROM VALUES (1,1L),(2,CAST(NULL AS BIGINT)) AS t(k,n)")
     }
 
     it("ignores new and changed unset defaults and physical settings without changing incremental rows") {
