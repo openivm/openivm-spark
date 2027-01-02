@@ -747,11 +747,13 @@ write, refresh enables Delta's `spark.databricks.delta.replaceWhere.dataColumnsW
 on the isolated writer so downstream views receive inserts as well as deletes.
 The caller's setting is unchanged.
 
-Tracing a change to its keys can cost more than computing the view. CREATE records
-how long its load took and each refresh how long it repaired or computed the view,
-with the cluster size. Times of less than
-`spark.openivm.refresh.repairLimit.minMs` (default 3000 ms) change nothing; above it,
-they bound the refresh in three ways:
+Tracing a change to its keys can cost more than computing the view. By default a
+refresh repairs the view anyway, and one whose repair cannot be built refuses; give
+such a view `REFRESH POLICY FULL`. Setting `spark.openivm.refresh.repairLimit.minMs`,
+for example to 3000, lets the refresh choose instead. CREATE always records how long
+its load took; with the setting, each refresh also records how long it repaired or
+computed the view, with the cluster size. Shorter times than the setting change
+nothing; longer ones bound the refresh in three ways:
 
 - A window, joined-group or lookup view of at most 64 GB is computed once at the
   collected source versions and compared with the stored rows if its last repair
@@ -774,9 +776,9 @@ they bound the refresh in three ways:
   computing the view takes. It then computes the view once and writes the rows that
   differ.
 
-If such a repair cannot be built, an `INCREMENTAL STRICT` refresh that has written
-nothing computes the view instead, under the same conditions as above, with the
-reason `window_repair_refused`, `group_repair_refused` or `left_join_repair_refused`.
+If such a repair cannot be built, an `INCREMENTAL STRICT` refresh with the setting
+that has written nothing computes the view instead, under the same conditions as
+above, with the reason `window_repair_refused`, `group_repair_refused` or `left_join_repair_refused`.
 The profile's `repair_limit` step names why as `repair_refused`. Later refreshes
 compute the view without trying the repair until its definition, the engine or an
 SQL setting changes. A view larger than 64 GB, one whose rows a tie can decide and
