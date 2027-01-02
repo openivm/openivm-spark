@@ -1879,6 +1879,22 @@ private[commands] object DeltaInputRefresh extends Logging {
               .read(spark, byteExact = true)
               .drop("_change_type", "_commit_version", "_commit_timestamp")
           },
+          rankChanges = cut.rankChangeFiles.map { plan =>
+            ClockedCdf.RankChanges(
+              batch => {
+                val source = cut.pinned.sources.find(_.name == batch.baseTable).getOrElse {
+                  throw new IllegalStateException(s"No captured source for ranked input ${batch.baseTable}")
+                }
+                MvProjectionSource.project(
+                  plan.read(spark, byteExact = true),
+                  source.schema,
+                  Seq("_change_type"),
+                  MvProjectionSource.outputNames(spark, source.name)
+                )
+              },
+              staging.detach
+            )
+          },
           // A recovered or replaced cut reads its inputs anew, so only a whole recompute proves its rows.
           regional = cut.recoveryReason.isEmpty && cut.replaced.isEmpty
         )

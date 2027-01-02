@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.RemoveFile
 import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -82,15 +84,17 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
     val src       = "apst_ordinary_src"
     val view      = "apst_ordinary_mv"
     val published = "apst_ordinary_public"
-    sql(s"CREATE TABLE $src (id STRING, seq BIGINT, event BIGINT, deleted BOOLEAN, payload DOUBLE) USING DELTA")
     sql(
-      s"INSERT INTO $src SELECT ' A ', id, id, false, CAST(id AS DOUBLE) FROM range(4096)"
+      s"CREATE TABLE $src (id STRING, seq BIGINT, event BIGINT, deleted BOOLEAN, payload DOUBLE, transport BIGINT) USING DELTA"
+    )
+    sql(
+      s"INSERT INTO $src SELECT ' A ', id, id, false, CAST(id AS DOUBLE), 0L FROM range(4096)"
     )
     def query(table: String): String =
       s"""SELECT k,seq,event,deleted,payload,payload_bits FROM (
          |  SELECT *, ROW_NUMBER() OVER (
          |    PARTITION BY k ORDER BY seq DESC NULLS LAST, deleted DESC, event DESC, payload_bits ASC) AS rn
-         |  FROM (SELECT lower(trim(id)) AS k, seq, event, deleted, payload,
+         |  FROM (SELECT regexp_replace(lower(trim(id)), '/+$$', '') AS k, seq, event, deleted, payload,
          |    openivm_raw_float_bits(payload) AS payload_bits FROM $table) input
          |) ranked WHERE rn = 1""".stripMargin
     create(view, query(s"$src WITH ('changeFeedMode'='log')"))
@@ -102,32 +106,106 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
     }
     assertMvCorrect(view, expected)
 
-    sql(s"INSERT INTO $src VALUES ('a', 4097, 7, true, NULL), ('b', NULL, 8, false, -0.0D)")
-    val initial = mvDataVersion(view)
+    sql(
+      s"INSERT INTO $src VALUES ('a', 4097, 7, true, NULL, 0), ('b', NULL, 8, false, -0.0D, 0), ('d', NULL, 1, NULL, 2D, 0)"
+    )
+    val initial  = mvDataVersion(view)
     val measured = rowsRead { appendState(refresh(view)) shouldBe "ranked" }
     measured should be < 1024L
     assertMvCorrect(view, expected)
     sql(s"SELECT openivm_raw_float_bits(payload) FROM $view WHERE k = 'b'").head().getLong(0) shouldBe Long.MinValue
-    changesSince(view, initial) shouldBe 3L
+    changesSince(view, initial) shouldBe 4L
     assertPublished()
 
     val before = mvDataVersion(view)
-    sql(s"INSERT INTO $src VALUES ('a', 4096, 9, false, 1D), ('b', NULL, 8, false, -0.0D)")
+    sql(s"INSERT INTO $src VALUES ('a', 4096, 9, false, 1D, 0), ('b', NULL, 8, false, -0.0D, 0)")
     appendState(refresh(view)) shouldBe "ranked"
     assertMvCorrect(view, expected)
     changesSince(view, before) shouldBe 0L
 
     val priorPublic = mvDataVersion(published)
-    sql(s"INSERT INTO $src VALUES ('b', NULL, 10, false, -0.0D)")
+    sql(s"INSERT INTO $src VALUES ('b', NULL, 10, false, -0.0D, 0)")
     appendState(refresh(view)) shouldBe "ranked"
     assertMvCorrect(view, expected)
     assertPublished()
     mvDataVersion(published) shouldBe priorPublic
 
-    sql(s"DELETE FROM $src WHERE deleted")
-    appendState(refresh(view)) should not be "ranked"
+    val beforeReplay = mvDataVersion(view)
+    sql(s"UPDATE $src SET transport = 1 WHERE id = 'b' AND event = 10")
+    def mixedReads: Long = rowsRead {
+      val step = refresh(view).path("append_state")
+      withClue(s"Replay append_state: $step: ") { step.path("mixed").asBoolean() shouldBe true }
+    }
+    mixedReads should be < 1024L
+    mvDataVersion(view) shouldBe beforeReplay
+    assertPublished()
+    mvDataVersion(published) shouldBe priorPublic
+
+    sql(s"UPDATE $src SET transport = 2 WHERE id = 'b' AND event = 10")
+    sql(s"INSERT INTO $src VALUES ('c', 1, 11, false, 2D, 0), ('d', NULL, 1, false, 2D, 0)")
+    mixedReads should be < 1024L
+    mvDataVersion(view) shouldBe beforeReplay + 1
+    changesSince(view, beforeReplay) shouldBe 3L
     assertMvCorrect(view, expected)
     assertPublished()
+    mvDataVersion(published) shouldBe priorPublic + 1
+    changesSince(published, priorPublic) shouldBe 2L
+
+    val beforeMixed = mvDataVersion(view)
+    sql(
+      s"""MERGE INTO $src t USING (SELECT 'a' AS id, 7L AS event UNION ALL SELECT 'a', 9L
+         | UNION ALL SELECT 'f', 12L) s ON t.id = s.id AND t.event = s.event
+         | WHEN MATCHED AND t.deleted THEN DELETE
+         | WHEN MATCHED THEN UPDATE SET id = 'e'
+         | WHEN NOT MATCHED THEN INSERT (id, seq, event, deleted, payload, transport)
+         | VALUES (s.id, 1L, s.event, false, 2D, 0L)""".stripMargin
+    )
+    appendState(refresh(view)) shouldBe "kept:winner_retracted"
+    mvDataVersion(view) shouldBe beforeMixed + 1
+    changesSince(view, beforeMixed) shouldBe 4L
+    assertMvCorrect(view, expected)
+    assertPublished()
+
+    sql(s"INSERT INTO $src VALUES ('d', 1, 1, NULL, 2D, 0)")
+    appendState(refresh(view)) shouldBe "ranked"
+    assertPublished()
+    val hidden = mvDataVersion(published)
+    sql(s"INSERT INTO $src VALUES ('d', 2, 1, NULL, 2D, 0)")
+    appendState(refresh(view)) shouldBe "ranked"
+    assertPublished()
+    mvDataVersion(published) shouldBe hidden
+    sql(s"DELETE FROM $src WHERE id = 'd' AND deleted IS NULL")
+    appendState(refresh(view)) shouldBe "kept:winner_retracted"
+    assertMvCorrect(view, expected)
+    assertPublished()
+  }
+
+  it("processes both ordinary rank changes across source OPTIMIZE") {
+    val src  = "apst_opt_ev"
+    val view = "apst_opt_mv"
+    sql(s"CREATE TABLE $src (k STRING, seq BIGINT, payload BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src SELECT 'a', id, id FROM range(4096)")
+    def ranked(src: String): String =
+      "SELECT k,seq,payload FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY seq DESC,payload DESC) AS rn " +
+        s"FROM $src) ranked WHERE rn = 1"
+    create(view, ranked(s"$src WITH ('changeFeedMode'='log')"))
+    val before = mvDataVersion(view)
+
+    sql(s"INSERT INTO $src VALUES ('a', 4097, 7), ('b', 1, 7)")
+    sql(s"OPTIMIZE $src")
+    val optimize = sql(s"DESCRIBE HISTORY $src LIMIT 1").head()
+    optimize.getAs[String]("operation") shouldBe "OPTIMIZE"
+    val where   = spark.sessionState.catalog.getTableMetadata(TableIdentifier(src)).location.toString
+    val actions = DeltaLog.forTable(spark, where).getChanges(optimize.getAs[Long]("version"), failOnDataLoss = true)
+    actions.next()._2.collect { case r: RemoveFile if !r.dataChange => r } should not be empty
+    sql(s"INSERT INTO $src VALUES ('a', 4096, 9), ('c', 1, 9)")
+    refresh(view)
+
+    mvDataVersion(view) shouldBe before + 1
+    changesSince(view, before) shouldBe 4L
+    assertMvCorrect(view, ranked(src))
+    refresh(view)
+    mvDataVersion(view) shouldBe before + 1
   }
 
   for (ranked <- Seq(false, true)) {

@@ -2069,8 +2069,12 @@ replacement already deletes each matched row and inserts its recomputed state.
 
 A rank-one view of a single ordinary Delta input can also keep its winners
 this way when the captured interval proves all pending changes appended new
-files. It reads only those appends and its stored winners. Intervals with
-updates or deletes keep the usual incremental key repair.
+files. It reads only those appends and its stored winners. On a supported
+mixed interval, the refresh first cancels matching change images over the
+stored columns, including the exact bits of floating-point values. A change
+to a column the winner does not store therefore does not force a history
+read. If the interval removes a stored winner, the refresh keeps the usual
+incremental key repair.
 
 A reset, a whole-table replacement and every rebuild recompute the view as
 before. Any other view or refresh keeps its usual maintenance, which reads the
