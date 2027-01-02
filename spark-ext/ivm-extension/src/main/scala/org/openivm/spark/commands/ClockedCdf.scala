@@ -740,9 +740,14 @@ private[commands] object ClockedCdf {
               )
             else if (cancelling(batch.baseTable)) {
               val columns = projected(source).fieldNames.toSeq
-              // A single changed input has no other branch to prune, so leave it lazy.
-              if (batches.count(b => !unread.contains(b.baseTable)) > 1) probeImages(feed, columns, profile, staging)
-              else NetProjection.withoutCancelledImages(feed, columns)
+              val multiple = batches.count(b => !unread.contains(b.baseTable)) > 1
+              // Range state folds each net feed once without testing emptiness. Only aged feeds need detaching.
+              if (multiple && (!usesRanges || aged.contains(batch))) probeImages(feed, columns, profile, staging)
+              else {
+                val net = NetProjection.withoutCancelledImages(feed, columns)
+                if (multiple) staging.foreach(_.requireDirect(net))
+                net
+              }
             } else feed
           },
           appends.nonEmpty || insertOnly,
