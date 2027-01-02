@@ -16,6 +16,8 @@ class ClockWindowClockDeltaSkippedSpec extends IvmParitySpecBase("clock-window-c
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.DeltaAutoCompactKey                      -> "false",
     FeatureGate.ProfileRefreshKey                        -> "true",
+    FeatureGate.LookupCacheEnabledKey                    -> "true",
+    FeatureGate.RepairLimitMinMsKey                      -> Long.MaxValue.toString,
     FeatureGate.StateSyncAsyncEnabledKey                 -> "false",
     FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey -> "cwcdk_landing",
     "spark.sql.session.timeZone"                         -> "UTC"
@@ -35,7 +37,7 @@ class ClockWindowClockDeltaSkippedSpec extends IvmParitySpecBase("clock-window-c
       Seq(-1.0 -> "eastus", 5.0 -> "westus")
 
   private def frozen(query: String, at: Instant): String =
-    query.replaceAll("(?i)current_timestamp\\(\\)", s"TIMESTAMP '${instant.format(at)}'")
+    query.replaceAll("(?i)current_timestamp\\(\\)", s"TIMESTAMP '${instant.format(at)}Z'")
 
   /** The rows of `view`, with its user-visible columns. */
   private def rows(view: String) = spark.table(view).select("feed_name", "message_id", "event_time", "outcome")
@@ -245,16 +247,91 @@ class ClockWindowClockDeltaSkippedSpec extends IvmParitySpecBase("clock-window-c
     regional(feeds.refresh(view, hours(40)))
   }
 
-  it("recomputes the view when its month bound moves, and rewrites regions inside a month") {
+  it("expires across a moving month ceiling when only future rows enter through it") {
     val TM    = Instant.parse("2026-03-31T22:30:00Z")
     val feeds = new Feeds("cwcdk_mon", 2, TM)
     val view  = "cwcdk_mon_v"
     feeds.seed()
     feeds.create(view, TM)
     regional(feeds.refresh(view, hours(1, TM)))
-    whole(feeds.refresh(view, hours(2, TM))) should include("decides no column")
+    feeds.refresh(view, hours(2, TM)).keySet should contain("clock_window_range_expiry")
     feeds.append(0, Seq(feeds.row(0, "april", hours(2.5, TM))))
     feeds.refresh(view, hours(3, TM)).keySet should contain("clock_window_range_expiry")
+  }
+
+  it("checks every branch for one retained row crossing either intake month boundary") {
+    for {
+      first   <- Seq(true, false)
+      witness <- Seq(false, true)
+    } {
+      val prefix   = s"cwcdk_bound_${first}_$witness"
+      val start    = Instant.parse(if (first) "2026-12-31T23:30:00.123456Z" else "2027-01-09T23:30:00.123456Z")
+      val next     = hours(1, start)
+      val floor    = hours(-197, start.truncatedTo(java.time.temporal.ChronoUnit.HOURS))
+      val newFloor = hours(1, floor)
+      val feeds    = new Feeds(prefix, 2, start)
+      val view     = prefix + "_v"
+      feeds.seed()
+      def entry(id: String, time: Instant, intake: String): String =
+        s"('$id', '${instant.format(time)}', 'eastus', 'r', '$intake')"
+      val edges = Seq(floor, newFloor, start, next).flatMap(at =>
+        Seq(-1000L, 0L, 1000L).map(n => entry("edge", at.plusNanos(n), month.format(at.plusNanos(n))))
+      )
+      val moving = if (first) "202701" else "202612"
+      val extra  = if (witness) Seq(entry("flip", if (first) start else newFloor, moving)) else Nil
+      feeds.append(
+        1,
+        edges ++ extra ++ Seq(
+          s"('no-time', NULL, 'eastus', 'r', '$moving')",
+          s"('no-month', '${instant.format(start)}', 'eastus', 'r', NULL)",
+          "('neither', NULL, 'eastus', 'r', NULL)"
+        )
+      )
+      feeds.create(view, start)
+      feeds.append(0, Seq(entry("old-month", next, "202612"), entry("late", start, "202701")))
+      val steps = feeds.refresh(view, next)
+      withClue(s"$prefix ${steps.get("clock_window_month_probe")}") {
+        steps("clock_window_month_probe") should include(if (witness) "result=changed" else "result=stable")
+        steps.contains("clock_window_range_expiry") shouldBe !witness
+        if (witness) whole(steps) should include("decides no column")
+      }
+
+      it("does not infer an append from an ordinary update of only the intake month") {
+        val start = Instant.parse("2027-01-31T23:30:00Z")
+        val feeds = new Feeds("cwcdk_update", 2, start)
+        feeds.seed()
+        val view  = "cwcdk_update_v"
+        val query = feeds.body(feeds.ledgers)
+        EvaluationClock.withFixedClock(start) {
+          sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+        }
+        sql(s"UPDATE ${feeds.ledgers.last} SET event_month = '202703' WHERE id = '${feeds.id(1, 5)}'")
+        val next = hours(1, start)
+        EvaluationClock.withFixedClock(next)(refreshMv(view))
+        assertMvCorrect(view, frozen(query, next))
+        RefreshProfileCatalog
+          .scanAll(spark)
+          .exists(r => r.viewName.endsWith(view) && r.stepName == "clock_window_range_expiry") shouldBe false
+      }
+    }
+  }
+
+  it("checks the accepted cut after a skipped intake-only change and a multi-month jump outside UTC") {
+    val oldZone = spark.conf.get("spark.sql.session.timeZone")
+    spark.conf.set("spark.sql.session.timeZone", "Asia/Tokyo")
+    try {
+      val start = Instant.parse("2027-01-31T14:30:00Z")
+      val feeds = new Feeds("cwcdk_jump", 2, start)
+      val view  = "cwcdk_jump_v"
+      feeds.seed()
+      feeds.append(1, Seq("('hidden', '2027-01-31 22:00:00', 'eastus', 'r', '202702')"))
+      feeds.create(view, start)
+      feeds.skip(s"UPDATE ${feeds.inputs(1)} SET event_month = '202701' WHERE id = 'hidden'")
+      whole(feeds.refresh(view, hours(1, start))) should include("decides no column")
+      val end = Instant.parse("2027-03-31T15:30:00Z")
+      feeds.append(0, Seq("('new', '2027-04-01 00:00:00', 'eastus', 'r', '202704')"))
+      feeds.refresh(view, end).keySet should contain("clock_window_range_expiry")
+    } finally spark.conf.set("spark.sql.session.timeZone", oldZone)
   }
 
   it("reads the rows accepted appends add from their commits, and writes nothing in a quiet part of an hour") {
