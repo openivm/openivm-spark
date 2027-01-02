@@ -18,6 +18,19 @@ class KeyTestTransferSpec extends IvmParitySpecBase("key-test-transfer") with Cd
   private def test(column: String, values: String*): String =
     s"xxhash64($column) IN (${values.map(hash).mkString(",")})"
 
+  /** The map of bits a slice write tests more keys than a literal list holds by (RefreshMaterializedViewCommand). */
+  private def bits(column: String, values: String*): String = {
+    val bytes = new Array[Byte](values.length * java.lang.Long.BYTES)
+    val width = 7 * bytes.length
+    values.map(hash).foreach { h =>
+      val i = Math.floorMod(h, width.toLong).toInt
+      bytes(i / 7) = (bytes(i / 7) | (1 << (i % 7))).toByte
+    }
+    val map  = org.apache.commons.codec.binary.Hex.encodeHexString(bytes, false)
+    val slot = s"cast(pmod(xxhash64($column), $width) AS INT)"
+    s"getbit(ascii(substring(X'$map', cast($slot DIV 7 AS INT) + 1, 1)), $slot % 7) = 1"
+  }
+
   private def scans(plan: LogicalPlan, table: String): Boolean = plan.exists {
     case r: LogicalRelation => r.catalogTable.exists(_.identifier.table == table)
     case _                  => false
@@ -36,18 +49,40 @@ class KeyTestTransferSpec extends IvmParitySpecBase("key-test-transfer") with Cd
     expected.exceptAll(actual).count() shouldBe 0
   }
 
-  it("carries a key test across an inner and a left join's equality onto the other input's scan") {
+  it("carries a key test, a list or a map of bits, across an inner and a left join's equality onto the other scan") {
     spark.sql("CREATE TABLE ktt_p (k STRING, owner STRING) USING DELTA")
     spark.sql("CREATE TABLE ktt_d (k STRING, day INT, v INT) USING DELTA")
     spark.sql("INSERT INTO ktt_p VALUES ('a', 'o1'), ('b', 'o2'), ('c', 'o3')")
     spark.sql(
       "INSERT INTO ktt_d SELECT CONCAT('', CHAR(97 + id % 4)), CAST(id % 5 AS INT), CAST(id AS INT) FROM range(60)"
     )
-    Seq("JOIN", "LEFT JOIN").foreach { join =>
+    for {
+      ansi <- Seq("false", "true")
+      join <- Seq("JOIN", "LEFT JOIN")
+      keys <- Seq(test("k", "'a'", "'c'"), bits("k", "'a'", "'c'"))
+    } MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> ansi)) {
       val query = s"SELECT p.k, p.owner, d.day, d.v FROM ktt_p p $join ktt_d d ON p.k = d.k"
-      val rows  = spark.sql(query).where(test("k", "'a'", "'c'"))
-      withClue(join)(tested(rows, "ktt_d") shouldBe true)
-      sameRows(rows, spark.sql(query).where("k IN ('a', 'c')"))
+      val rows  = spark.sql(query).where(keys)
+      // A map of bits may admit other keys as well.
+      val admitted = spark.sql(s"SELECT k FROM VALUES ('a'), ('b'), ('c'), ('d') AS v(k) WHERE $keys").collect()
+      withClue(s"$join $keys ansi=$ansi")(tested(rows, "ktt_d") shouldBe true)
+      sameRows(rows, spark.sql(query).where(admitted.map(r => s"'${r.getString(0)}'").mkString("k IN (", ",", ")")))
+    }
+  }
+
+  // A left join keeps its left row with its match. No left row matches 'bad', on which a cast to INT fails.
+  Seq(
+    "a cast inside its hash"  -> "xxhash64(CAST(l.k AS INT)) = xxhash64(1)",
+    "an expression around it" -> "xxhash64(l.k) = xxhash64('1') OR CAST(l.k AS INT) = 0"
+  ).foreach { case (shape, keys) =>
+    it(s"keeps a test that could fail, by $shape, on the input it was written for") {
+      spark.sql("CREATE TABLE IF NOT EXISTS ktt_l USING DELTA AS SELECT '1' AS k")
+      spark.sql("CREATE TABLE IF NOT EXISTS ktt_m USING DELTA AS SELECT * FROM VALUES ('1', 7), ('bad', 8) AS m(k, v)")
+      MvCommandHelper.withSessionConf(spark, bounded + ("spark.sql.ansi.enabled" -> "true")) {
+        val rows = spark.sql(s"SELECT l.k, m.v FROM ktt_l l LEFT JOIN ktt_m m ON l.k = m.k WHERE $keys")
+        rows.collect().map(r => (r.getString(0), r.getInt(1))).toSeq shouldBe Seq(("1", 7))
+        tested(rows, "ktt_m") shouldBe false
+      }
     }
   }
 
