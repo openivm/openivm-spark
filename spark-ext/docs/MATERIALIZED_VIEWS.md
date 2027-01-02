@@ -284,6 +284,10 @@ must keep its registered identity and compatible metadata, and its complete
 feed must be readable from the consumer's acknowledged version. This does
 not change `skipChangeCommits` or treat a dropped and recreated table as the
 original source.
+If log-only maintenance such as `VACUUM` shifts a publication past its
+recorded commit version, the publisher and downstream readers use the
+matching commit after that maintenance. A gap in the log or an intervening
+data change is not accepted as proof of that publication.
 
 When CREATE rewrites an `EXISTS`, `NOT EXISTS`, or `IN` predicate as a join,
 it records the SQL you wrote separately from the SQL it maintains. Restating

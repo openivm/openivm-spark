@@ -26,6 +26,7 @@ import org.apache.spark.sql.types.{DataType, StructField, StructType}
 import org.openivm.spark.common.{
   CdfChangeAvailability,
   DeltaCommitClassifier,
+  DeltaSourceChanges,
   DeltaSourcePolicy,
   DeltaTableVersion,
   FeatureGate,
@@ -394,22 +395,36 @@ private[commands] object PublishedTable {
     )
   }
 
-  private def continuous(head: Snapshot): Unit = {
-    val ack = head.metadata.configuration(Receipt).toLong
+  private def displacedPublication(head: Snapshot, expected: Long): Option[Long] =
+    DeltaSourceChanges.publicationAfterMaintenance(head.deltaLog, expected, head.version).collect {
+      case (version, metadata)
+          if metadata.id == head.metadata.id &&
+            Seq(Owner, Cut, Receipt, Stamp)
+              .forall(key => metadata.configuration.get(key) == head.metadata.configuration.get(key)) &&
+            DeltaInputRefresh.provesMaintenance(head.deltaLog, version, head) =>
+        version
+    }
+
+  private def publicationVersion(head: Snapshot): Option[Long] =
+    head.metadata.configuration.get(Receipt).flatMap(v => scala.util.Try(v.toLong).toOption).flatMap { expected =>
+      if (DeltaInputRefresh.provesMaintenance(head.deltaLog, expected, head)) Some(expected)
+      else displacedPublication(head, expected)
+    }
+
+  private def continuous(receipt: Option[Long]): Unit =
     require(
-      DeltaInputRefresh.provesMaintenance(head.deltaLog, ack, head),
+      receipt.nonEmpty,
       "Published table changed outside OpenIVM; automatic reconciliation requires openivm.publish.replace=true"
     )
-  }
 
-  private def verify(meta: MvMetadata, head: Snapshot): Unit = {
+  private def verify(meta: MvMetadata, head: Snapshot, receipt: => Option[Long]): Unit = {
     require(
       head.metadata.id == meta
         .properties(Destination) && head.metadata.configuration.get(Owner).contains(generation(meta)),
       "Publication ownership differs; retry the original CREATE IF NOT EXISTS before refreshing; " +
         "automatic reconciliation requires openivm.publish.replace=true"
     )
-    continuous(head)
+    continuous(receipt)
   }
 
   private def replaceable(
@@ -449,7 +464,7 @@ private[commands] object PublishedTable {
     val log = logFor(spark, sibling(spark, meta))
     require(normalizePath(spark, log.dataPath) == meta.properties(Location), "Published table moved")
     val head = log.update()
-    if (replaces(meta.properties)) replaceable(spark, meta, head) else verify(meta, head)
+    if (replaces(meta.properties)) replaceable(spark, meta, head) else verify(meta, head, publicationVersion(head))
     schemaMatches(sibling(spark, meta), spark.table(sqlIdent(meta.name)).schema, head.metadata.schema)
   }
 
@@ -482,22 +497,21 @@ private[commands] object PublishedTable {
         )
         if (enabling) MaterializedViewReplacement.requireEquivalent(spark, original, meta)
       }
-      val props      = if (enabling) meta.properties + (ReplaceRows -> "true") else meta.properties
-      val target     = sibling(spark, meta)
-      val path       = props(Location)
-      val log        = DeltaLog.forTable(spark, new Path(path))
-      val head       = log.update()
-      val owner      = generation(meta)
-      val state      = head.metadata.configuration
-      val fresh      = head.version < 0L
-      val emptyStart = props.contains(EmptyStart)
-      val attached   = !fresh && state.get(Owner).contains(owner)
-      val retired    = if (creating && !attached) props.get(RetiredOwner) else None
-      val receipt    = state.get(Receipt).flatMap(v => scala.util.Try(v.toLong).toOption)
+      val props        = if (enabling) meta.properties + (ReplaceRows -> "true") else meta.properties
+      val target       = sibling(spark, meta)
+      val path         = props(Location)
+      val log          = DeltaLog.forTable(spark, new Path(path))
+      val head         = log.update()
+      val owner        = generation(meta)
+      val state        = head.metadata.configuration
+      val fresh        = head.version < 0L
+      val emptyStart   = props.contains(EmptyStart)
+      val attached     = !fresh && state.get(Owner).contains(owner)
+      val retired      = if (creating && !attached) props.get(RetiredOwner) else None
+      lazy val receipt = publicationVersion(head)
       val retake = replaces(props) && !fresh &&
         !state.get(Owner).exists(o => props.get(Prior).contains(o)) &&
-        (head.metadata.id != props(Destination) || !attached ||
-          !receipt.exists(v => DeltaInputRefresh.provesMaintenance(log, v, head)))
+        (head.metadata.id != props(Destination) || !attached || receipt.isEmpty)
       val first  = !attached && props.get(Prior).isEmpty && props.contains(Takeover)
       val source = DeltaLog.forTable(spark, new Path(meta.location)).update()
       MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, meta, source)
@@ -538,7 +552,7 @@ private[commands] object PublishedTable {
           require(props(InitialCut) == s"$owner@${source.version}", "Publication backing cut changed after CREATE")
         } else schemaMatches(target, schema, head.metadata.schema)
         if (retake) replaceable(spark, meta, head, retired)
-        else if (attached) verify(meta, head)
+        else if (attached) verify(meta, head, receipt)
         else if (first)
           require(
             creating && originalTakeover(props, head) &&
@@ -555,7 +569,7 @@ private[commands] object PublishedTable {
               props(Previous) == s"${props(Prior)}@${head.metadata.id}@${head.version}",
               "Publisher handoff version changed"
             )
-          continuous(head)
+          continuous(receipt)
         }
         if (
           !attached || !creating || props.contains(Takeover) || props.contains(Prior) ||
@@ -688,7 +702,15 @@ private[commands] object PublishedTable {
           txn.commit(actions, DeltaOperations.Write(SaveMode.Overwrite, Some(txn.metadata.partitionColumns)))
         }
         CommandConcurrencyInjection.publicationCommit(committed = true)
-        require(version == head.version + 1L, "Publication version changed during commit")
+        if (version != head.version + 1L) {
+          val committed = log.update()
+          require(
+            committed.metadata.id == txn.metadata.id &&
+              stamp.forall { case (key, value) => committed.metadata.configuration.get(key).contains(value) } &&
+              displacedPublication(committed, head.version + 1L).contains(version),
+            "Publication version changed during commit"
+          )
+        }
         spark.catalog.refreshByPath(path)
       }
       if (creating && !MvCatalog.relationExists(spark, sqlIdent(target)))

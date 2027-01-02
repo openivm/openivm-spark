@@ -469,6 +469,7 @@ private[spark] object CdfCreateSnapshots {
         }
         // Every identity transition in the proven same-log interval must preserve the reader's other contracts.
         lazy val contract = DeltaSourceChanges.contractChanges(
+          log,
           protocol,
           previous,
           actions.collect { case info: CommitInfo => info } ++ changed.map {
